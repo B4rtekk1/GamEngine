@@ -23,8 +23,10 @@ struct SsgiFrameInputs final {
     VkImageView viewNormalView = VK_NULL_HANDLE;
     VkSampler viewNormalSampler = VK_NULL_HANDLE;
     Mat4 projection;
-    /** Current view space to the clip space of the frame captureRadiance() last stored. */
+    /** Current view space to the previous frame's clip space (GI history). */
     Mat4 viewToPreviousClip;
+    /** Current view space to the clip space of the frame captureRadiance() last stored. */
+    Mat4 viewToRadianceClip;
 };
 
 /**
@@ -118,6 +120,9 @@ class SsgiPass final {
     HdrBuffer radiance_;
     // Per-frame trace output; rgb irradiance, a linear depth.
     HdrBuffer raw_;
+    // Per-frame trace output: ambient occlusion, R16_SFLOAT. The resolve
+    // upsamples it into the result's alpha.
+    HdrBuffer rawAo_;
     // Per-frame trace input: linear depth and packed view normal, R32G32_UINT.
     HdrBuffer geometry_;
     // Accumulated GI ping-pong, same encoding as raw_.

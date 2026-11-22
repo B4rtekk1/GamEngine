@@ -470,6 +470,7 @@ void applySurfaceUniforms(UniformBufferObject& data) const {
     data.rainParams = glm::vec4{std::clamp(surface.rainIntensity, 0.0F, 1.0F),
                                 std::clamp(surface.rippleFrequency, 0.0F, 8.0F),
                                 std::clamp(surface.rippleSize, 0.05F, 2.0F), 0.0F};
+    data.rainOcclusion = rainOcclusionParams;
 }
 
 void createRtContactShadowPass() {
@@ -498,6 +499,11 @@ void createRtContactShadowPass() {
 void bindLocalShadowMask(const ShadowPass& descriptors) {
     if (descriptors.descriptorSetLayout() == VK_NULL_HANDLE)
         return;
+    // The rain occlusion map is a binding of the same scene sets.
+    if (!rainOcclusion.created())
+        rainOcclusion.create(vulkanDevice.physical(), device, vulkanDevice.allocator(), assetManager);
+    for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
+        descriptors.setRainOcclusion(frame, rainOcclusion.descriptor());
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
     {
         descriptors.setLocalShadowMask(frame, {localLightShadowPass.resultSampler(frame),

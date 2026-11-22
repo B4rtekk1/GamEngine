@@ -33,6 +33,7 @@ void cleanup() {
         ssrPass.destroy();
         volumetricFogPass.destroy();
         rainPass.destroy();
+        rainOcclusion.destroy();
         for (Buffer& capture : hdrCaptureBuffers)
             capture.destroy();
         for (Buffer& capture : frameCaptureBuffers)

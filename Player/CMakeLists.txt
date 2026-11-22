@@ -17,3 +17,13 @@ gameengine_enable_sanitizers(Player)
 gameengine_enable_release_ipo(Player)
 gameengine_copy_runtime_dependencies(Player)
 gameengine_copy_default_font(Player)
+# A Player run from its build directory (e.g. --benchmark) loads shaders/
+# beside the executable. Sync it with the compiled engine shaders on every
+# build, not only when Player relinks, so a shader-only change is never
+# measured against stale SPIR-V.
+add_custom_target(PlayerShaders ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Player>/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${GAMEENGINE_SHADER_OUTPUT_DIR}" "$<TARGET_FILE_DIR:Player>/shaders"
+        COMMENT "Syncing engine shaders for Player")
+add_dependencies(PlayerShaders EngineShaders)
+add_dependencies(Player PlayerShaders)

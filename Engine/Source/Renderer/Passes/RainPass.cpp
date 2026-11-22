@@ -12,8 +12,10 @@ namespace {
 struct PushConstants {
     float box[4];
     float look[4];
+    // x: streak instance count, y: splash radius (m), z: splash lifetime (s), w: splash opacity.
+    float splash[4];
 };
-static_assert(sizeof(PushConstants) == 32, "Rain push constants must fit 128 bytes");
+static_assert(sizeof(PushConstants) == 48, "Rain push constants must fit 128 bytes");
 
 // Box around the camera that holds the drops: further rain is too thin to
 // resolve and the volumetric fog stands in for it.
@@ -24,6 +26,11 @@ constexpr float StreakLength = 0.45F; // m, the motion blur of a ~1/20 s exposur
 constexpr float StreakWidth = 0.004F; // m
 constexpr float Opacity = 0.16F;
 constexpr float Brightness = 3.0F;
+// Splashes are a texture on the ground, not objects: small, brief and faint,
+// they read only where a light catches them.
+constexpr float SplashSize = 0.035F;    // m, half width of a splash crown
+constexpr float SplashLifetime = 0.12F; // s
+constexpr float SplashOpacity = 0.2F;
 
 [[nodiscard]] VkImageMemoryBarrier2 colorBarrier(const VkImage image, const VkPipelineStageFlags2 srcStage,
                                                  const VkAccessFlags2 srcAccess, const VkPipelineStageFlags2 dstStage,
@@ -96,6 +103,8 @@ void RainPass::record(const VkCommandBuffer commandBuffer, const RecordInfo& inf
         return;
     const auto drops = static_cast<std::uint32_t>(std::lround(static_cast<double>(MaxDrops) *
                                                               std::clamp(info.intensity, 0.0F, 1.0F)));
+    const auto splashes = static_cast<std::uint32_t>(std::lround(static_cast<double>(MaxSplashes) *
+                                                                 std::clamp(info.intensity, 0.0F, 1.0F)));
     if (drops == 0)
         return;
     // The lit colour was written as an attachment or from compute (fog) and
@@ -137,10 +146,12 @@ void RainPass::record(const VkCommandBuffer commandBuffer, const RecordInfo& inf
     // Light rain is sparser and fainter, not just fewer drops.
     const float visibility = 0.5F + 0.5F * std::clamp(info.intensity, 0.0F, 1.0F);
     const PushConstants push{{BoxHalfWidth, BoxHalfHeight, FallSpeed, StreakLength},
-                             {StreakWidth, Opacity * visibility, info.time, Brightness}};
+                             {StreakWidth, Opacity * visibility, info.time, Brightness},
+                             {static_cast<float>(drops), SplashSize, SplashLifetime, SplashOpacity * visibility}};
     vkCmdPushConstants(commandBuffer, pipeline_.layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(push), &push);
-    vkCmdDraw(commandBuffer, 6, drops, 0, 0);
+    // Streaks first, then splash crowns (rain.slang splits on the instance index).
+    vkCmdDraw(commandBuffer, 6, drops + splashes, 0, 0);
     vkCmdEndRendering(commandBuffer);
 
     submit(commandBuffer,

@@ -95,18 +95,28 @@ void main(uint3 id : SV_DispatchThreadID)
                     if (all(abs(clip.xy / clip.w) < 0.98))
                         break;
                 }
-                bool resident;
-                float clipEdge, blockerCount, penumbraRadius;
-                uint2 virtualPage;
-                // Air has no surface: offset along the light instead of a normal.
-                visibility = 1.0 - sampleVirtualShadowLevel(
-                                       shadowMap, linearShadowMap, shadowDepthMap, worldPosition, lightDirection,
-                                       lightDirection, frame.shadowClipMatrices[level],
-                                       frame.shadowClipConstants[level], level, shadowPageTable, 0u, id.xy, 0u, false,
-                                       resident, clipEdge, blockerCount, penumbraRadius, virtualPage, true);
-                // Pages no surface requested are not resident: treat as lit.
-                if (!resident)
-                    visibility = 1.0;
+                // Only pages a visible surface requested are resident. Air
+                // between buildings often projects onto pages nobody asked
+                // for at this level; treating those as lit made the
+                // directional light shine through roofs into narrow streets.
+                // Fall back to coarser levels exactly like surface receivers
+                // (sampleVirtualShadow); only a point no level covers is lit.
+                [loop] for (; level < SHADOW_CLIP_LEVELS; ++level)
+                {
+                    bool resident;
+                    float clipEdge, blockerCount, penumbraRadius;
+                    uint2 virtualPage;
+                    // Air has no surface: offset along the light instead of a normal.
+                    const float shadow = sampleVirtualShadowLevel(
+                        shadowMap, linearShadowMap, shadowDepthMap, worldPosition, lightDirection, lightDirection,
+                        frame.shadowClipMatrices[level], frame.shadowClipConstants[level], level, shadowPageTable,
+                        0u, id.xy, 0u, false, resident, clipEdge, blockerCount, penumbraRadius, virtualPage, true);
+                    if (resident)
+                    {
+                        visibility = 1.0 - shadow;
+                        break;
+                    }
+                }
             }
             light += frame.lightColor.rgb * frame.lightDirectionIntensity.w * visibility * fogParams.intensity.x *
                      fogHenyeyGreenstein(dot(rayDirection, lightDirection), g);

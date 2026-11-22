@@ -112,6 +112,9 @@ struct RendererFrameData
     float4 ssrParams;
     // x: rain intensity (0..1), y: ripple frequency, z: ripple size (m), w: unused.
     float4 rainParams;
+    // Rain occlusion map placement (Weather/RainOcclusionCommon.slang): xy world
+    // XZ of texel (0, 0), z texel size (m), w resolution; w = 0 disables it.
+    float4 rainOcclusion;
 };
 
 struct MaterialData

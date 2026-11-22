@@ -220,6 +220,11 @@ bool ssrTracedThisFrame{false};
 VolumetricFogPass volumetricFogPass;
 // Falling rain streaks of the Game View; created on first use.
 RainPass rainPass;
+// Top-down height map keeping wet surfaces and rain out from under roofs.
+// Independent of the swapchain; lives until renderer cleanup.
+RainOcclusionPass rainOcclusion;
+// This frame's RendererFrameData.rainOcclusion (RainOcclusionPass::prepare).
+glm::vec4 rainOcclusionParams{0.0F};
 // Debug HDR readback (Renderer::requestHdrCapture).
 bool hdrCaptureRequested{false};
 std::array<Buffer, MAX_FRAMES_IN_FLIGHT> hdrCaptureBuffers{};
@@ -254,11 +259,23 @@ std::vector<std::array<float, 12>> ddgiPreviousTransforms;
 std::vector<std::array<float, 6>> ddgiWakeBoxes;
 std::uint64_t ddgiLightHash{};
 VkImageView ddgiEnvironmentView{VK_NULL_HANDLE};
-// Current Game View space to the clip space of the last captured SSGI
-// radiance. Built before previousGameView advances to this frame.
+// Current Game View space to the previous frame's clip space, for the SSGI
+// history. Built before previousGameView advances to this frame.
 Mat4 ssgiViewToPreviousClip;
+// Current Game View space to the clip space the SSGI radiance was captured
+// in. Debug views freeze the capture, so it can be older than one frame.
+Mat4 ssgiViewToRadianceClip;
+// This frame's Game View projection * view, stored as the radiance camera
+// when the lit HDR is captured.
+Mat4 ssgiCurrentViewProjection;
+Mat4 ssgiRadianceViewProjection;
+bool ssgiRadianceCameraValid{false};
 // The viewport graph traced SSGI this frame, so the lit HDR must be captured.
 bool ssgiTracedThisFrame{false};
+// The SSGI trace supplies this frame's ambient occlusion and GTAO is skipped.
+bool ssgiAoThisFrame{false};
+// Why SSGI did or did not trace in the last frame (editor diagnostics).
+const char* ssgiStatus{"not rendered yet"};
 AccelerationStructureManager accelerationStructures;
 bool rayTracingBlasDirty{true};
 // TLAS input is reconstructed only when ECS render state changes. Each

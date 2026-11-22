@@ -8,6 +8,8 @@ import Common.Displacement;
 import Common.DdgiCommon;
 import Common.DeferredLocalLighting;
 import Common.HiZTrace;
+import Common.WetSurface;
+import Weather.RainOcclusionCommon;
 import Common.ScreenSpaceReflection;
 
 // GENERATED_SHADER_GRAPH_DECLARATIONS
@@ -99,6 +101,9 @@ import Common.MeshletDraw;
 #error The visibility resolve needs its material class
 #endif
 import Common.MeshletDraw;
+// Raindrop ripple slope per pixel (visibility_ripples.slang), valid wherever
+// a puddle can be; zero elsewhere.
+[[vk::binding(6, 2)]] Texture2D<float2> rippleSlopes;
 // The prepass already rejected cutout texels; compute cannot discard.
 #define FORWARD_DISCARD {}
 // Screen-space inputs and the BRDF LUT have one mip: no derivatives needed.
@@ -133,6 +138,8 @@ static const uint PBR_DEBUG_METALLIC = 8u;
 static const uint PBR_DEBUG_AO = 9u;
 static const uint PBR_DEBUG_REFLECTIONS = 10u;
 static const uint PBR_DEBUG_SSR_CONFIDENCE = 11u;
+static const uint PBR_DEBUG_INDIRECT_DIFFUSE = 12u;
+static const uint PBR_DEBUG_SSGI_BOUNCE = 13u;
 
 [[vk::binding(1, 0)]] ConstantBuffer<RendererFrameData> frame;
 [[vk::binding(5, 0)]] StructuredBuffer<RendererInstanceData> visibleInstances;
@@ -158,12 +165,18 @@ static const uint SCREEN_SPACE_EFFECTS_LOCAL_SHADOWS = 8u;
 static const uint SCREEN_SPACE_EFFECTS_TILE_LIGHTS = 16u;
 // Local lights are added by the deferred compute pass (Game View only).
 static const uint SCREEN_SPACE_EFFECTS_DEFERRED_LOCAL = 32u;
+// The SSGI trace also produced this view's ambient occlusion, in the alpha
+// of screenSpaceGi; the GTAO pass did not run (PostProcess/ssgi_trace.slang).
+static const uint SCREEN_SPACE_EFFECTS_SSGI_AO = 128u;
 [[vk::binding(26, 0)]] StructuredBuffer<uint> tileLightIndices;
 // Screen-space reflections (Passes/SsrPass): this frame's closest-surface
 // depth pyramid (level 0 included) and the previous frame's lit colour with
 // its mip chain. Traced only while bit 6 of `screenSpaceEffects` is set.
 [[vk::binding(27, 0)]] Sampler2D ssrClosestDepth;
 [[vk::binding(28, 0)]] Sampler2D ssrRadiance;
+// Height of the highest surface above each world-XZ texel (RainOcclusionPass):
+// rain wets only what has open sky above it.
+[[vk::binding(29, 0)]] Sampler2D<uint> rainOcclusionMap;
 // World-space ray-traced probes. The volume is per frame and view independent,
 // so Scene View samples it as well; gridMin.w is zero while it holds no data.
 [[vk::binding(21, 0)]] Sampler2D ddgiIrradianceAtlas;
@@ -443,65 +456,7 @@ float foliageNDotL(bool doubleSided, float3 normal, float3 lightDirection)
 // surface smooths; puddles of standing water collect on upward-facing ground
 // and turn it into a flat dielectric mirror, optionally rippled by raindrops.
 
-float wetHash(float2 p)
-{
-    p = frac(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return frac(p.x * p.y);
-}
-
-float wetValueNoise(float2 p)
-{
-    const float2 cell = floor(p);
-    const float2 f = frac(p);
-    const float2 u = f * f * (3.0 - 2.0 * f);
-    return lerp(lerp(wetHash(cell), wetHash(cell + float2(1.0, 0.0)), u.x),
-                lerp(wetHash(cell + float2(0.0, 1.0)), wetHash(cell + float2(1.0, 1.0)), u.x), u.y);
-}
-
-// Low-frequency puddle mask in [0, 1]; world XZ divided by the puddle size.
-float wetPuddleNoise(float2 p)
-{
-    return wetValueNoise(p) * 0.6 + wetValueNoise(p * 2.37 + 17.1) * 0.3 + wetValueNoise(p * 5.11 - 3.7) * 0.1;
-}
-
-// Horizontal slope (d height / dx, d height / dz) of expanding raindrop
-// rings. Every cell of a unit grid holds one drop that lands at a random
-// time and place each cycle; a ring travels up to 0.9 cells, so the 3x3
-// neighbourhood is summed and rings cross cell borders. `density` is the
-// share of cells whose drop falls this cycle.
-float2 wetRippleLayer(float2 p, float time, float seed, float density, float rate)
-{
-    const float2 cell = floor(p);
-    const float2 local = p - cell;
-    float2 slope = float2(0.0, 0.0);
-    [unroll] for (int y = -1; y <= 1; ++y)
-    {
-        [unroll] for (int x = -1; x <= 1; ++x)
-        {
-            const float2 neighbour = cell + float2(x, y);
-            const float phase = wetHash(neighbour + seed);
-            const float cycle = time * rate + phase;
-            // A new random landing spot and a new chance to fall every cycle.
-            const float2 cycleSeed = neighbour + seed + floor(cycle) * 7.31;
-            // Branch-free on purpose: a `continue` here (or any branch around
-            // the ripple sum) made the NVIDIA compiler schedule the whole
-            // visibility resolve worse, +0.2 to +1.2 ms at 1080p on Bistro.
-            const float falls = wetHash(cycleSeed + 19.3) > density ? 0.0 : 1.0;
-            const float age = frac(cycle);
-            const float2 centre = float2(x, y) + 0.15 + 0.7 * float2(wetHash(cycleSeed + 3.1), wetHash(cycleSeed + 7.7));
-            const float2 delta = local - centre;
-            const float radius = length(delta);
-            const float front = age * 0.9;
-            // A train of two crests behind the front, fading as the ring grows.
-            const float offset = radius - front;
-            const float envelope = saturate(1.0 - abs(offset + 0.06) * 9.0) * (1.0 - age) * (1.0 - age);
-            const float wave = cos(offset * 55.0) * envelope * falls;
-            slope += delta * (radius > 1.0e-4 ? wave / radius : 0.0);
-        }
-    }
-    return slope;
-}
+// wetHash, wetPuddleNoise and the raindrop ripples: Common/WetSurface.slang.
 
 // Screen-space reflections against SsrPass's inputs (Common/ScreenSpaceReflection).
 ReflectionCandidate screenSpaceReflectionAt(float2 pixel, float3 worldPosition, float3 reflectionDirection,
@@ -509,6 +464,15 @@ ReflectionCandidate screenSpaceReflectionAt(float2 pixel, float3 worldPosition, 
 {
     return traceScreenSpaceReflection(ssrClosestDepth, ssrRadiance, frame, pixel, worldPosition, reflectionDirection,
                                       roughness);
+}
+
+// Screen-space ambient occlusion of this view: the SSGI trace's while it
+// ran this frame, GTAO's otherwise.
+float dynamicAmbientOcclusion(float2 uv)
+{
+    if ((frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_SSGI_AO) != 0u)
+        return screenSample(screenSpaceGi, uv).a;
+    return screenSample(gtaoVisibility, uv).r;
 }
 
 ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
@@ -720,7 +684,10 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     // Rain wetness. World-space and view independent, so Scene View shows it too.
     if (frame.wetnessParams.x > 0.0)
     {
-        const float wetness = saturate(frame.wetnessParams.x);
+        // Only what the rain can reach gets wet: nothing under roofs,
+        // awnings and balconies (RainOcclusionPass), with a soft drip edge.
+        const float wetness = saturate(frame.wetnessParams.x) *
+                              rainExposure(rainOcclusionMap, frame.rainOcclusion, input.worldPosition, geometricNormal);
         // Ground takes the full rain; walls stay damp, ceilings and the
         // undersides of eaves stay dry.
         const float upFacing = saturate((geometricNormal.y - 0.55) / 0.35);
@@ -745,16 +712,15 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
             float3 waterNormal = geometricNormal;
             if (frame.wetnessParams.w > 0.0 && frame.rainParams.x > 0.0)
             {
-                const float time = frame.windGustFrequencyTime.z;
-                // Frequency raises both how many drop sites are hit per cycle
-                // and how fast the cycles run.
-                const float frequency = max(frame.rainParams.y, 0.0);
-                const float density = saturate((0.25 + 0.75 * frame.rainParams.x) * frequency);
-                const float rate = 1.1 * max(sqrt(frequency), 0.1);
-                // Two overlapping drop grids: rippleSize apart and 0.6 of it.
-                const float2 p = input.worldPosition.xz / max(frame.rainParams.z, 0.05);
-                const float2 slope = wetRippleLayer(p, time, 0.0, density, rate) +
-                                     0.7 * wetRippleLayer(p * 1.7 + 0.37, time * 1.27, 11.0, density, rate);
+#if FORWARD_VISIBILITY_RESOLVE
+                // Precomputed per pixel by visibility_ripples.slang: the
+                // 18-drop sum inlined here cost every resolved pixel the
+                // registers of the ripple loop (~0.4 ms at 1080p on Bistro).
+                const float2 slope = rippleSlopes.Load(int3(int2(input.position.xy), 0));
+#else
+                const float2 slope = wetRippleSlope(input.worldPosition.xz, frame.windGustFrequencyTime.z,
+                                                    frame.rainParams);
+#endif
                 waterNormal = normalize(geometricNormal + float3(slope.x, 0.0, slope.y) * 0.16 * frame.wetnessParams.w);
             }
             normal = normalize(lerp(normal, waterNormal, puddle));
@@ -873,7 +839,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     if (frame.gtaoDebugView != 0u && frame.screenSpaceEffects != 0u)
     {
         ForwardFragmentOutput debugOutput;
-        const float visibility = screenSample(gtaoVisibility, input.position.xy / frame.clusteredViewportNearFar.xy).r;
+        const float visibility = dynamicAmbientOcclusion(input.position.xy / frame.clusteredViewportNearFar.xy);
         debugOutput.color = float4(visibility.xxx, baseColor.a);
 #if FORWARD_OUTPUT_VELOCITY
         float2 previousNdc = input.previousClip.xy / input.previousClip.w;
@@ -1125,8 +1091,8 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     // texture yet. Sampling the Game View result there mixes two unrelated
     // screen spaces and produces hard viewport-aligned seams.
     const float dynamicAo = frame.screenSpaceEffects != 0u && frame.pbrDebugView != PBR_DEBUG_NO_GTAO
-        ? screenSample(gtaoVisibility, input.position.xy /
-            float2(frame.clusteredViewportNearFar.x, frame.clusteredViewportNearFar.y)).r
+        ? dynamicAmbientOcclusion(input.position.xy /
+            float2(frame.clusteredViewportNearFar.x, frame.clusteredViewportNearFar.y))
         : 1.0;
     // Material and screen-space visibility both describe indirect-light
     // accessibility, so neither is allowed to brighten the other.  The
@@ -1200,6 +1166,15 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     else if (frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE)
         color = !ssrTraced ? float3(0.0, 0.0, 0.08)
                            : lerp(float3(0.6, 0.0, 0.0), float3(0.0, 1.0, 0.0), screenSpaceReflection.confidence);
+    else if (frame.pbrDebugView == PBR_DEBUG_INDIRECT_DIFFUSE)
+        color = indirectDiffuse * diffuseAO + bouncedDiffuse;
+    else if (frame.pbrDebugView == PBR_DEBUG_SSGI_BOUNCE)
+        // Magenta: SSGI did not trace this frame. Otherwise the raw SSGI
+        // irradiance before albedo, so dark materials do not hide it.
+        color = (frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_SSGI) == 0u
+                    ? float3(1.0, 0.0, 1.0)
+                    : screenSample(screenSpaceGi, input.position.xy /
+                          float2(frame.clusteredViewportNearFar.x, frame.clusteredViewportNearFar.y)).rgb;
 
     ForwardFragmentOutput output;
     output.color = float4(color, baseColor.a);

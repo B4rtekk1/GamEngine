@@ -41,6 +41,8 @@ class RainPass final {
 
     /** Drops at intensity 1. */
     static constexpr std::uint32_t MaxDrops = 24000;
+    /** Splash slots at intensity 1; each fires a short crown per cycle. */
+    static constexpr std::uint32_t MaxSplashes = 4000;
 
     RainPass() = default;
     ~RainPass();

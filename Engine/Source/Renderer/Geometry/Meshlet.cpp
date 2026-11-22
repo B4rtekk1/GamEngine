@@ -72,8 +72,8 @@ void finish_meshlet(Mesh& mesh, const std::uint32_t firstVertex, const std::uint
     mesh.meshlets.push_back(result);
 }
 
-[[nodiscard]] AABB bounds_for_indices(const Mesh& mesh, const std::uint32_t firstIndex,
-                                      const std::uint32_t indexCount) noexcept {
+[[nodiscard]] AABB bounds_for_indices(const Mesh& mesh, const std::vector<std::uint32_t>& indices,
+                                      const std::uint32_t firstIndex, const std::uint32_t indexCount) noexcept {
     AABB bounds{
         .min = Vec3{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
                     std::numeric_limits<float>::max()},
@@ -81,7 +81,7 @@ void finish_meshlet(Mesh& mesh, const std::uint32_t firstVertex, const std::uint
                     std::numeric_limits<float>::lowest()},
     };
     for (std::uint32_t offset = 0; offset < indexCount; ++offset) {
-        const Vec3& position = mesh.vertices[mesh.indices[firstIndex + offset]].position;
+        const Vec3& position = mesh.vertices[indices[firstIndex + offset]].position;
         bounds.min.setX(std::min(bounds.min.x(), position.x()));
         bounds.min.setY(std::min(bounds.min.y(), position.y()));
         bounds.min.setZ(std::min(bounds.min.z(), position.z()));
@@ -90,6 +90,11 @@ void finish_meshlet(Mesh& mesh, const std::uint32_t firstVertex, const std::uint
         bounds.max.setZ(std::max(bounds.max.z(), position.z()));
     }
     return bounds;
+}
+
+[[nodiscard]] AABB bounds_for_indices(const Mesh& mesh, const std::uint32_t firstIndex,
+                                      const std::uint32_t indexCount) noexcept {
+    return bounds_for_indices(mesh, mesh.indices, firstIndex, indexCount);
 }
 
 [[nodiscard]] std::uint32_t morton_code(const Vec3& point, const AABB& bounds) noexcept {
@@ -123,12 +128,13 @@ void finish_meshlet(Mesh& mesh, const std::uint32_t firstVertex, const std::uint
 // the range changes. In source order meshlets were vertex-bound (Bistro:
 // ~46 triangles for ~62 vertices), so mesh shaders shaded ~2.5x the vertices
 // a post-transform cache does.
-void optimize_meshlet_triangle_order(Mesh& mesh, const std::uint32_t firstIndex, const std::uint32_t indexCount,
+void optimize_meshlet_triangle_order(const Mesh& mesh, std::vector<std::uint32_t>& indices,
+                                     const std::uint32_t firstIndex, const std::uint32_t indexCount,
                                      const MeshletBuildOptions options) {
     const std::uint32_t triangleCount = indexCount / 3U;
     if (triangleCount < 2U || options.maxTriangles < 2U)
         return;
-    const auto source = mesh.indices.begin() + firstIndex;
+    const auto source = indices.begin() + firstIndex;
 
     // Section-local vertex ids keep the working set proportional to the range.
     std::vector<std::uint32_t> uniqueVertices(source, source + indexCount);
@@ -159,7 +165,7 @@ void optimize_meshlet_triangle_order(Mesh& mesh, const std::uint32_t firstIndex,
         materials[triangle] = mesh.vertices[source[triangle * 3U]].materialIndex;
 
     // Spatial fallback order.
-    const AABB bounds = bounds_for_indices(mesh, firstIndex, indexCount);
+    const AABB bounds = bounds_for_indices(mesh, indices, firstIndex, indexCount);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> seeds(triangleCount);
     for (std::uint32_t triangle = 0; triangle < triangleCount; ++triangle) {
         const Vec3 centroid = (mesh.vertices[source[triangle * 3U]].position +
@@ -402,6 +408,67 @@ void subdivide_render_sections(Mesh& mesh, const std::uint32_t targetMeshlets) {
     mesh.renderSections = std::move(sections);
 }
 
+bool append_meshlets(Mesh& mesh, std::vector<std::uint32_t>& indices, const std::uint32_t firstIndex,
+                     const std::uint32_t indexCount, const MeshletBuildOptions options) {
+    if (options.maxVertices == 0 || options.maxVertices > MeshletBuildOptions::MaxVertices ||
+        options.maxTriangles == 0 || options.maxTriangles > MeshletBuildOptions::MaxTriangles)
+        return false;
+    if (indexCount == 0 || indexCount % 3U != 0U || firstIndex > indices.size() ||
+        indexCount > indices.size() - firstIndex)
+        return false;
+    optimize_meshlet_triangle_order(mesh, indices, firstIndex, indexCount, options);
+    std::array<std::uint32_t, MeshletBuildOptions::MaxVertices> localVertices{};
+    std::uint32_t localCount = 0;
+    std::uint32_t vertexStart = static_cast<std::uint32_t>(mesh.meshletVertices.size());
+    std::uint32_t triangleStart = static_cast<std::uint32_t>(mesh.meshletTriangles.size());
+    std::uint32_t material = 0;
+    bool active = false;
+    for (std::size_t source = firstIndex; source < static_cast<std::size_t>(firstIndex) + indexCount;
+         source += 3U) {
+        const std::array<std::uint32_t, 3> triangle{indices[source], indices[source + 1U],
+                                                    indices[source + 2U]};
+        const std::uint32_t triangleMaterial = mesh.vertices[triangle[0]].materialIndex;
+        if (mesh.vertices[triangle[1]].materialIndex != triangleMaterial ||
+            mesh.vertices[triangle[2]].materialIndex != triangleMaterial)
+            return false;
+        std::uint32_t additional = 0;
+        for (const std::uint32_t index : triangle) {
+            if (std::find(localVertices.begin(), localVertices.begin() + localCount, index) ==
+                localVertices.begin() + localCount)
+                ++additional;
+        }
+        const bool needsFlush =
+            active && (triangleMaterial != material || localCount + additional > options.maxVertices ||
+                       mesh.meshletTriangles.size() - triangleStart >= options.maxTriangles);
+        if (needsFlush) {
+            finish_meshlet(mesh, vertexStart, triangleStart, material);
+            localCount = 0;
+            vertexStart = static_cast<std::uint32_t>(mesh.meshletVertices.size());
+            triangleStart = static_cast<std::uint32_t>(mesh.meshletTriangles.size());
+            active = false;
+        }
+        if (!active) {
+            material = triangleMaterial;
+            active = true;
+        }
+        std::uint32_t local[3]{};
+        for (std::size_t corner = 0; corner < triangle.size(); ++corner) {
+            const auto found =
+                std::find(localVertices.begin(), localVertices.begin() + localCount, triangle[corner]);
+            if (found == localVertices.begin() + localCount) {
+                localVertices[localCount] = triangle[corner];
+                mesh.meshletVertices.push_back(triangle[corner]);
+                local[corner] = localCount++;
+            } else
+                local[corner] = static_cast<std::uint32_t>(found - localVertices.begin());
+        }
+        mesh.meshletTriangles.push_back(local[0] | (local[1] << 8U) | (local[2] << 16U));
+    }
+    if (active)
+        finish_meshlet(mesh, vertexStart, triangleStart, material);
+    return true;
+}
+
 bool build_meshlets(Mesh& mesh, const MeshletBuildOptions options) {
     if (options.maxVertices == 0 || options.maxVertices > MeshletBuildOptions::MaxVertices ||
         options.maxTriangles == 0 || options.maxTriangles > MeshletBuildOptions::MaxTriangles || mesh.indices.empty() ||
@@ -414,63 +481,13 @@ bool build_meshlets(Mesh& mesh, const MeshletBuildOptions options) {
     mesh.meshlets.clear();
     mesh.meshletVertices.clear();
     mesh.meshletTriangles.clear();
+    // Automatic LOD levels reference the meshlet stream; they are rebuilt by
+    // build_mesh_lods() after the base level.
+    mesh.lodIndices.clear();
     mesh.meshlets.reserve((mesh.indices.size() / 3U + options.maxTriangles - 1U) / options.maxTriangles);
 
-    const auto buildRange = [&](const std::uint32_t firstIndex, const std::uint32_t indexCount) -> bool {
-        if (indexCount == 0 || indexCount % 3U != 0U || firstIndex > mesh.indices.size() ||
-            indexCount > mesh.indices.size() - firstIndex)
-            return false;
-        optimize_meshlet_triangle_order(mesh, firstIndex, indexCount, options);
-        std::array<std::uint32_t, MeshletBuildOptions::MaxVertices> localVertices{};
-        std::uint32_t localCount = 0;
-        std::uint32_t vertexStart = static_cast<std::uint32_t>(mesh.meshletVertices.size());
-        std::uint32_t triangleStart = static_cast<std::uint32_t>(mesh.meshletTriangles.size());
-        std::uint32_t material = 0;
-        bool active = false;
-        for (std::size_t source = firstIndex; source < static_cast<std::size_t>(firstIndex) + indexCount;
-             source += 3U) {
-            const std::array<std::uint32_t, 3> triangle{mesh.indices[source], mesh.indices[source + 1U],
-                                                        mesh.indices[source + 2U]};
-            const std::uint32_t triangleMaterial = mesh.vertices[triangle[0]].materialIndex;
-            if (mesh.vertices[triangle[1]].materialIndex != triangleMaterial ||
-                mesh.vertices[triangle[2]].materialIndex != triangleMaterial)
-                return false;
-            std::uint32_t additional = 0;
-            for (const std::uint32_t index : triangle) {
-                if (std::find(localVertices.begin(), localVertices.begin() + localCount, index) ==
-                    localVertices.begin() + localCount)
-                    ++additional;
-            }
-            const bool needsFlush =
-                active && (triangleMaterial != material || localCount + additional > options.maxVertices ||
-                           mesh.meshletTriangles.size() - triangleStart >= options.maxTriangles);
-            if (needsFlush) {
-                finish_meshlet(mesh, vertexStart, triangleStart, material);
-                localCount = 0;
-                vertexStart = static_cast<std::uint32_t>(mesh.meshletVertices.size());
-                triangleStart = static_cast<std::uint32_t>(mesh.meshletTriangles.size());
-                active = false;
-            }
-            if (!active) {
-                material = triangleMaterial;
-                active = true;
-            }
-            std::uint32_t local[3]{};
-            for (std::size_t corner = 0; corner < triangle.size(); ++corner) {
-                const auto found =
-                    std::find(localVertices.begin(), localVertices.begin() + localCount, triangle[corner]);
-                if (found == localVertices.begin() + localCount) {
-                    localVertices[localCount] = triangle[corner];
-                    mesh.meshletVertices.push_back(triangle[corner]);
-                    local[corner] = localCount++;
-                } else
-                    local[corner] = static_cast<std::uint32_t>(found - localVertices.begin());
-            }
-            mesh.meshletTriangles.push_back(local[0] | (local[1] << 8U) | (local[2] << 16U));
-        }
-        if (active)
-            finish_meshlet(mesh, vertexStart, triangleStart, material);
-        return true;
+    const auto buildRange = [&](const std::uint32_t firstIndex, const std::uint32_t indexCount) {
+        return append_meshlets(mesh, mesh.indices, firstIndex, indexCount, options);
     };
     if (mesh.renderSections.empty()) {
         if (!buildRange(0, static_cast<std::uint32_t>(mesh.indices.size())))

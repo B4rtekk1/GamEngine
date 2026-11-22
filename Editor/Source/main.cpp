@@ -170,11 +170,17 @@ findEngineShaderDirectory(const std::filesystem::path& buildDirectory) {
     if (std::filesystem::is_regular_file(bundled / "Forward/forward_pbr.slang"))
         return bundled;
 
-#ifndef GE_DISTRIBUTION_BUILD
-    const auto development = std::filesystem::path{GAMEENGINE_SOURCE_DIR} / "Engine/Shaders";
-    if (std::filesystem::is_regular_file(development / "Forward/forward_pbr.slang"))
-        return development;
+    // A portable package must never fall back to the source tree it was built
+    // from. A distribution-configured Editor launched from its own build
+    // directory (no ShaderSources beside it, CMakeCache.txt above it) is still
+    // a development run and reads the live sources.
+    bool allowSourceTree = true;
+#ifdef GE_DISTRIBUTION_BUILD
+    allowSourceTree = findDevelopmentBuildDirectory(editorRoot).has_value();
 #endif
+    const auto development = std::filesystem::path{GAMEENGINE_SOURCE_DIR} / "Engine/Shaders";
+    if (allowSourceTree && std::filesystem::is_regular_file(development / "Forward/forward_pbr.slang"))
+        return development;
 
     throw std::runtime_error("Shader Graph sources are not available. Reinstall the GamEngine Editor.");
 }

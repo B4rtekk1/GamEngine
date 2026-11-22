@@ -41,7 +41,7 @@ target_include_directories(RenderGraphTests PRIVATE "${PROJECT_SOURCE_DIR}/Engin
 gameengine_enable_warnings(RenderGraphTests)
 gameengine_enable_sanitizers(RenderGraphTests)
 
-add_executable(PhysicsMeshTests PhysicsMeshTests.cpp PhysXPhysicsTests.cpp TextureCookerTests.cpp ScriptSystemTests.cpp ConsoleTests.cpp GlobalIlluminationBenchmark.cpp BistroBenchmark.cpp CameraControllerTests.cpp)
+add_executable(PhysicsMeshTests PhysicsMeshTests.cpp MeshLodTests.cpp PhysXPhysicsTests.cpp TextureCookerTests.cpp ScriptSystemTests.cpp ConsoleTests.cpp GlobalIlluminationBenchmark.cpp BistroBenchmark.cpp CameraControllerTests.cpp)
 target_link_libraries(PhysicsMeshTests PRIVATE Engine GTest::gtest_main)
 gameengine_enable_warnings(PhysicsMeshTests)
 gameengine_enable_sanitizers(PhysicsMeshTests)

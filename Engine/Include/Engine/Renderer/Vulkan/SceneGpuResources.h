@@ -102,6 +102,9 @@ class SceneGpuResources final {
         std::uint32_t meshletCount{0};
         std::uint32_t firstMeshletCluster{0};
         std::uint32_t meshletClusterRoot{0};
+        /// Global index + 1 of the section's first automatic LOD node in the
+        /// meshlet-cluster heap; 0 when the section has no LOD chain.
+        std::uint32_t lodChain{0};
         float lod1Distance{28.0F};
         float lod2Distance{60.0F};
         std::uint32_t firstInstance{0};

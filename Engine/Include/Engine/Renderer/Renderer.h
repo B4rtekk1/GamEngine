@@ -159,6 +159,8 @@ class Renderer final {
     /** Whether the initialized device can trace DDGI (cluster ray tracing). */
     [[nodiscard]] bool ddgiSupported() const noexcept;
     [[nodiscard]] DdgiStatistics ddgiStatistics() const noexcept;
+    /** "traced", or why SSGI was skipped in the last rendered frame. */
+    [[nodiscard]] const char* ssgiStatus() const noexcept;
     [[nodiscard]] VsmStatistics vsmStatistics() const noexcept;
     /** Debug: copies the next frame's lit HDR scene (pre-TAA) back to the CPU. */
     void requestHdrCapture() noexcept;

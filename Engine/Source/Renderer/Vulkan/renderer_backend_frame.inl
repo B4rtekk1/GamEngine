@@ -502,9 +502,21 @@ void updateUniformBuffer(const uint32_t frame) {
     const bool ssgiTracedPreviousFrame = ssgiTracedThisFrame;
     ssgiTracedThisFrame = renderGameViewport && ssgiSettings.quality != SsgiQuality::Off && !msaa.enabled() &&
                           ssgiPass.resultView() != VK_NULL_HANDLE && !ddgiTracedThisFrame;
+    ssgiStatus = ssgiTracedThisFrame                         ? "traced"
+                 : !renderGameViewport                         ? "off: Scene View is rendered (open Game View / Play)"
+                 : ssgiSettings.quality == SsgiQuality::Off    ? "off: GI mode is Off"
+                 : ddgiTracedThisFrame                         ? "off: DDGI replaces it"
+                 : msaa.enabled()                              ? "off: MSAA is on (SSGI needs TAA/FXAA/none)"
+                                                               : "off: SSGI targets missing";
     // Histories left over from before SSGI was off belong to an older camera.
     if (ssgiTracedThisFrame && !ssgiTracedPreviousFrame)
         ssgiPass.reset();
+    // SSGI's visibility bitmask already holds the occlusion GTAO would
+    // march for again (1.1 ms at 1080p on an RTX 3050 Laptop), so a traced
+    // frame takes its AO from SSGI. The Raw and Filtered debug views show
+    // GTAO's own stages and keep it running; Full shows the AO in use.
+    ssgiAoThisFrame = ssgiTracedThisFrame && gtaoDebugView != GtaoDebugView::Raw &&
+                      gtaoDebugView != GtaoDebugView::Filtered;
     // SSR needs the prepass depth of a single-sample Game View. It reflects
     // last frame's colour, so the first frame after enabling only captures.
     const bool ssrActivePreviousFrame = ssrActiveThisFrame;
@@ -518,6 +530,10 @@ void updateUniformBuffer(const uint32_t frame) {
     ssgiViewToPreviousClip =
         Mat4{(previousGameCameraValid ? previousGameProjection.native() * previousGameView.native()
                                       : currentProjection.native() * currentView.native()) *
+             glm::inverse(currentView.native())};
+    ssgiCurrentViewProjection = Mat4{currentProjection.native() * currentView.native()};
+    ssgiViewToRadianceClip =
+        Mat4{(ssgiRadianceCameraValid ? ssgiRadianceViewProjection : ssgiCurrentViewProjection).native() *
              glm::inverse(currentView.native())};
     UniformBufferObject data{
         currentView, currentProjection, Mat4{glm::inverse(currentProjection.native())},
@@ -830,6 +846,7 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
     static const ProfileNameId ssrCaptureProfileName = Profiler::registerName("SSR.Capture");
     static const ProfileNameId volumetricFogProfileName = Profiler::registerName("Volumetric Fog");
     static const ProfileNameId rainProfileName = Profiler::registerName("Rain");
+    static const ProfileNameId rainOcclusionProfileName = Profiler::registerName("Rain Occlusion");
     const bool renderSceneViewport = editorUiActive && sceneViewportRendered;
     // Scene View replaces the embedded Game View in the editor.  Do
     // not submit hidden Game View work: this also makes the shared
@@ -1072,6 +1089,19 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
         const bool hizEnabled =
             hasHiZResources && (canUseHiZOcclusionCulling() || (mainLightShadows && renderGameViewport));
 
+        // Rebuilt only after a camera region change or a scene edit; every
+        // reader (forward, visibility resolve, ripples, rain) comes later.
+        gpuTimestampProfiler.beginZone(commandBuffer, currentFrame, rainOcclusionProfileName);
+        rainOcclusion.record(commandBuffer, currentFrame,
+                             {.instances = gpuSceneInstanceBuffers[currentFrame].handle(),
+                              .meshes = gpuSceneMeshBuffers[currentFrame].handle(),
+                              .meshlets = meshletBuffer.handle(),
+                              .meshletVertices = meshletVertexBuffer.handle(),
+                              .meshletTriangles = meshletTriangleBuffer.handle(),
+                              .vertices = vertexBuffer.handle(),
+                              .instanceCount = static_cast<std::uint32_t>(sceneGpu.database.instances().size()),
+                              .meshletCount = globalMeshletCount});
+        gpuTimestampProfiler.endZone(commandBuffer, currentFrame);
         if (meshletForwardReady) {
             const std::uint32_t excludeFoliagePipeline = meshletSkipsFoliage ? 1U : 0U;
             meshletCullingUniformBuffers[currentFrame].update(
@@ -1983,7 +2013,7 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
         }
         // Scene View does not run the GTAO graph. Bootstrap its white AO
         // texture here only when it is the active viewport.
-        if (!renderGameViewport && !gtaoPass.resultInitialized())
+        if ((!renderGameViewport || ssgiAoThisFrame) && !gtaoPass.resultInitialized())
             gtaoPass.initialize(commandBuffer);
         // Forward always binds the SSGI result, so it must be black and
         // sampleable before any view draws. A traced frame bootstraps it on
@@ -2236,38 +2266,43 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
             // before forward shading (Bistro at night, RTX 3050 Laptop:
             // +0.2 ms per frame over the sequential path). Only the Hi-Z
             // pyramid, which overlaps the raster-bound forward pass, goes to
-            // async compute (-0.4 ms per frame over sequential).
+            // async compute (-0.09 ms per frame over graphics, Bistro night
+            // wet, RTX 3050 Laptop, alternating full-frame A/B).
             const auto gtaoQueue = RenderGraph::Queue::Graphics;
             const auto hiZQueue = renderPath == RenderPath::AsyncCompute && vulkanDevice.hasAsyncComputeQueue()
                                       ? RenderGraph::Queue::AsyncCompute
                                       : RenderGraph::Queue::Graphics;
             const DepthBuffer& gtaoDepth = msaa.enabled() ? hiZDepthBuffer : depthBuffer;
             const Mat4 inverseProjection{glm::inverse(cameraController.camera()->projectionMatrix().native())};
-            viewportFrameGraph.addPass(
-                "GTAO", gtaoQueue,
-                [&](RenderGraph::PassBuilder& builder) {
-                    builder.read(graphDepth, RenderGraph::TextureUsage::DepthReadCompute);
-                    if (graphViewNormal)
-                        builder.read(graphViewNormal, RenderGraph::TextureUsage::SampledReadCompute);
-                    builder.write(graphAo, RenderGraph::TextureUsage::StorageWriteCompute);
-                    builder.setFinalTextureState(graphAo, {.stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                                           .access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                                           .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                                           .write = false});
-                },
-                [&](const VkCommandBuffer buffer) {
-                    // Timestamps stay on graphics; async compute gets a label only.
-                    if (gtaoQueue == RenderGraph::Queue::Graphics)
-                        gpuTimestampProfiler.beginZone(buffer, currentFrame, gtaoProfileName);
-                    gtaoPass.record(buffer, currentFrame,
-                                    taaResolveActive ? static_cast<std::uint32_t>(submittedFrameValue) : 0U,
-                                    gtaoDepth.imageView(), gtaoDepth.sampler(),
-                                    msaa.enabled() ? gtaoDepth.imageView() : gtaoViewNormalBuffer.imageView(),
-                                    msaa.enabled() ? gtaoDepth.sampler() : gtaoViewNormalBuffer.sampler(),
-                                    !msaa.enabled(), inverseProjection, {.graphOwnsResultState = true});
-                    if (gtaoQueue == RenderGraph::Queue::Graphics)
-                        gpuTimestampProfiler.endZone(buffer, currentFrame);
-                });
+            // Without prepass normals SSGI does not trace, so GTAO runs.
+            ssgiAoThisFrame = ssgiAoThisFrame && graphViewNormal;
+            if (!ssgiAoThisFrame) {
+                viewportFrameGraph.addPass(
+                    "GTAO", gtaoQueue,
+                    [&](RenderGraph::PassBuilder& builder) {
+                        builder.read(graphDepth, RenderGraph::TextureUsage::DepthReadCompute);
+                        if (graphViewNormal)
+                            builder.read(graphViewNormal, RenderGraph::TextureUsage::SampledReadCompute);
+                        builder.write(graphAo, RenderGraph::TextureUsage::StorageWriteCompute);
+                        builder.setFinalTextureState(graphAo, {.stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                                               .access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                                               .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                               .write = false});
+                    },
+                    [&](const VkCommandBuffer buffer) {
+                        // Timestamps stay on graphics; async compute gets a label only.
+                        if (gtaoQueue == RenderGraph::Queue::Graphics)
+                            gpuTimestampProfiler.beginZone(buffer, currentFrame, gtaoProfileName);
+                        gtaoPass.record(buffer, currentFrame,
+                                        taaResolveActive ? static_cast<std::uint32_t>(submittedFrameValue) : 0U,
+                                        gtaoDepth.imageView(), gtaoDepth.sampler(),
+                                        msaa.enabled() ? gtaoDepth.imageView() : gtaoViewNormalBuffer.imageView(),
+                                        msaa.enabled() ? gtaoDepth.sampler() : gtaoViewNormalBuffer.sampler(),
+                                        !msaa.enabled(), inverseProjection, {.graphOwnsResultState = true});
+                        if (gtaoQueue == RenderGraph::Queue::Graphics)
+                            gpuTimestampProfiler.endZone(buffer, currentFrame);
+                    });
+            }
             viewportFrameGraph.exportTexture(graphAo);
             RenderGraph::TextureHandle graphSsgi{};
             if (ssgiTracedThisFrame && graphViewNormal) {
@@ -2290,7 +2325,8 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
                                                  .viewNormalView = gtaoViewNormalBuffer.imageView(),
                                                  .viewNormalSampler = gtaoViewNormalBuffer.sampler(),
                                                  .projection = cameraController.camera()->projectionMatrix(),
-                                                 .viewToPreviousClip = ssgiViewToPreviousClip};
+                                                 .viewToPreviousClip = ssgiViewToPreviousClip,
+                                                 .viewToRadianceClip = ssgiViewToRadianceClip};
                 // Same inputs as GTAO, so it shares GTAO's queue.
                 viewportFrameGraph.addPass(
                     "SSGI", gtaoQueue,
@@ -2313,6 +2349,8 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
                     });
                 viewportFrameGraph.exportTexture(graphSsgi);
             } else {
+                if (ssgiTracedThisFrame)
+                    ssgiStatus = "off: no prepass view normals";
                 ssgiTracedThisFrame = false;
                 if (!ssgiPass.initialized())
                     ssgiPass.initialize(commandBuffer);
@@ -2980,7 +3018,8 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
                     visibilityResolveThisFrame = false;
             const std::uint32_t screenSpaceEffects = gameScreenSpaceEffects | (localShadowsReadyThisFrame ? 8U : 0U) |
                                                      (tileLightsThisFrame ? 16U : 0U) |
-                                                     (deferredLocalThisFrame ? 32U : 0U);
+                                                     (deferredLocalThisFrame ? 32U : 0U) |
+                                                     (ssgiAoThisFrame && ssgiTracedThisFrame ? 128U : 0U);
             uniformBuffers[currentFrame].update(&screenSpaceEffects, sizeof(screenSpaceEffects),
                                                 offsetof(UniformBufferObject, screenSpaceEffects));
 
@@ -3116,7 +3155,17 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
                         .hdr = hdrBuffer.image(),
                         .hdrView = hdrBuffer.imageView(),
                         .surface = deferredLocalLighting.surfaceImage(),
-                        .surfaceView = deferredLocalLighting.surfaceData()};
+                        .surfaceView = deferredLocalLighting.surfaceData(),
+                        .frameUniforms = uniformBuffers[currentFrame].handle(),
+                        .depthView = depthBuffer.imageView(),
+                        .depthSampler = depthBuffer.sampler(),
+                        .viewNormalView = gtaoViewNormalBuffer.imageView(),
+                        .viewNormalSampler = gtaoViewNormalBuffer.sampler(),
+                        .rainOcclusion = rainOcclusion.descriptor(),
+                        // Same condition as the ripple branch of forward_pbr.slang
+                        // (applySurfaceUniforms clamps these into the frame UBO).
+                        .ripples = surfaceSettings.wetness > 0.0F && surfaceSettings.puddleCoverage > 0.0F &&
+                                   surfaceSettings.rainRipples > 0.0F && surfaceSettings.rainIntensity > 0.0F};
                     gpuTimestampProfiler.beginZone(commandBuffer, currentFrame, visibilityResolveProfileName);
                     const bool resolved =
                         visibilityBuffer.record(commandBuffer, currentFrame, shadowPass.descriptorSet(currentFrame),
@@ -3758,12 +3807,20 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
         }
     }
 
+    // Lighting debug views replace the lit colour in the HDR target. Feeding
+    // that to SSGI would make it gather its own (indirect-only) output and
+    // decay to black, and fog and rain would bury the view under the scene.
+    const bool lightingDebugView = pbrDebugView != PbrDebugView::FinalLighting ||
+                                   gtaoDebugView != GtaoDebugView::Off || shadowDebugView != ShadowDebugView::Off;
     // The finished opaque and water lighting is the radiance the next
-    // frame's SSGI trace gathers.
-    if (ssgiTracedThisFrame) {
+    // frame's SSGI trace gathers. Debug views keep the last lit capture;
+    // the trace reprojects it with the camera it was captured with.
+    if (ssgiTracedThisFrame && !lightingDebugView) {
         gpuTimestampProfiler.beginZone(commandBuffer, currentFrame, ssgiCaptureProfileName);
         ssgiPass.captureRadiance(commandBuffer, currentFrame, hdrBuffer.imageView(), hdrBuffer.sampler());
         gpuTimestampProfiler.endZone(commandBuffer, currentFrame);
+        ssgiRadianceViewProjection = ssgiCurrentViewProjection;
+        ssgiRadianceCameraValid = true;
     }
     // ...and the colour the next frame's screen-space reflections reflect.
     if (ssrActiveThisFrame) {
@@ -3774,7 +3831,7 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
     // Volumetric fog over the lit Game View, after the radiance captures (the
     // reflections and the next bounce must not carry the fog twice) and
     // before TAA. Its grid follows the swapchain and the quality preset.
-    if (renderGameViewport && fogSettings.enabled) {
+    if (renderGameViewport && fogSettings.enabled && !lightingDebugView) {
         const DepthBuffer& fogDepth = msaa.enabled() ? hiZDepthBuffer : depthBuffer;
         if (!volumetricFogPass.matches(swapchain.extent(), fogSettings.quality, fogDepth.imageView(),
                                        hdrBuffer.imageView())) {
@@ -3803,7 +3860,7 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer) {
     // Falling rain over the fogged scene: the streaks lie within a few metres,
     // where the fog barely attenuates. MSAA renders into a multisampled
     // target, which the single-sample streak pipeline does not match.
-    if (renderGameViewport && surfaceSettings.rainIntensity > 0.0F && !msaa.enabled()) {
+    if (renderGameViewport && surfaceSettings.rainIntensity > 0.0F && !msaa.enabled() && !lightingDebugView) {
         if (!rainPass.matches(HdrBuffer::Format, depthBuffer.format()))
             rainPass.create({.device = device,
                              .assets = &assetManager,
@@ -4801,6 +4858,15 @@ void drawFrame() {
     }
     {
         GE_PROFILE_SCOPE("Update Uniforms");
+        // Rain occlusion follows the view that is drawn: the editor's Scene
+        // View camera when it replaces the Game View.
+        const bool editorView = editorUiActive && sceneViewportActive;
+        const glm::vec3 rainCamera = editorView || !cameraController.camera()
+                                         ? cameraController.editorPosition().native()
+                                         : cameraController.camera()->position().native();
+        rainOcclusionParams = rainOcclusion.prepare(
+            rainCamera, registry.renderTopologyRevision(),
+            surfaceSettings.wetness > 0.0F || surfaceSettings.rainIntensity > 0.0F);
         updateUniformBuffer(currentFrame);
     }
     if (sceneViewportRendered) {

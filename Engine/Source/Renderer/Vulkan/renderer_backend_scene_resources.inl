@@ -5,6 +5,7 @@
 [[nodiscard]] static std::uint64_t decodedMeshSourceMemory(const Mesh& mesh) noexcept {
     std::uint64_t bytes = sizeof(Mesh) + mesh.vertices.capacity() * sizeof(Vertex) +
                           mesh.indices.capacity() * sizeof(std::uint32_t) +
+                          mesh.lodIndices.capacity() * sizeof(std::uint32_t) +
                           mesh.drawRanges.capacity() * sizeof(Mesh::DrawRange) +
                           mesh.renderSections.capacity() * sizeof(Mesh::RenderSection) +
                           mesh.meshlets.capacity() * sizeof(Meshlet) +
@@ -780,7 +781,8 @@ void createMeshBuffers() {
         }
         if (const auto found = geometryHeapAllocations.find(key); found != geometryHeapAllocations.end() &&
                                                                   found->second.vertexCount == mesh->vertices.size() &&
-                                                                  found->second.indexCount == mesh->indices.size()) {
+                                                                  found->second.indexCount ==
+                                                                      mesh->indices.size() + mesh->lodIndices.size()) {
             return MeshUploadRecord{found->second.firstIndex, found->second.firstVertex, {}};
         }
         if (const auto previous = geometryHeapAllocations.find(key); previous != geometryHeapAllocations.end()) {
@@ -788,11 +790,13 @@ void createMeshBuffers() {
             geometryHeapAllocations.erase(previous);
         }
         if (mesh->vertices.size() > std::numeric_limits<std::uint32_t>::max() ||
-            mesh->indices.size() > std::numeric_limits<std::uint32_t>::max()) {
+            mesh->indices.size() + mesh->lodIndices.size() > std::numeric_limits<std::uint32_t>::max()) {
             throw std::runtime_error("Scene geometry exceeds 32-bit draw limits");
         }
         const auto vertices = static_cast<std::uint32_t>(mesh->vertices.size());
-        const auto indices = static_cast<std::uint32_t>(mesh->indices.size());
+        // Automatic LOD triangles follow the base indices in the same
+        // allocation; indexed meshlet draws address them via material.y.
+        const auto indices = static_cast<std::uint32_t>(mesh->indices.size() + mesh->lodIndices.size());
         const MeshUploadRecord record{allocateRange(geometryHeapFreeIndices, indexCount, indices),
                                       allocateRange(geometryHeapFreeVertices, vertexCount, vertices),
                                       {}};
@@ -941,16 +945,20 @@ void createMeshBuffers() {
                                                     (static_cast<VkDeviceSize>(upload.firstVertex) + first));
             }
             const auto indicesPerChunk = static_cast<std::size_t>(uploadContext.capacity() / sizeof(std::uint32_t));
-            for (std::size_t first = 0; first < upload.mesh->indices.size(); first += indicesPerChunk) {
-                const auto count = std::min(indicesPerChunk, upload.mesh->indices.size() - first);
-                const auto bytes = static_cast<VkDeviceSize>(sizeof(std::uint32_t) * count);
-                const auto slice = uploadContext.allocate(bytes, alignof(std::uint32_t));
-                auto* const indices = static_cast<std::uint32_t*>(slice.mapped);
-                for (std::size_t i = 0; i < count; ++i)
-                    indices[i] = upload.firstVertex + upload.mesh->indices[first + i];
-                indexBuffer.copyFromUploadRing(slice.buffer, slice.offset, bytes,
-                                               sizeof(std::uint32_t) * (upload.firstIndex + first));
-            }
+            const auto uploadIndices = [&](const std::vector<std::uint32_t>& source, const std::size_t destination) {
+                for (std::size_t first = 0; first < source.size(); first += indicesPerChunk) {
+                    const auto count = std::min(indicesPerChunk, source.size() - first);
+                    const auto bytes = static_cast<VkDeviceSize>(sizeof(std::uint32_t) * count);
+                    const auto slice = uploadContext.allocate(bytes, alignof(std::uint32_t));
+                    auto* const indices = static_cast<std::uint32_t*>(slice.mapped);
+                    for (std::size_t i = 0; i < count; ++i)
+                        indices[i] = upload.firstVertex + source[first + i];
+                    indexBuffer.copyFromUploadRing(slice.buffer, slice.offset, bytes,
+                                                   sizeof(std::uint32_t) * (destination + first));
+                }
+            };
+            uploadIndices(upload.mesh->indices, upload.firstIndex);
+            uploadIndices(upload.mesh->lodIndices, upload.firstIndex + upload.mesh->indices.size());
         }
     }
     // Meshlet streams intentionally use global vertex references so a
@@ -1103,19 +1111,23 @@ void createMeshBuffers() {
         // instead of a second, meshlet-ordered copy of every index.
         {
             const Mesh& mesh = *upload.mesh;
+            // Automatic LOD meshlets follow the full-detail ones.
+            const std::uint32_t baseMeshlets = lod0_meshlet_count(mesh);
             const auto sectionsCoverMeshlets = [&] {
                 if (mesh.renderSections.empty())
                     return false;
                 std::uint32_t next = 0;
                 for (const Mesh::RenderSection& section : mesh.renderSections) {
-                    if (section.firstMeshlet != next || section.meshletCount > meshlets.size() - next)
+                    if (section.firstMeshlet != next || section.meshletCount > baseMeshlets - next)
                         return false;
                     next += section.meshletCount;
                 }
-                return next == meshlets.size();
+                return next == baseMeshlets;
             };
-            const auto assignRange = [&](const std::uint32_t firstMeshlet, const std::uint32_t meshletCount,
-                                         const std::uint32_t firstIndex, const std::uint32_t indexCount) {
+            const auto assignStreamRange = [&](const std::vector<std::uint32_t>& sourceIndices,
+                                               const std::uint32_t heapFirstIndex, const std::uint32_t firstMeshlet,
+                                               const std::uint32_t meshletCount, const std::uint32_t firstIndex,
+                                               const std::uint32_t indexCount) {
                 if (meshletCount == 0)
                     return;
                 const std::uint32_t baseTriangle = meshlets[firstMeshlet].range.z;
@@ -1130,19 +1142,31 @@ void createMeshBuffers() {
                         for (std::uint32_t corner = 0; corner < 3U; ++corner) {
                             const std::uint32_t vertex =
                                 vertices[meshlet.range.x + ((packed >> (8U * corner)) & 0xffU)];
-                            if (vertex != upload.geometry.firstVertex + mesh.indices[meshIndex + 3U * triangle + corner])
+                            if (vertex != upload.geometry.firstVertex + sourceIndices[meshIndex + 3U * triangle + corner])
                                 throw std::runtime_error("Meshlet triangle order diverges from the index buffer");
                         }
                     }
-                    meshlet.material.y = upload.geometry.firstIndex + static_cast<std::uint32_t>(meshIndex);
+                    meshlet.material.y = heapFirstIndex + static_cast<std::uint32_t>(meshIndex);
                 }
+            };
+            const auto assignRange = [&](const std::uint32_t firstMeshlet, const std::uint32_t meshletCount,
+                                         const std::uint32_t firstIndex, const std::uint32_t indexCount) {
+                assignStreamRange(mesh.indices, upload.geometry.firstIndex, firstMeshlet, meshletCount, firstIndex,
+                                  indexCount);
             };
             if (sectionsCoverMeshlets()) {
                 for (const Mesh::RenderSection& section : mesh.renderSections)
                     assignRange(section.firstMeshlet, section.meshletCount, section.firstIndex, section.indexCount);
             } else {
-                assignRange(0U, static_cast<std::uint32_t>(meshlets.size()), 0U,
-                            static_cast<std::uint32_t>(mesh.indices.size()));
+                assignRange(0U, baseMeshlets, 0U, static_cast<std::uint32_t>(mesh.indices.size()));
+            }
+            // Each LOD level is a contiguous run of Mesh::lodIndices, stored
+            // in the index heap directly after the base indices.
+            const auto lodHeapFirst = upload.geometry.firstIndex + static_cast<std::uint32_t>(mesh.indices.size());
+            for (const MeshletClusterNode& node : mesh.meshletClusters) {
+                if (is_meshlet_lod_node(node))
+                    assignStreamRange(mesh.lodIndices, lodHeapFirst, node.firstMeshlet, node.meshletCount,
+                                      node.reserved[1], node.reserved[2]);
             }
         }
         // appendMeshletPayload/ClusterPayload are also used by the
@@ -1200,7 +1224,7 @@ void createMeshBuffers() {
             resource->vertexCount = mesh->vertexCount();
             resource->firstIndex = renderer.firstIndex;
             resource->indexCount = mesh->indexCount();
-            resource->meshletCount = static_cast<std::uint32_t>(mesh->meshlets.size());
+            resource->meshletCount = lod0_meshlet_count(*mesh);
             resource->firstMeshlet = firstMeshlets.contains(geometryKey) ? firstMeshlets.at(geometryKey) : 0U;
             resource->bounds = localBounds;
         }
@@ -1319,6 +1343,21 @@ void createMeshBuffers() {
                                                          ? mesh->renderSections[sectionIndex].meshletClusterRoot
                                                          : mesh->meshletClusterRoot)
                                               : 0U,
+                    .lodChain = [&]() -> std::uint32_t {
+                        if (!firstMeshletClusters.contains(geometryKey) || sectionIndex >= mesh->renderSections.size())
+                            return 0U;
+                        const std::uint32_t root = mesh->renderSections[sectionIndex].meshletClusterRoot;
+                        if (root >= mesh->meshletClusters.size())
+                            return 0U;
+                        const MeshletClusterNode& node = mesh->meshletClusters[root];
+                        if (is_meshlet_lod_node(node) || node.reserved[0] == 0U)
+                            return 0U;
+                        // A batch covering only part of a section cannot swap
+                        // its meshlets for a whole-section level.
+                        if (meshletCount != mesh->renderSections[sectionIndex].meshletCount)
+                            return 0U;
+                        return firstMeshletClusters.at(geometryKey) + node.reserved[0];
+                    }(),
                     .firstInstance = static_cast<uint32_t>(renderables.size()),
                     .instanceCount = 0,
                     .shaderSlot = rangeShaderSlot,
@@ -1917,7 +1956,8 @@ gpuSceneVisibilityRecord(const GPUSceneDatabase::GPUInstance& instance) {
         // it to select the descendant-range traversal; the node
         // ranges themselves provide the exact bounds for each step.
         .clusters =
-            glm::uvec4{mesh.firstMeshletCluster, mesh.meshletClusterRoot, mesh.meshletCount != 0U ? 1U : 0U, 0U},
+            glm::uvec4{mesh.firstMeshletCluster, mesh.meshletClusterRoot, mesh.meshletCount != 0U ? 1U : 0U,
+                       mesh.lodChain},
     };
 }
 
@@ -2898,6 +2938,7 @@ void updateRenderableBuffers() {
                     .meshletCount = batch.meshletCount,
                     .firstMeshletCluster = batch.firstMeshletCluster,
                     .meshletClusterRoot = batch.meshletClusterRoot,
+                    .lodChain = batch.lodChain,
                 };
                 const GPUSceneDatabase::GPUMaterial material{
                     .materialTableOffset = record.materialTableOffset,
@@ -3105,6 +3146,8 @@ void updateMeshletCullingUniformBuffer(const uint32_t frame) const {
     data.hiZMipCount = hiZValid[previousHiZFrame] ? hiZBuffers[previousHiZFrame].mipCount() : 0U;
     data.enableOcclusionCulling = canUseHiZOcclusionCulling() ? 1U : 0U;
     data.cameraCut = hiZValid[previousHiZFrame] ? 0U : 1U;
+    data.lodErrorPixels =
+        optimizationFeatures.automaticMeshLod ? std::max(optimizationFeatures.meshLodErrorPixels, 0.0F) : 0.0F;
     meshletCullingUniformBuffers[frame].update(&data, sizeof(data));
 }
 

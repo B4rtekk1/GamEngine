@@ -95,7 +95,7 @@ void ShadowPass::create(
         }
 
         // This is a compact list, not an array indexed by binding number.
-        VkDescriptorSetLayoutBinding bindings[29]{};
+        VkDescriptorSetLayoutBinding bindings[30]{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         bindings[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
@@ -158,6 +158,9 @@ void ShadowPass::create(
                         nullptr}; // SSR closest-depth pyramid; see setSsrTextures()
         bindings[28] = {SsrRadianceBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                         VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; // previous frame's lit colour mip chain
+        bindings[29] = {RainOcclusionBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                        nullptr}; // rain occlusion height map; see setRainOcclusion()
         // The DDGI ray generation shader binds this set directly to shade hits
         // with the frame data, materials, their textures and the sky.
         if (rayTracingStages_)
@@ -187,7 +190,7 @@ void ShadowPass::create(
         // IBL and material samplers, two UBOs and nine SSBOs.
         const VkDescriptorPoolSize poolSizes[] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-             frameCount * 6U * (MaxMaterialTextures + 16U + ReflectionProbeManager::TextureDescriptorCount)},
+             frameCount * 6U * (MaxMaterialTextures + 17U + ReflectionProbeManager::TextureDescriptorCount)},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount * 6U * 2U},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 6U * 10U},
         };
@@ -694,6 +697,25 @@ void ShadowPass::setLocalShadowMask(const std::uint32_t frameIndex, const VkDesc
                                          1,
                                          VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                          &mask,
+                                         nullptr,
+                                         nullptr};
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    }
+}
+
+void ShadowPass::setRainOcclusion(const std::uint32_t frameIndex, const VkDescriptorImageInfo& map) const {
+    // Every set shares the layout; a valid image keeps any pipeline that
+    // statically declares the binding safe.
+    for (const auto* sets : {&descriptorSets_, &grassDescriptorSets_, &grassVelocityDescriptorSets_,
+                             &grassShadowDescriptorSets_, &shadowDescriptorSets_, &shadowTwoSidedDescriptorSets_}) {
+        const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                         nullptr,
+                                         sets->at(frameIndex),
+                                         RainOcclusionBinding,
+                                         0,
+                                         1,
+                                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                         &map,
                                          nullptr,
                                          nullptr};
         vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);

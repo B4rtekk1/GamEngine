@@ -147,6 +147,9 @@ struct RendererUniformBufferObject {
     glm::vec4 ssrParams{};
     // x: rain intensity (0..1), y: ripple frequency, z: ripple size (m), w: unused.
     glm::vec4 rainParams{};
+    // Rain occlusion map placement (RainOcclusionPass::prepare): xy world XZ
+    // of texel (0, 0), z texel size (m), w resolution; w = 0 disables it.
+    glm::vec4 rainOcclusion{};
 };
 
 /**
@@ -210,7 +213,7 @@ struct alignas(16) GPUSceneMeshRecord {
     // lod2IndexCount, firstMeshlet, meshletCount, reserved
     glm::uvec4 lod{};
     // First node in the global hierarchy payload, root for this draw
-    // range, node count, reserved.
+    // range, node count, automatic LOD chain (first LOD node + 1, 0 = none).
     glm::uvec4 clusters{};
 };
 

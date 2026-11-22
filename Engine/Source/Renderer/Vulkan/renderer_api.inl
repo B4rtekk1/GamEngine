@@ -254,6 +254,9 @@ VsmStatistics Renderer::vsmStatistics() const noexcept {
             .residentPages = stats.residentPages,
             .pageBudget = backend_->adaptiveShadowPageBudget};
 }
+const char* Renderer::ssgiStatus() const noexcept {
+    return backend_ ? backend_->ssgiStatus : "renderer not initialized";
+}
 DdgiStatistics Renderer::ddgiStatistics() const noexcept {
     if (!backend_)
         return {};

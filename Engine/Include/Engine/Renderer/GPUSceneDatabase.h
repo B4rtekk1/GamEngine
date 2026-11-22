@@ -65,6 +65,8 @@ class GPUSceneDatabase final {
         std::uint32_t meshletCount{0};
         std::uint32_t firstMeshletCluster{0};
         std::uint32_t meshletClusterRoot{0};
+        /// Global LOD-chain node index + 1 (0 = none); see InstanceBatch.
+        std::uint32_t lodChain{0};
     };
 
     struct GPUMaterial {

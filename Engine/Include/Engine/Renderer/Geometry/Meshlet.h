@@ -46,6 +46,25 @@ struct MeshletClusterNode final {
 };
 static_assert(sizeof(MeshletClusterNode) == 48, "MeshletClusterNode is a serialized GPU ABI");
 
+/**
+ * Automatic LOD chains are stored in the same node stream as the culling
+ * hierarchy, after every hierarchy node, using MeshletClusterNode::reserved:
+ *
+ * - A LOD level node has no children and owns the meshlets of one coarser
+ *   level of one render section: reserved[0] = MeshletLodNodeFlag | level
+ *   (level >= 1), reserved[1] / reserved[2] = first index / index count in
+ *   Mesh::lodIndices. geometricError is the conservative mesh-space error of
+ *   that level relative to the full-detail section.
+ * - A section's hierarchy root links its chain: reserved[0] = first LOD node
+ *   + 1 (0 = no chain), reserved[1] = number of levels. Levels are
+ *   contiguous and ordered from fine to coarse with increasing error.
+ */
+inline constexpr std::uint32_t MeshletLodNodeFlag = 0x80000000U;
+
+[[nodiscard]] constexpr bool is_meshlet_lod_node(const MeshletClusterNode& node) noexcept {
+    return (node.reserved[0] & MeshletLodNodeFlag) != 0U;
+}
+
 struct MeshletBuildOptions final {
     static constexpr std::uint32_t MaxVertices = 64;
     static constexpr std::uint32_t MaxTriangles = 126;
@@ -65,6 +84,14 @@ class Mesh;
  * the cooked or GPU-facing data contract.
  */
 [[nodiscard]] bool build_meshlets(Mesh& mesh, MeshletBuildOptions options = {});
+
+/**
+ * Appends meshlets for one range of an arbitrary index stream (Mesh::indices
+ * or Mesh::lodIndices). Triangles are reordered in place inside that range so
+ * every meshlet stays a contiguous run of it.
+ */
+[[nodiscard]] bool append_meshlets(Mesh& mesh, std::vector<std::uint32_t>& indices, std::uint32_t firstIndex,
+                                   std::uint32_t indexCount, MeshletBuildOptions options = {});
 
 /** Builds a breadth-first hierarchy over already-built meshlets.  Leaves
  * contain at most @p leafMeshlets meshlets and internal nodes have at most

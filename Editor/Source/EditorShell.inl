@@ -1082,6 +1082,7 @@ drawEditorMenuBar(Engine::ScenePreset& scene, Engine::Renderer& renderer, Engine
                 giChanged |= ImGui::SliderFloat("Radius", &gi.ssgi.radius, 0.5F, 16.0F, "%.1f m");
                 giChanged |= ImGui::SliderFloat("Thickness", &gi.ssgi.thickness, 0.05F, 4.0F, "%.2f m");
                 giChanged |= ImGui::SliderFloat("Intensity##ssgi", &gi.ssgi.intensity, 0.0F, 4.0F, "%.2f");
+                ImGui::TextDisabled("SSGI: %s", renderer.ssgiStatus());
             } else if (gi.mode == Engine::GlobalIlluminationMode::RayTracedProbes) {
                 int quality = static_cast<int>(gi.ddgi.quality);
                 if (ImGui::Combo("DDGI quality", &quality, qualityLabels.data(), 3)) {
@@ -1327,6 +1328,8 @@ drawEditorMenuBar(Engine::ScenePreset& scene, Engine::Renderer& renderer, Engine
             selectPbrDebugView("Ambient Occlusion", Engine::PbrDebugView::AmbientOcclusion);
             selectPbrDebugView("Reflections", Engine::PbrDebugView::Reflections);
             selectPbrDebugView("SSR Confidence", Engine::PbrDebugView::SsrConfidence);
+            selectPbrDebugView("Indirect Diffuse (GI)", Engine::PbrDebugView::IndirectDiffuse);
+            selectPbrDebugView("SSGI Bounce", Engine::PbrDebugView::SsgiBounce);
             ImGui::Separator();
             selectPbrDebugView("Geometric Direct Diffuse", Engine::PbrDebugView::GeometricDirectDiffuse);
             ImGui::EndMenu();

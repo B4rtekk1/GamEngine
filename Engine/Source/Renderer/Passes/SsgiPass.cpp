@@ -50,7 +50,8 @@ struct TraceSettings {
     std::uint32_t frameIndex, sliceCount, stepCount;
     float maxRadiusPixels;
     std::uint32_t radianceValid;
-    float padding[3];
+    float aoRadiusView;
+    float padding[2];
 };
 static_assert(sizeof(TraceSettings) == 128, "SSGI trace push constants must fit the guaranteed 128 bytes");
 
@@ -68,6 +69,10 @@ struct ResolveSettings {
 };
 
 constexpr VkFormat GiFormat = HdrBuffer::Format;
+constexpr VkFormat AoFormat = VK_FORMAT_R16_SFLOAT;
+// GTAO's effect radius (GtaoPass: radius 1 m, XeGTAO's 0.5 * 1.457 scale),
+// so the SSGI-traced occlusion keeps the scale GTAO was tuned at.
+constexpr float AoRadiusView = 0.5F * 1.457F;
 // Roughly a sixteen-frame exponential history: low enough noise for two
 // slices, short enough that moving lights settle within a quarter second.
 constexpr float TemporalCurrentWeight = 0.06F;
@@ -75,7 +80,11 @@ constexpr float TemporalCurrentWeight = 0.06F;
 // highlights would otherwise produce isolated bright taps.
 constexpr float CaptureMaxLuminance = 16.0F;
 // Fraction of the trace width a slice may reach; bounds cache misses up close.
-constexpr float MaxRadiusScreenFraction = 0.12F;
+// 0.12 cut a 4 m radius to well under a metre at a few metres' distance, so
+// the bounce only reached contact corners and was invisible in the image; a
+// CPU port of ssgi_trace showed 7-15x more irradiance 2 m from a lit wall at
+// 0.25-0.5, with little gain past 0.5.
+constexpr float MaxRadiusScreenFraction = 0.3F;
 
 constexpr VkPipelineStageFlags2 ComputeStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 constexpr VkAccessFlags2 ShaderWrite = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -159,6 +168,7 @@ void SsgiPass::create(VkPhysicalDevice physical, VkDevice device, VkExtent2D ful
         // image but the per-frame raw trace is shared between the families.
         radiance_.create(physical, device_, halfExtent_, allocator, VK_FILTER_LINEAR, GiFormat, true, sharingFamilies);
         raw_.create(physical, device_, halfExtent_, allocator, VK_FILTER_NEAREST, GiFormat, true);
+        rawAo_.create(physical, device_, halfExtent_, allocator, VK_FILTER_NEAREST, AoFormat, true);
         geometry_.create(physical, device_, halfExtent_, allocator, VK_FILTER_NEAREST, VK_FORMAT_R32G32_UINT, true);
         for (HdrBuffer& history : history_)
             history.create(physical, device_, halfExtent_, allocator, VK_FILTER_NEAREST, GiFormat, true,
@@ -169,11 +179,11 @@ void SsgiPass::create(VkPhysicalDevice physical, VkDevice device, VkExtent2D ful
                      "shaders/ssgi_capture.spv");
         createKernel(Kernel::Prepare, std::array{CombinedSampler, CombinedSampler, StorageImage},
                      sizeof(PrepareSettings), assets, "shaders/ssgi_prepare.spv");
-        createKernel(Kernel::Trace, std::array{StorageImage, CombinedSampler, StorageImage}, sizeof(TraceSettings),
-                     assets, "shaders/ssgi_trace.spv");
+        createKernel(Kernel::Trace, std::array{StorageImage, CombinedSampler, StorageImage, StorageImage},
+                     sizeof(TraceSettings), assets, "shaders/ssgi_trace.spv");
         createKernel(Kernel::Temporal, std::array{CombinedSampler, CombinedSampler, StorageImage},
                      sizeof(TemporalSettings), assets, "shaders/ssgi_temporal.spv");
-        createKernel(Kernel::Resolve, std::array{CombinedSampler, CombinedSampler, StorageImage},
+        createKernel(Kernel::Resolve, std::array{CombinedSampler, CombinedSampler, StorageImage, CombinedSampler},
                      sizeof(ResolveSettings), assets, "shaders/ssgi_resolve.spv");
 
         const auto variants = [](std::size_t k) {
@@ -275,8 +285,9 @@ void SsgiPass::clearImages(VkCommandBuffer cmd, const bool graphOwnsResultState)
     // Internal images rest in GENERAL; the result rests in SHADER_READ_ONLY,
     // the state the render graph imports and Forward samples. When the graph
     // already transitions the result this frame, it is left to the resolve.
-    std::array<VkImage, 6> images{radiance_.image(), raw_.image(), geometry_.image(), history_[0].image(),
-                                  history_[1].image(), full_.image()};
+    // The result stays last: a graph-owned result is left out of the list.
+    std::array<VkImage, 7> images{radiance_.image(), raw_.image(),         rawAo_.image(),     geometry_.image(),
+                                  history_[0].image(), history_[1].image(), full_.image()};
     const std::size_t imageCount = graphOwnsResultState ? images.size() - 1 : images.size();
     std::array<VkImageMemoryBarrier2, images.size()> barriers{};
     for (std::size_t i = 0; i < imageCount; ++i)
@@ -334,12 +345,13 @@ void SsgiPass::record(VkCommandBuffer cmd, const std::uint32_t frame, const Ssgi
     memoryBarrier(cmd, ComputeStage, ShaderWrite, ComputeStage, ShaderRead | ShaderWrite);
     {
         const GpuLabel label{cmd, beginLabel_, endLabel_, "SSGI.Trace"};
-        const std::array<VkDescriptorImageInfo, 3> images{{
+        const std::array<VkDescriptorImageInfo, 4> images{{
             {VK_NULL_HANDLE, geometry_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
             {radiance_.sampler(), radiance_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
             {VK_NULL_HANDLE, raw_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, rawAo_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
         }};
-        const TraceSettings trace{inputs.viewToPreviousClip.native(),
+        const TraceSettings trace{inputs.viewToRadianceClip.native(),
                                   depthToView(inverseProjection),
                                   projectionScale,
                                   std::max(settings.radius, 0.01F),
@@ -349,6 +361,7 @@ void SsgiPass::record(VkCommandBuffer cmd, const std::uint32_t frame, const Ssgi
                                   std::max(1u, quality.stepsPerSide),
                                   MaxRadiusScreenFraction * static_cast<float>(halfExtent_.width),
                                   radianceValid_ ? 1U : 0U,
+                                  AoRadiusView,
                                   {}};
         bindKernel(cmd, Kernel::Trace, frame, 0, images, &trace, sizeof(trace));
         vkCmdDispatch(cmd, groups(halfExtent_.width), groups(halfExtent_.height), 1);
@@ -370,10 +383,11 @@ void SsgiPass::record(VkCommandBuffer cmd, const std::uint32_t frame, const Ssgi
     memoryBarrier(cmd, ComputeStage, ShaderWrite, ComputeStage, ShaderRead | ShaderWrite);
     {
         const GpuLabel label{cmd, beginLabel_, endLabel_, "SSGI.Resolve"};
-        const std::array<VkDescriptorImageInfo, 3> images{{
+        const std::array<VkDescriptorImageInfo, 4> images{{
             {history_[writeIndex].sampler(), history_[writeIndex].imageView(), VK_IMAGE_LAYOUT_GENERAL},
             {inputs.depthSampler, inputs.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
             {VK_NULL_HANDLE, full_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
+            {rawAo_.sampler(), rawAo_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
         }};
         const ResolveSettings resolve{depthToView(inverseProjection), std::max(settings.intensity, 0.0F), {}};
         bindKernel(cmd, Kernel::Resolve, frame, writeIndex, images, &resolve, sizeof(resolve));
@@ -432,6 +446,7 @@ void SsgiPass::destroy() noexcept {
     }
     radiance_.destroy();
     raw_.destroy();
+    rawAo_.destroy();
     geometry_.destroy();
     for (HdrBuffer& history : history_)
         history.destroy();

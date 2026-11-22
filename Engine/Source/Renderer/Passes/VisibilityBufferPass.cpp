@@ -56,7 +56,7 @@ VkMemoryBarrier2 memoryBarrier(const VkPipelineStageFlags2 srcStage, const VkAcc
 }
 
 VkDescriptorSetLayout makeLayout(const VkDevice device, std::span<const VkDescriptorType> types) {
-    std::array<VkDescriptorSetLayoutBinding, 6> bindings{};
+    std::array<VkDescriptorSetLayoutBinding, 8> bindings{};
     for (std::uint32_t binding = 0; binding < types.size(); ++binding)
         bindings[binding] = {binding, types[binding], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -124,29 +124,38 @@ void VisibilityBufferPass::create(const VkPhysicalDevice physical, const VkDevic
         // Every resolved pixel may queue its reflection.
         ssrRequests_.createDeviceLocalEmpty(device_, SsrRequestSize * extent_.width * extent_.height,
                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, allocator);
+        rippleSlopes_.create(physical, device_, extent_, allocator, VK_FILTER_NEAREST, VK_FORMAT_R16G16_SFLOAT, true);
 
         constexpr VkDescriptorType Sampled = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         constexpr VkDescriptorType Storage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         constexpr VkDescriptorType Buffer = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        constexpr VkDescriptorType Uniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        constexpr VkDescriptorType Combined = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         // visibility_classify.slang: ids, tile lists, dispatch arguments.
         classifyLayout_ = makeLayout(device_, std::array{Sampled, Buffer, Buffer});
         // forward_pbr.slang (FORWARD_VISIBILITY_RESOLVE) and visibility_ssr.slang
-        // set 2: ids, HDR, deferred surface, tile lists, queued reflections and
-        // the dispatch arguments.
-        resolveLayout_ = makeLayout(device_, std::array{Sampled, Storage, Storage, Buffer, Buffer, Buffer});
-        const std::array<VkDescriptorPoolSize, 3> sizes{{
-            {Sampled, 1 + FramesInFlight},
-            {Storage, FramesInFlight * 2},
+        // set 2: ids, HDR, deferred surface, tile lists, queued reflections,
+        // the dispatch arguments and the ripple slopes.
+        resolveLayout_ =
+            makeLayout(device_, std::array{Sampled, Storage, Storage, Buffer, Buffer, Buffer, Sampled});
+        // visibility_ripples.slang: frame UBO, depth, view normals, ripple slopes, rain occlusion.
+        rippleLayout_ = makeLayout(device_, std::array{Uniform, Combined, Combined, Storage, Combined});
+        const std::array<VkDescriptorPoolSize, 5> sizes{{
+            {Sampled, 1 + FramesInFlight * 2},
+            {Storage, FramesInFlight * 3},
             {Buffer, 2 + FramesInFlight * 3},
+            {Uniform, FramesInFlight},
+            {Combined, FramesInFlight * 3},
         }};
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        poolInfo.maxSets = 1 + FramesInFlight;
+        poolInfo.maxSets = 1 + FramesInFlight * 2;
         poolInfo.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
         poolInfo.pPoolSizes = sizes.data();
         if (vkCreateDescriptorPool(device_, &poolInfo, nullptr, &pool_) != VK_SUCCESS)
             throw std::runtime_error("Could not create visibility buffer descriptor pool");
-        std::array<VkDescriptorSetLayout, 1 + FramesInFlight> layouts{classifyLayout_, resolveLayout_, resolveLayout_};
-        std::array<VkDescriptorSet, 1 + FramesInFlight> sets{};
+        std::array<VkDescriptorSetLayout, 1 + FramesInFlight * 2> layouts{classifyLayout_, resolveLayout_,
+                                                                          resolveLayout_, rippleLayout_, rippleLayout_};
+        std::array<VkDescriptorSet, 1 + FramesInFlight * 2> sets{};
         VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocation.descriptorPool = pool_;
         allocation.descriptorSetCount = static_cast<std::uint32_t>(layouts.size());
@@ -155,12 +164,15 @@ void VisibilityBufferPass::create(const VkPhysicalDevice physical, const VkDevic
             throw std::runtime_error("Could not allocate visibility buffer descriptor sets");
         classifySet_ = sets[0];
         resolveSets_ = {sets[1], sets[2]};
+        rippleSets_ = {sets[3], sets[4]};
 
         const VkDescriptorImageInfo idsInfo{VK_NULL_HANDLE, ids_.imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkDescriptorBufferInfo tilesInfo{classTiles_.handle(), 0, VK_WHOLE_SIZE};
         const VkDescriptorBufferInfo dispatchInfo{classDispatch_.handle(), 0, VK_WHOLE_SIZE};
         const VkDescriptorBufferInfo requestsInfo{ssrRequests_.handle(), 0, VK_WHOLE_SIZE};
-        std::array<VkWriteDescriptorSet, 11> writes{{
+        const VkDescriptorImageInfo rippleReadInfo{VK_NULL_HANDLE, rippleSlopes_.imageView(), VK_IMAGE_LAYOUT_GENERAL};
+        const VkDescriptorImageInfo rippleWriteInfo{VK_NULL_HANDLE, rippleSlopes_.imageView(), VK_IMAGE_LAYOUT_GENERAL};
+        std::array<VkWriteDescriptorSet, 15> writes{{
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, classifySet_, 0, 0, 1, Sampled, &idsInfo},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, classifySet_, 1, 0, 1, Buffer, nullptr, &tilesInfo},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, classifySet_, 2, 0, 1, Buffer, nullptr, &dispatchInfo},
@@ -172,6 +184,10 @@ void VisibilityBufferPass::create(const VkPhysicalDevice physical, const VkDevic
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, resolveSets_[1], 4, 0, 1, Buffer, nullptr, &requestsInfo},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, resolveSets_[0], 5, 0, 1, Buffer, nullptr, &dispatchInfo},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, resolveSets_[1], 5, 0, 1, Buffer, nullptr, &dispatchInfo},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, resolveSets_[0], 6, 0, 1, Sampled, &rippleReadInfo},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, resolveSets_[1], 6, 0, 1, Sampled, &rippleReadInfo},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rippleSets_[0], 3, 0, 1, Storage, &rippleWriteInfo},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rippleSets_[1], 3, 0, 1, Storage, &rippleWriteInfo},
         }};
         vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
@@ -185,6 +201,8 @@ void VisibilityBufferPass::create(const VkPhysicalDevice physical, const VkDevic
                              "shaders/visibility_resolve_class" + std::to_string(materialClass) + ".spv",
                              resolvePipelineLayout_);
         reflectionPipeline_ = makePipeline(device_, assets, "shaders/visibility_ssr.spv", resolvePipelineLayout_);
+        ripplePipelineLayout_ = makePipelineLayout(device_, std::array{rippleLayout_});
+        ripplePipeline_ = makePipeline(device_, assets, "shaders/visibility_ripples.spv", ripplePipelineLayout_);
     } catch (...) {
         destroy();
         throw;
@@ -196,15 +214,15 @@ void VisibilityBufferPass::destroy() noexcept {
         for (VkPipeline pipeline : resolvePipelines_)
             if (pipeline)
                 vkDestroyPipeline(device_, pipeline, nullptr);
-        for (VkPipeline pipeline : {classifyPipeline_, reflectionPipeline_})
+        for (VkPipeline pipeline : {classifyPipeline_, reflectionPipeline_, ripplePipeline_})
             if (pipeline)
                 vkDestroyPipeline(device_, pipeline, nullptr);
-        for (VkPipelineLayout layout : {classifyPipelineLayout_, resolvePipelineLayout_})
+        for (VkPipelineLayout layout : {classifyPipelineLayout_, resolvePipelineLayout_, ripplePipelineLayout_})
             if (layout)
                 vkDestroyPipelineLayout(device_, layout, nullptr);
         if (pool_)
             vkDestroyDescriptorPool(device_, pool_, nullptr);
-        for (VkDescriptorSetLayout layout : {classifyLayout_, resolveLayout_})
+        for (VkDescriptorSetLayout layout : {classifyLayout_, resolveLayout_, rippleLayout_})
             if (layout)
                 vkDestroyDescriptorSetLayout(device_, layout, nullptr);
     }
@@ -212,13 +230,15 @@ void VisibilityBufferPass::destroy() noexcept {
     classTiles_.destroy();
     classDispatch_.destroy();
     ssrRequests_.destroy();
+    rippleSlopes_.destroy();
     resolvePipelines_ = {};
-    classifyPipeline_ = reflectionPipeline_ = VK_NULL_HANDLE;
-    classifyPipelineLayout_ = resolvePipelineLayout_ = VK_NULL_HANDLE;
+    classifyPipeline_ = reflectionPipeline_ = ripplePipeline_ = VK_NULL_HANDLE;
+    classifyPipelineLayout_ = resolvePipelineLayout_ = ripplePipelineLayout_ = VK_NULL_HANDLE;
     pool_ = VK_NULL_HANDLE;
-    classifyLayout_ = resolveLayout_ = VK_NULL_HANDLE;
+    classifyLayout_ = resolveLayout_ = rippleLayout_ = VK_NULL_HANDLE;
     classifySet_ = VK_NULL_HANDLE;
     resolveSets_ = {};
+    rippleSets_ = {};
     extent_ = {};
     device_ = VK_NULL_HANDLE;
 }
@@ -238,6 +258,27 @@ bool VisibilityBufferPass::record(const VkCommandBuffer cmd, const std::uint32_t
                                   const VkDescriptorSet meshletDrawSet, const Targets& targets) {
     if (!ready() || frame >= FramesInFlight || !sceneSet || !meshletDrawSet || !targets.hdr || !targets.surface)
         return false;
+    const bool ripples = targets.ripples && targets.frameUniforms && targets.depthView && targets.depthSampler &&
+                         targets.viewNormalView && targets.viewNormalSampler && targets.rainOcclusion.imageView;
+    if (ripples) {
+        const VkDescriptorBufferInfo frameInfo{targets.frameUniforms, 0, VK_WHOLE_SIZE};
+        const VkDescriptorImageInfo depthInfo{targets.depthSampler, targets.depthView,
+                                              VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo normalInfo{targets.viewNormalSampler, targets.viewNormalView,
+                                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const std::array<VkWriteDescriptorSet, 4> rippleWrites{{
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rippleSets_[frame], 0, 0, 1,
+             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &frameInfo},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rippleSets_[frame], 1, 0, 1,
+             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rippleSets_[frame], 2, 0, 1,
+             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normalInfo},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, rippleSets_[frame], 4, 0, 1,
+             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &targets.rainOcclusion},
+        }};
+        vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(rippleWrites.size()), rippleWrites.data(), 0,
+                               nullptr);
+    }
     const VkDescriptorImageInfo hdrInfo{VK_NULL_HANDLE, targets.hdrView, VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo surfaceInfo{VK_NULL_HANDLE, targets.surfaceView, VK_IMAGE_LAYOUT_GENERAL};
     const std::array<VkWriteDescriptorSet, 2> writes{{
@@ -267,10 +308,13 @@ bool VisibilityBufferPass::record(const VkCommandBuffer cmd, const std::uint32_t
     vkCmdUpdateBuffer(cmd, classDispatch_.handle(), 0, sizeof(dispatch), dispatch.data());
     const VkMemoryBarrier2 afterReset = memoryBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                                       Compute, StorageRead | StorageWrite);
-    const std::array idsReadable{imageBarrier(ids_.image(), Attachment, AttachmentWrite,
-                                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, Compute,
-                                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)};
+    // The ripple slopes are rewritten every frame (or unread without
+    // ripples), so the previous frame's resolve reads only need to finish.
+    const std::array idsReadable{
+        imageBarrier(ids_.image(), Attachment, AttachmentWrite, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, Compute,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        imageBarrier(rippleSlopes_.image(), Compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, Compute, StorageWrite,
+                     VK_IMAGE_LAYOUT_GENERAL)};
     submitBarriers(cmd, idsReadable, &afterReset);
 
     // 2. Classify the tiles.
@@ -280,11 +324,20 @@ bool VisibilityBufferPass::record(const VkCommandBuffer cmd, const std::uint32_t
                             nullptr);
     vkCmdPushConstants(cmd, classifyPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(capacity), &capacity);
     vkCmdDispatch(cmd, tilesX(), tilesY(), 1);
+    // 2b. Raindrop ripples, beside the classification: the barrier below
+    //     makes both visible to the resolve.
+    if (ripples) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ripplePipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ripplePipelineLayout_, 0, 1, &rippleSets_[frame],
+                                0, nullptr);
+        vkCmdDispatch(cmd, tilesX(), tilesY(), 1);
+    }
 
     // 3. Tile lists -> indirect arguments and resolve; the lighting pass
     //    cleared both targets and shaded the other slots.
     const VkMemoryBarrier2 classified =
-        memoryBarrier(Compute, StorageWrite, Compute | Indirect, StorageRead | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+        memoryBarrier(Compute, StorageWrite, Compute | Indirect,
+                      StorageRead | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
     const std::array targetsWritable{
         imageBarrier(targets.hdr, Attachment, AttachmentWrite, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, Compute,
                      StorageWrite, VK_IMAGE_LAYOUT_GENERAL),

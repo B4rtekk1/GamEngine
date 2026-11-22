@@ -84,7 +84,9 @@ struct alignas(16) MeshletCullUniforms final {
     std::uint32_t cameraCut{};
     // Non-zero leaves foliage-pipeline instances to their indexed stream.
     std::uint32_t excludeFoliagePipeline{};
-    std::uint32_t reserved{};
+    // Largest projected geometric error, in pixels, a section's automatic
+    // LOD level may have. 0 always draws full detail.
+    float lodErrorPixels{};
 };
 static_assert(sizeof(MeshletCullUniforms) == 272);
 

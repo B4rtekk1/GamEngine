@@ -3,15 +3,21 @@
 #include "CookCache.h"
 #include "Engine/Assets/Gtex.h"
 #include "Engine/Assets/TextureCooker.h"
+#include "Engine/Renderer/Geometry/GpuVertex.h"
 #include "Engine/Renderer/Geometry/Mesh.h"
+#include "Engine/Renderer/Geometry/MeshLod.h"
 #include "Engine/Renderer/Geometry/Meshlet.h"
 #include "FbxLoader.h"
 #include "GlbLoader.h"
 
+#include <meshoptimizer.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <ranges>
@@ -23,7 +29,17 @@ namespace Engine::Assets {
 namespace {
 constexpr std::array<char, 8> magic{'G', 'M', 'E', 'S', 'H', '\0', '\0', '\0'};
 // 8: meshlet-friendly triangle order (build_meshlets); same layout as 7.
-constexpr std::uint32_t version = 8;
+// 9: automatic per-section LOD chains (HeaderLodV9 + lodIndices stream, LOD
+//    nodes appended to meshletClusters).
+// 10: compressed container: vertices stored as GpuVertex (the exact data the
+//     renderer uploads) in fetch order, every large stream encoded with the
+//     meshoptimizer vertex/index codecs and prefixed by its byte size.
+constexpr std::uint32_t version = 10;
+// Version of the cooked geometry itself, used in cook keys. A container-only
+// change (like 9 -> 10) re-encodes existing files without re-importing sources.
+constexpr std::uint32_t contentVersion = 9;
+constexpr std::uint32_t VertexChunk = 1U << 16U;
+constexpr std::uint64_t maxBlobBytes = 1ULL << 36U;
 // 12: leaf-strewn ground materials are no longer classified as foliage.
 constexpr std::uint32_t FbxImporterVersion = 22; // 13: FBX emission; 14: Bistro glass; 16: Bistro lamp and window glow; 17: brighter string lights; 18: dimmer lamp glass; 19: transmissive Bistro glass; 20: glass reflectivity; 21: Bistro lamp and string-light glow halved; 22: interior facade duplicate dropped
 constexpr std::uint32_t maxElements = 100'000'000;
@@ -56,6 +72,12 @@ struct Header final {
     std::uint32_t meshletClusters;
     std::uint32_t meshletClusterRoot;
     AABB localBounds;
+};
+
+/** Follows Header from version 9; the lodIndices stream follows meshletClusters. */
+struct HeaderLodV9 final {
+    std::uint32_t lodIndices;
+    std::uint32_t reserved;
 };
 
 struct RenderSectionV3 final {
@@ -113,6 +135,352 @@ bool read_materials(std::ifstream& file, std::vector<PBRMaterial>& materials, st
 
 bool write_materials(std::ofstream& file, const std::vector<PBRMaterial>& materials) {
     return write_vector(file, materials);
+}
+
+// ---------------------------------------------------------------------------
+// v10 stream codecs. Every encoded stream is written as a uint64 byte size
+// followed by its payload, so readers can skip streams they do not need.
+using Blob = std::vector<unsigned char>;
+
+bool write_blob(std::ofstream& file, const Blob& blob) {
+    const std::uint64_t size = blob.size();
+    if (!write(file, size))
+        return false;
+    if (!blob.empty())
+        file.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+    return static_cast<bool>(file);
+}
+
+bool read_blob(std::ifstream& file, Blob& blob) {
+    std::uint64_t size{};
+    if (!read(file, size) || size > maxBlobBytes)
+        return false;
+    blob.resize(static_cast<std::size_t>(size));
+    if (!blob.empty())
+        file.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+    return static_cast<bool>(file);
+}
+
+bool skip_blob(std::ifstream& file) {
+    std::uint64_t size{};
+    if (!read(file, size) || size > maxBlobBytes)
+        return false;
+    file.seekg(static_cast<std::streamoff>(size), std::ios::cur);
+    return static_cast<bool>(file);
+}
+
+[[nodiscard]] Vertex unpack_vertex(const GpuVertex& packed) noexcept {
+    Vertex vertex;
+    vertex.position = Vec3{packed.px, packed.py, packed.pz};
+    vertex.color = Vec3{glm::vec3{glm::unpackUnorm4x8(packed.color)}};
+    vertex.texCoord = Vec2{glm::unpackHalf2x16(packed.texCoord)};
+    vertex.normal = Vec3{GpuVertex::unpackNormal(packed.tangentFrame)};
+    vertex.tangent = Vec4{GpuVertex::unpackTangent(packed.tangentFrame)};
+    vertex.texCoord1 = Vec2{glm::unpackHalf2x16(packed.texCoord1)};
+    vertex.materialIndex = packed.materialIndex;
+    return vertex;
+}
+
+void append_bytes(Blob& blob, const void* data, const std::size_t size) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    blob.insert(blob.end(), bytes, bytes + size);
+}
+
+/** GpuVertex stream in independent 64Ki-vertex chunks (bounded scratch memory). */
+[[nodiscard]] bool encode_vertices(const std::vector<Vertex>& vertices, Blob& blob) {
+    blob.clear();
+    std::vector<GpuVertex> packed(VertexChunk);
+    Blob scratch(meshopt_encodeVertexBufferBound(VertexChunk, sizeof(GpuVertex)));
+    for (std::size_t first = 0; first < vertices.size(); first += VertexChunk) {
+        const std::size_t count = std::min<std::size_t>(VertexChunk, vertices.size() - first);
+        for (std::size_t index = 0; index < count; ++index)
+            packed[index] = GpuVertex::pack(vertices[first + index]);
+        const std::size_t bytes = meshopt_encodeVertexBufferLevel(scratch.data(), scratch.size(), packed.data(), count,
+                                                                  sizeof(GpuVertex), 2, 1);
+        if (bytes == 0 || bytes > std::numeric_limits<std::uint32_t>::max())
+            return false;
+        const auto chunkBytes = static_cast<std::uint32_t>(bytes);
+        append_bytes(blob, &chunkBytes, sizeof chunkBytes);
+        append_bytes(blob, scratch.data(), bytes);
+    }
+    return true;
+}
+
+[[nodiscard]] bool decode_vertices(const Blob& blob, std::vector<Vertex>& vertices) {
+    // Chunks are independent: locate them first, then decode in parallel.
+    struct Chunk {
+        std::size_t offset{};
+        std::uint32_t bytes{};
+    };
+    std::vector<Chunk> chunks;
+    chunks.reserve((vertices.size() + VertexChunk - 1U) / VertexChunk);
+    std::size_t cursor = 0;
+    for (std::size_t first = 0; first < vertices.size(); first += VertexChunk) {
+        std::uint32_t bytes{};
+        if (blob.size() - cursor < sizeof bytes)
+            return false;
+        std::memcpy(&bytes, blob.data() + cursor, sizeof bytes);
+        cursor += sizeof bytes;
+        if (bytes > blob.size() - cursor)
+            return false;
+        chunks.push_back({cursor, bytes});
+        cursor += bytes;
+    }
+    if (cursor != blob.size())
+        return false;
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> failed{false};
+    const auto worker = [&] {
+        std::vector<GpuVertex> packed(VertexChunk);
+        for (std::size_t chunk = next.fetch_add(1); chunk < chunks.size() && !failed.load(std::memory_order_relaxed);
+             chunk = next.fetch_add(1)) {
+            const std::size_t first = chunk * VertexChunk;
+            const std::size_t count = std::min<std::size_t>(VertexChunk, vertices.size() - first);
+            if (meshopt_decodeVertexBuffer(packed.data(), count, sizeof(GpuVertex), blob.data() + chunks[chunk].offset,
+                                           chunks[chunk].bytes) != 0) {
+                failed = true;
+                return;
+            }
+            for (std::size_t index = 0; index < count; ++index)
+                vertices[first + index] = unpack_vertex(packed[index]);
+        }
+    };
+    const std::size_t threads =
+        std::min<std::size_t>(chunks.size(), std::max(1U, std::thread::hardware_concurrency()));
+    std::vector<std::jthread> pool;
+    for (std::size_t thread = 1; thread < threads; ++thread)
+        pool.emplace_back(worker);
+    worker();
+    pool.clear();
+    return !failed;
+}
+
+/** Triangle lists (Mesh::indices, Mesh::lodIndices). */
+[[nodiscard]] bool encode_triangles(const std::vector<std::uint32_t>& indices, const std::size_t vertexCount,
+                                    Blob& blob) {
+    blob.clear();
+    if (indices.empty())
+        return true;
+    blob.resize(meshopt_encodeIndexBufferBound(indices.size(), vertexCount));
+    blob.resize(meshopt_encodeIndexBuffer(blob.data(), blob.size(), indices.data(), indices.size()));
+    return !blob.empty();
+}
+
+[[nodiscard]] bool decode_triangles(const Blob& blob, std::vector<std::uint32_t>& indices) {
+    return indices.empty() ? blob.empty()
+                           : meshopt_decodeIndexBuffer(indices.data(), indices.size(), sizeof(std::uint32_t),
+                                                       blob.data(), blob.size()) == 0;
+}
+
+/** Arbitrary index sequences (Mesh::meshletVertices). */
+[[nodiscard]] bool encode_sequence(const std::vector<std::uint32_t>& indices, const std::size_t vertexCount,
+                                   Blob& blob) {
+    blob.clear();
+    if (indices.empty())
+        return true;
+    blob.resize(meshopt_encodeIndexSequenceBound(indices.size(), vertexCount));
+    blob.resize(meshopt_encodeIndexSequence(blob.data(), blob.size(), indices.data(), indices.size()));
+    return !blob.empty();
+}
+
+[[nodiscard]] bool decode_sequence(const Blob& blob, std::vector<std::uint32_t>& indices) {
+    return indices.empty() ? blob.empty()
+                           : meshopt_decodeIndexSequence(indices.data(), indices.size(), sizeof(std::uint32_t),
+                                                         blob.data(), blob.size()) == 0;
+}
+
+/** Fixed-size records (meshlets, packed meshlet triangles) via the byte-delta codec. */
+template <class T> [[nodiscard]] bool encode_records(const std::vector<T>& records, Blob& blob) {
+    static_assert(sizeof(T) % 4U == 0U && sizeof(T) <= 256U);
+    blob.clear();
+    if (records.empty())
+        return true;
+    blob.resize(meshopt_encodeVertexBufferBound(records.size(), sizeof(T)));
+    blob.resize(meshopt_encodeVertexBufferLevel(blob.data(), blob.size(), records.data(), records.size(), sizeof(T),
+                                                2, 1));
+    return !blob.empty();
+}
+
+template <class T> [[nodiscard]] bool decode_records(const Blob& blob, std::vector<T>& records) {
+    return records.empty() ? blob.empty()
+                           : meshopt_decodeVertexBuffer(records.data(), records.size(), sizeof(T), blob.data(),
+                                                        blob.size()) == 0;
+}
+
+/** The five leading geometry streams of a v10 file. */
+[[nodiscard]] bool read_v10_geometry(std::ifstream& file, Mesh& mesh) {
+    Blob blob;
+    return read_blob(file, blob) && decode_vertices(blob, mesh.vertices) && read_blob(file, blob) &&
+           decode_triangles(blob, mesh.indices) && read_blob(file, blob) && decode_records(blob, mesh.meshlets) &&
+           read_blob(file, blob) && decode_sequence(blob, mesh.meshletVertices) && read_blob(file, blob) &&
+           decode_records(blob, mesh.meshletTriangles);
+}
+
+[[nodiscard]] bool read_v10_lod_indices(std::ifstream& file, Mesh& mesh) {
+    Blob blob;
+    return read_blob(file, blob) && decode_triangles(blob, mesh.lodIndices);
+}
+
+/**
+ * The meshopt index codec may rotate the corners of a triangle (a, b, c) ->
+ * (b, c, a); winding is preserved, but the decoded index streams no longer
+ * list corners in the order of Mesh::meshletTriangles. Meshlets must mirror
+ * the index heap exactly (indexed meshlet draws address it through the
+ * meshlet's first index), so rotate each packed meshlet triangle to match.
+ * @p sections are the render sections of the stored mesh.
+ */
+[[nodiscard]] bool align_meshlet_corners(Mesh& mesh, const std::vector<Mesh::RenderSection>& sections) {
+    const auto alignRange = [&](const std::vector<std::uint32_t>& indices, const std::uint32_t firstMeshlet,
+                                const std::uint32_t meshletCount, const std::uint32_t firstIndex,
+                                const std::uint32_t indexCount) {
+        if (firstMeshlet > mesh.meshlets.size() || meshletCount > mesh.meshlets.size() - firstMeshlet ||
+            firstIndex > indices.size() || indexCount > indices.size() - firstIndex)
+            return false;
+        std::size_t cursor = firstIndex;
+        const std::size_t end = static_cast<std::size_t>(firstIndex) + indexCount;
+        for (std::uint32_t m = firstMeshlet; m < firstMeshlet + meshletCount; ++m) {
+            const Meshlet& meshlet = mesh.meshlets[m];
+            if (meshlet.triangleOffset > mesh.meshletTriangles.size() ||
+                meshlet.triangleCount > mesh.meshletTriangles.size() - meshlet.triangleOffset ||
+                meshlet.vertexOffset > mesh.meshletVertices.size() ||
+                meshlet.vertexCount > mesh.meshletVertices.size() - meshlet.vertexOffset)
+                return false;
+            for (std::uint32_t triangle = 0; triangle < meshlet.triangleCount; ++triangle) {
+                if (end - cursor < 3U)
+                    return false;
+                std::uint32_t& packed = mesh.meshletTriangles[meshlet.triangleOffset + triangle];
+                std::array<std::uint32_t, 3> local{packed & 0xffU, (packed >> 8U) & 0xffU, (packed >> 16U) & 0xffU};
+                std::array<std::uint32_t, 3> global{};
+                for (std::size_t corner = 0; corner < 3U; ++corner) {
+                    if (local[corner] >= meshlet.vertexCount)
+                        return false;
+                    global[corner] = mesh.meshletVertices[meshlet.vertexOffset + local[corner]];
+                }
+                std::size_t rotation = 3U;
+                for (std::size_t candidate = 0; candidate < 3U && rotation == 3U; ++candidate)
+                    if (global[candidate] == indices[cursor] && global[(candidate + 1U) % 3U] == indices[cursor + 1U] &&
+                        global[(candidate + 2U) % 3U] == indices[cursor + 2U])
+                        rotation = candidate;
+                if (rotation == 3U)
+                    return false;
+                if (rotation != 0U)
+                    packed = local[rotation] | (local[(rotation + 1U) % 3U] << 8U) |
+                             (local[(rotation + 2U) % 3U] << 16U);
+                cursor += 3U;
+            }
+        }
+        return true;
+    };
+    const std::uint32_t baseMeshlets = lod0_meshlet_count(mesh);
+    std::uint32_t next = 0;
+    bool sectionsCover = !sections.empty();
+    for (const Mesh::RenderSection& section : sections) {
+        sectionsCover = sectionsCover && section.firstMeshlet == next && section.meshletCount <= baseMeshlets - next;
+        if (!sectionsCover)
+            break;
+        next += section.meshletCount;
+    }
+    if (sectionsCover && next == baseMeshlets) {
+        for (const Mesh::RenderSection& section : sections)
+            if (!alignRange(mesh.indices, section.firstMeshlet, section.meshletCount, section.firstIndex,
+                            section.indexCount))
+                return false;
+    } else if (!alignRange(mesh.indices, 0U, baseMeshlets, 0U, static_cast<std::uint32_t>(mesh.indices.size()))) {
+        return false;
+    }
+    for (const MeshletClusterNode& node : mesh.meshletClusters)
+        if (is_meshlet_lod_node(node) &&
+            !alignRange(mesh.lodIndices, node.firstMeshlet, node.meshletCount, node.reserved[1], node.reserved[2]))
+            return false;
+    return true;
+}
+
+/**
+ * Reorders vertices by first use (base then LOD triangles) so the vertex
+ * codec sees neighbouring data and the GPU fetches it with locality.
+ * Unreferenced vertices are dropped.
+ */
+void optimize_vertex_order(Mesh& mesh) {
+    if (mesh.vertices.empty() || mesh.indices.empty())
+        return;
+    std::vector<std::uint32_t> all;
+    all.reserve(mesh.indices.size() + mesh.lodIndices.size());
+    all.insert(all.end(), mesh.indices.begin(), mesh.indices.end());
+    all.insert(all.end(), mesh.lodIndices.begin(), mesh.lodIndices.end());
+    std::vector<std::uint32_t> remap(mesh.vertices.size());
+    const std::size_t unique =
+        meshopt_optimizeVertexFetchRemap(remap.data(), all.data(), all.size(), mesh.vertices.size());
+    std::vector<std::uint32_t>{}.swap(all);
+    std::vector<Vertex> reordered(unique);
+    for (std::size_t vertex = 0; vertex < mesh.vertices.size(); ++vertex)
+        if (remap[vertex] != ~0U)
+            reordered[remap[vertex]] = mesh.vertices[vertex];
+    mesh.vertices = std::move(reordered);
+    for (std::uint32_t& index : mesh.indices)
+        index = remap[index];
+    for (std::uint32_t& index : mesh.lodIndices)
+        index = remap[index];
+    for (std::uint32_t& index : mesh.meshletVertices)
+        index = remap[index];
+    mesh.markGeometryChanged();
+}
+
+/** Writes an already cooked mesh as the current container, atomically. */
+[[nodiscard]] bool write_gmesh_file(const std::filesystem::path& path, const Mesh& cooked) {
+    if (cooked.vertices.size() > maxElements || cooked.indices.size() > maxElements ||
+        cooked.meshlets.size() > maxElements || cooked.meshletVertices.size() > maxElements ||
+        cooked.meshletTriangles.size() > maxElements || cooked.materials.size() > maxElements ||
+        cooked.images.size() > maxElements || cooked.renderSections.size() > maxElements ||
+        cooked.meshletClusters.size() > maxElements || cooked.lodIndices.size() > maxElements)
+        return false;
+    auto temporary = path;
+    temporary += ".tmp";
+    {
+        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+        const Header header{magic,
+                            version,
+                            static_cast<std::uint32_t>(cooked.vertices.size()),
+                            static_cast<std::uint32_t>(cooked.indices.size()),
+                            static_cast<std::uint32_t>(cooked.meshlets.size()),
+                            static_cast<std::uint32_t>(cooked.meshletVertices.size()),
+                            static_cast<std::uint32_t>(cooked.meshletTriangles.size()),
+                            static_cast<std::uint32_t>(cooked.materials.size()),
+                            static_cast<std::uint32_t>(cooked.images.size()),
+                            static_cast<std::uint32_t>(cooked.renderSections.size()),
+                            static_cast<std::uint32_t>(cooked.meshletClusters.size()),
+                            cooked.meshletClusterRoot,
+                            cooked.localBounds};
+        const HeaderLodV9 lodHeader{static_cast<std::uint32_t>(cooked.lodIndices.size()), 0U};
+        const std::size_t vertexCount = cooked.vertices.size();
+        Blob blob;
+        bool ok = file && write(file, header) && write(file, lodHeader);
+        ok = ok && encode_vertices(cooked.vertices, blob) && write_blob(file, blob);
+        ok = ok && encode_triangles(cooked.indices, vertexCount, blob) && write_blob(file, blob);
+        ok = ok && encode_records(cooked.meshlets, blob) && write_blob(file, blob);
+        ok = ok && encode_sequence(cooked.meshletVertices, vertexCount, blob) && write_blob(file, blob);
+        ok = ok && encode_records(cooked.meshletTriangles, blob) && write_blob(file, blob);
+        ok = ok && write_materials(file, cooked.materials) && write_vector(file, cooked.renderSections) &&
+             write_vector(file, cooked.meshletClusters);
+        ok = ok && encode_triangles(cooked.lodIndices, vertexCount, blob) && write_blob(file, blob);
+        for (const auto& image : cooked.images) {
+            if (!ok)
+                break;
+            const auto pathText = image.cookedPath.generic_string();
+            const auto length = static_cast<std::uint32_t>(pathText.size());
+            ok = write(file, length);
+            file.write(pathText.data(), length);
+            ok = ok && static_cast<bool>(file);
+        }
+        file.close();
+        if (!ok || !file) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            return false;
+        }
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+    return !error;
 }
 
 std::filesystem::path texture_path(const std::filesystem::path& mesh, const std::size_t index) {
@@ -222,24 +590,21 @@ void separate_normal_images(Mesh& mesh) {
 [[nodiscard]] bool current_references_exist(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     Header header{};
+    HeaderLodV9 lodHeader{};
     if (!file || !read(file, header) || header.magic != magic || header.version != version ||
-        header.vertices > maxElements || header.indices > maxElements || header.meshlets > maxElements ||
+        !read(file, lodHeader) || lodHeader.lodIndices > maxElements || header.vertices > maxElements || header.indices > maxElements || header.meshlets > maxElements ||
         header.meshletVertices > maxElements || header.meshletTriangles > maxElements ||
         header.materials > maxElements || header.images > maxElements || header.renderSections > maxElements ||
         header.meshletClusters > maxElements)
         return false;
-    const std::uint64_t bytes = static_cast<std::uint64_t>(header.vertices) * sizeof(Vertex) +
-                                static_cast<std::uint64_t>(header.indices) * sizeof(std::uint32_t) +
-                                static_cast<std::uint64_t>(header.meshlets) * sizeof(Meshlet) +
-                                static_cast<std::uint64_t>(header.meshletVertices) * sizeof(std::uint32_t) +
-                                static_cast<std::uint64_t>(header.meshletTriangles) * sizeof(std::uint32_t) +
-                                static_cast<std::uint64_t>(header.materials) * sizeof(PBRMaterial) +
+    for (int stream = 0; stream < 5; ++stream)
+        if (!skip_blob(file))
+            return false;
+    const std::uint64_t bytes = static_cast<std::uint64_t>(header.materials) * sizeof(PBRMaterial) +
                                 static_cast<std::uint64_t>(header.renderSections) * sizeof(Mesh::RenderSection) +
                                 static_cast<std::uint64_t>(header.meshletClusters) * sizeof(MeshletClusterNode);
-    if (bytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
-        return false;
     file.seekg(static_cast<std::streamoff>(bytes), std::ios::cur);
-    if (!file)
+    if (!file || !skip_blob(file))
         return false;
     for (std::uint32_t i = 0; i < header.images; ++i) {
         std::uint32_t length{};
@@ -301,6 +666,7 @@ void separate_normal_images(Mesh& mesh) {
     }
     return mesh.renderSections.empty() ? mesh.meshletClusterRoot < mesh.meshletClusters.size() : true;
 }
+[[nodiscard]] bool upgrade_gmesh_container(const std::filesystem::path& path);
 } // namespace
 
 bool current_gmesh_version(const std::filesystem::path& path) {
@@ -318,14 +684,14 @@ std::optional<std::uint64_t> gltf_cook_key(const std::filesystem::path& source) 
     hash.add(source.lexically_normal().generic_string());
     hash.add(*dependencies);
     hash.add(CookCache::texture_settings_key());
-    hash.add(version);
+    hash.add(contentVersion);
     return hash.value;
 }
 
 bool current_gltf_mesh(const std::filesystem::path& source, const std::filesystem::path& cooked) {
     const auto key = gltf_cook_key(source);
-    return key && current_gmesh_version(cooked) && CookCache::artifact_has_key(cooked, *key) &&
-           current_references_exist(cooked);
+    // A current cook in an older container is re-encoded in place.
+    return key && CookCache::artifact_has_key(cooked, *key) && upgrade_gmesh_container(cooked);
 }
 
 std::optional<std::uint64_t> fbx_cook_key(const std::filesystem::path& source) {
@@ -338,14 +704,14 @@ std::optional<std::uint64_t> fbx_cook_key(const std::filesystem::path& source) {
     hash.add(source.lexically_normal().generic_string());
     hash.add(*dependencies);
     hash.add(CookCache::texture_settings_key());
-    hash.add(version);
+    hash.add(contentVersion);
     return hash.value;
 }
 
 bool current_fbx_mesh(const std::filesystem::path& source, const std::filesystem::path& cooked) {
     const auto key = fbx_cook_key(source);
-    return key && current_gmesh_version(cooked) && CookCache::artifact_has_key(cooked, *key) &&
-           current_references_exist(cooked);
+    // A current cook in an older container is re-encoded in place.
+    return key && CookCache::artifact_has_key(cooked, *key) && upgrade_gmesh_container(cooked);
 }
 
 bool save_gmesh(const std::filesystem::path& path, const Mesh& mesh, GltfPhaseTimings* const timings) {
@@ -355,46 +721,17 @@ bool save_gmesh(const std::filesystem::path& path, const Mesh& mesh, GltfPhaseTi
     subdivide_render_sections(cooked);
     if (!build_meshlets(cooked))
         return false;
+    // Automatic LODs: every section gets a crack-free chain of simplified
+    // levels that the GPU meshlet culler selects per instance.
+    cooked.lodIndices.clear();
+    if (!build_mesh_lods(cooked))
+        return false;
     if (timings != nullptr)
         timings->meshletBuildMilliseconds +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - meshletStarted).count();
-    if (cooked.vertices.size() > maxElements || cooked.indices.size() > maxElements ||
-        cooked.meshlets.size() > maxElements || cooked.meshletVertices.size() > maxElements ||
-        cooked.meshletTriangles.size() > maxElements || cooked.materials.size() > maxElements ||
-        cooked.images.size() > maxElements || cooked.renderSections.size() > maxElements ||
-        cooked.meshletClusters.size() > maxElements)
-        return false;
+    optimize_vertex_order(cooked);
     const auto writeStarted = std::chrono::steady_clock::now();
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    const Header header{magic,
-                        version,
-                        static_cast<std::uint32_t>(cooked.vertices.size()),
-                        static_cast<std::uint32_t>(cooked.indices.size()),
-                        static_cast<std::uint32_t>(cooked.meshlets.size()),
-                        static_cast<std::uint32_t>(cooked.meshletVertices.size()),
-                        static_cast<std::uint32_t>(cooked.meshletTriangles.size()),
-                        static_cast<std::uint32_t>(cooked.materials.size()),
-                        static_cast<std::uint32_t>(cooked.images.size()),
-                        static_cast<std::uint32_t>(cooked.renderSections.size()),
-                        static_cast<std::uint32_t>(cooked.meshletClusters.size()),
-                        cooked.meshletClusterRoot,
-                        cooked.localBounds};
-    if (!file || !write(file, header) || !write_vector(file, cooked.vertices) || !write_vector(file, cooked.indices) ||
-        !write_vector(file, cooked.meshlets) || !write_vector(file, cooked.meshletVertices) ||
-        !write_vector(file, cooked.meshletTriangles) || !write_materials(file, cooked.materials) ||
-        !write_vector(file, cooked.renderSections) || !write_vector(file, cooked.meshletClusters))
-        return false;
-    for (const auto& image : cooked.images) {
-        const auto pathText = image.cookedPath.generic_string();
-        const auto length = static_cast<std::uint32_t>(pathText.size());
-        if (!write(file, length))
-            return false;
-        file.write(pathText.data(), length);
-        if (!file)
-            return false;
-    }
-    file.close();
-    if (!file)
+    if (!write_gmesh_file(path, cooked))
         return false;
     if (timings != nullptr)
         timings->meshWriteMilliseconds +=
@@ -402,19 +739,23 @@ bool save_gmesh(const std::filesystem::path& path, const Mesh& mesh, GltfPhaseTi
     return true;
 }
 
-std::shared_ptr<const Mesh> load_gmesh(const std::filesystem::path& path) {
+namespace {
+/** Decodes a complete mesh of any supported container version. */
+[[nodiscard]] bool load_gmesh_into(const std::filesystem::path& path, Mesh& mesh) {
     std::ifstream file(path, std::ios::binary);
     FilePrefix prefix{};
     if (!file || !read(file, prefix) || prefix.magic != magic || (prefix.version < 1 || prefix.version > version))
         return {};
     file.seekg(0);
-    Mesh mesh;
     if (prefix.version >= 5) {
         Header header{};
         if (!read(file, header) || header.vertices > maxElements || header.indices > maxElements ||
             header.meshlets > maxElements || header.meshletVertices > maxElements ||
             header.meshletTriangles > maxElements || header.materials > maxElements || header.images > maxElements ||
             header.renderSections > maxElements || header.meshletClusters > maxElements)
+            return {};
+        HeaderLodV9 lodHeader{};
+        if (prefix.version >= 9 && (!read(file, lodHeader) || lodHeader.lodIndices > maxElements))
             return {};
         mesh.vertices.resize(header.vertices);
         mesh.indices.resize(header.indices);
@@ -425,12 +766,19 @@ std::shared_ptr<const Mesh> load_gmesh(const std::filesystem::path& path) {
         mesh.images.resize(header.images);
         mesh.renderSections.resize(header.renderSections);
         mesh.meshletClusters.resize(header.meshletClusters);
+        mesh.lodIndices.resize(lodHeader.lodIndices);
         mesh.meshletClusterRoot = header.meshletClusterRoot;
         mesh.localBounds = header.localBounds;
-        if (!read_vector(file, mesh.vertices) || !read_vector(file, mesh.indices) ||
-            !read_vector(file, mesh.meshlets) || !read_vector(file, mesh.meshletVertices) ||
-            !read_vector(file, mesh.meshletTriangles) || !read_materials(file, mesh.materials, prefix.version) ||
-            !read_vector(file, mesh.renderSections) || !read_vector(file, mesh.meshletClusters))
+        const bool compressed = prefix.version >= 10;
+        const bool geometry = compressed ? read_v10_geometry(file, mesh)
+                                         : read_vector(file, mesh.vertices) && read_vector(file, mesh.indices) &&
+                                               read_vector(file, mesh.meshlets) &&
+                                               read_vector(file, mesh.meshletVertices) &&
+                                               read_vector(file, mesh.meshletTriangles);
+        if (!geometry || !read_materials(file, mesh.materials, prefix.version) ||
+            !read_vector(file, mesh.renderSections) || !read_vector(file, mesh.meshletClusters) ||
+            !(compressed ? read_v10_lod_indices(file, mesh) : read_vector(file, mesh.lodIndices)) ||
+            (compressed && !align_meshlet_corners(mesh, mesh.renderSections)))
             return {};
     } else if (prefix.version == 4) {
         struct HeaderV4 final {
@@ -558,9 +906,40 @@ std::shared_ptr<const Mesh> load_gmesh(const std::filesystem::path& path) {
     }
     if (mesh.meshletClusters.empty() && !build_meshlet_cluster_hierarchy(mesh))
         return {};
-    if (!valid_render_sections(mesh) || !valid_cluster_hierarchy(mesh))
+    if (!valid_render_sections(mesh) || !valid_cluster_hierarchy(mesh) || !valid_mesh_lods(mesh))
         return {};
     mesh.sourcePath = path;
+    return true;
+}
+
+/**
+ * Brings a file whose cooked geometry is current (cook key matches) to the
+ * current container without re-importing its source. Returns false when the
+ * file must be cooked again.
+ */
+[[nodiscard]] bool upgrade_gmesh_container(const std::filesystem::path& path) {
+    FilePrefix prefix{};
+    {
+        std::ifstream file(path, std::ios::binary);
+        if (!file || !read(file, prefix) || prefix.magic != magic)
+            return false;
+    }
+    if (prefix.version == version)
+        return current_references_exist(path);
+    if (prefix.version != contentVersion)
+        return false;
+    Mesh mesh;
+    if (!load_gmesh_into(path, mesh))
+        return false;
+    optimize_vertex_order(mesh);
+    return write_gmesh_file(path, mesh) && current_references_exist(path);
+}
+} // namespace
+
+std::shared_ptr<const Mesh> load_gmesh(const std::filesystem::path& path) {
+    Mesh mesh;
+    if (!load_gmesh_into(path, mesh))
+        return {};
     return std::make_shared<const Mesh>(std::move(mesh));
 }
 
@@ -582,6 +961,9 @@ std::shared_ptr<Mesh> load_gmesh_geometry(const std::filesystem::path& path) {
         header.meshletTriangles > maxElements || header.materials > maxElements || header.images > maxElements ||
         header.renderSections > maxElements || header.meshletClusters > maxElements)
         return {};
+    HeaderLodV9 lodHeader{};
+    if (prefix.version >= 9 && (!read(file, lodHeader) || lodHeader.lodIndices > maxElements))
+        return {};
 
     Mesh mesh;
     mesh.vertices.resize(header.vertices);
@@ -590,10 +972,14 @@ std::shared_ptr<Mesh> load_gmesh_geometry(const std::filesystem::path& path) {
     mesh.meshletVertices.resize(header.meshletVertices);
     mesh.meshletTriangles.resize(header.meshletTriangles);
     mesh.meshletClusters.resize(header.meshletClusters);
+    mesh.lodIndices.resize(lodHeader.lodIndices);
     mesh.meshletClusterRoot = header.meshletClusterRoot;
     mesh.localBounds = header.localBounds;
-    if (!read_vector(file, mesh.vertices) || !read_vector(file, mesh.indices) || !read_vector(file, mesh.meshlets) ||
-        !read_vector(file, mesh.meshletVertices) || !read_vector(file, mesh.meshletTriangles))
+    const bool compressed = prefix.version >= 10;
+    if (compressed ? !read_v10_geometry(file, mesh)
+                   : (!read_vector(file, mesh.vertices) || !read_vector(file, mesh.indices) ||
+                      !read_vector(file, mesh.meshlets) || !read_vector(file, mesh.meshletVertices) ||
+                      !read_vector(file, mesh.meshletTriangles)))
         return {};
 
     const auto skipRecords = [&file](const std::uint32_t count, const std::size_t stride) {
@@ -603,9 +989,14 @@ std::shared_ptr<Mesh> load_gmesh_geometry(const std::filesystem::path& path) {
         file.seekg(static_cast<std::streamoff>(bytes), std::ios::cur);
         return static_cast<bool>(file);
     };
+    // Sections are only needed to align meshlet corners; the renderer keeps
+    // its own copy in the resource metadata.
+    std::vector<Mesh::RenderSection> sections(header.renderSections);
     if (!skipRecords(header.materials, prefix.version >= 7 ? sizeof(PBRMaterial) : LegacyMaterialStride) ||
-        !skipRecords(header.renderSections, sizeof(Mesh::RenderSection)) || !read_vector(file, mesh.meshletClusters) ||
-        mesh.empty() || !valid_meshlets(mesh) || !valid_cluster_hierarchy(mesh))
+        !read_vector(file, sections) || !read_vector(file, mesh.meshletClusters) ||
+        !(compressed ? read_v10_lod_indices(file, mesh) : read_vector(file, mesh.lodIndices)) ||
+        (compressed && !align_meshlet_corners(mesh, sections)) || mesh.empty() || !valid_meshlets(mesh) ||
+        !valid_cluster_hierarchy(mesh) || !valid_mesh_lods(mesh))
         return {};
     mesh.recalculateLocalBounds();
     mesh.sourcePath = path;
@@ -647,8 +1038,7 @@ bool cook_gltf_mesh(const std::filesystem::path& source, const std::filesystem::
         return false;
     auto output = source;
     output.replace_extension(".gmesh");
-    if (current_gmesh_version(output) && CookCache::artifact_has_key(output, *meshKey) &&
-        current_references_exist(output))
+    if (CookCache::artifact_has_key(output, *meshKey) && upgrade_gmesh_container(output))
         return true;
     const auto cacheRoot = requestedCacheRoot.empty() ? CookCache::root_for_source(source) : requestedCacheRoot;
     GltfImportTimings importTimings;
@@ -732,7 +1122,7 @@ bool cook_fbx_mesh(const std::filesystem::path& source, const std::filesystem::p
         return false;
     auto output = source;
     output.replace_extension(".gmesh");
-    if (current_gmesh_version(output) && CookCache::artifact_has_key(output, *key) && current_references_exist(output))
+    if (CookCache::artifact_has_key(output, *key) && upgrade_gmesh_container(output))
         return true;
     const auto imported = load_fbx_mesh(source, true);
     if (!imported)

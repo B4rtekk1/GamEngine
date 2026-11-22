@@ -21,7 +21,7 @@ FetchContent_Declare(cgltf
     SOURCE_SUBDIR cmake-not-used)
 FetchContent_Declare(meshoptimizer
     GIT_REPOSITORY https://github.com/zeux/meshoptimizer.git
-    GIT_TAG v0.9
+    GIT_TAG v1.2
     GIT_SHALLOW TRUE
     SOURCE_SUBDIR cmake-not-used)
 FetchContent_Declare(stb
@@ -42,7 +42,13 @@ FetchContent_Declare(VulkanMemoryAllocator
 FetchContent_MakeAvailable(cgltf meshoptimizer stb ufbx VulkanMemoryAllocator)
 
 set(GAMEENGINE_CGLTF_INCLUDE_DIR "${cgltf_SOURCE_DIR}")
-set(GAMEENGINE_MESHOPTIMIZER_INCLUDE_DIR "${meshoptimizer_SOURCE_DIR}")
+set(GAMEENGINE_MESHOPTIMIZER_INCLUDE_DIR "${meshoptimizer_SOURCE_DIR}/src")
+# Only the simplifier is used (automatic mesh LOD cooking); build the
+# library from its sources rather than the upstream CMake project.
+file(GLOB GAMEENGINE_MESHOPTIMIZER_SOURCES CONFIGURE_DEPENDS "${meshoptimizer_SOURCE_DIR}/src/*.cpp")
+add_library(GameEngineMeshOptimizer STATIC ${GAMEENGINE_MESHOPTIMIZER_SOURCES})
+target_include_directories(GameEngineMeshOptimizer PUBLIC "${meshoptimizer_SOURCE_DIR}/src")
+set_target_properties(GameEngineMeshOptimizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set(GAMEENGINE_STB_INCLUDE_DIR "${stb_SOURCE_DIR}")
 set(GAMEENGINE_UFBX_INCLUDE_DIR "${ufbx_SOURCE_DIR}")
 set(GAMEENGINE_VMA_INCLUDE_DIR "${vulkanmemoryallocator_SOURCE_DIR}/include")

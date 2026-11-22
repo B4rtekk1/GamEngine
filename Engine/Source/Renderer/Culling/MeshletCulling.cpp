@@ -1,5 +1,6 @@
 #include "Engine/Renderer/Culling/MeshletCulling.h"
 
+#include <bit>
 #include <cmath>
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
@@ -75,6 +76,29 @@ bool appendMeshletClusterPayload(const Mesh& mesh, const std::uint32_t firstMesh
         // a false occlusion/backface reject. Children precede parents in the
         // baked breadth-first stream, so their already-conservative unions
         // are available here.
+        if (is_meshlet_lod_node(node)) {
+            // Automatic LOD level: the culler reads the mesh-space error
+            // from cone.x and the chain length from cone.z; the level's
+            // meshlets keep their own cones for fine culling.
+            std::uint32_t chainLength = 0;
+            for (std::size_t next = &node - mesh.meshletClusters.data(); next < mesh.meshletClusters.size() &&
+                                                                          is_meshlet_lod_node(mesh.meshletClusters[next]);
+                 ++next) {
+                if (next != static_cast<std::size_t>(&node - mesh.meshletClusters.data()) &&
+                    (mesh.meshletClusters[next].reserved[0] & ~MeshletLodNodeFlag) <=
+                        (mesh.meshletClusters[next - 1U].reserved[0] & ~MeshletLodNodeFlag))
+                    break;
+                ++chainLength;
+            }
+            destination.push_back({
+                .bounds = {node.center.x(), node.center.y(), node.center.z(), node.radius},
+                .cone = {node.geometricError,
+                         static_cast<float>(node.reserved[0] & ~MeshletLodNodeFlag),
+                         std::bit_cast<float>(chainLength), -2.0F},
+                .range = {clusterBase, 0U, firstMeshlet + node.firstMeshlet, node.meshletCount},
+            });
+            continue;
+        }
         glm::vec3 axisSum{};
         bool validCone = true;
         const auto includeCone = [&](const glm::vec4 cone) {

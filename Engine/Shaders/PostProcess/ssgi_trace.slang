@@ -8,6 +8,12 @@
 // visibility-correct without tracing rays. Radiance is the previous frame's
 // lit colour, reprojected with the camera; light therefore accumulates one
 // extra bounce per frame.
+//
+// The same march also yields ambient occlusion (the paper's own use of the
+// bitmask), which replaces the separate GTAO pass while SSGI runs: a second
+// mask collects only the samples within GTAO's radius, and its unoccluded
+// sectors give the cosine-weighted visibility of each slice. The bitmask's
+// finite thickness keeps thin geometry from darkening everything behind it.
 import PostProcess.SsgiCommon;
 
 // x: linear view depth bits, y: packed octahedral view normal, at trace resolution.
@@ -15,6 +21,8 @@ import PostProcess.SsgiCommon;
 [[vk::binding(1,0)]] Sampler2D previousRadiance;
 // rgb: irradiance in the units of the IBL irradiance map, a: linear view depth.
 [[vk::binding(2,0)]] RWTexture2D<float4> rawGi;
+// Visibility (GTAO's encoding: 1 unoccluded, final power applied) at trace resolution.
+[[vk::binding(3,0), vk::image_format("r16f")]] RWTexture2D<float> rawAo;
 struct Settings {
     // Current view space to the clip space the radiance history was rendered in.
     float4x4 viewToPreviousClip;
@@ -24,12 +32,34 @@ struct Settings {
     uint frameIndex, sliceCount, stepCount;
     float maxRadiusPixels;
     uint radianceValid;
+    // View-space reach of the ambient occlusion (GTAO's effect radius).
     // Scalars, not a float3: std430 would align a vector to 16 bytes past 128.
-    float padding0, padding1, padding2;
+    float aoRadius, padding1, padding2;
 };
 [[vk::push_constant]] ConstantBuffer<Settings> settings;
 
 static const uint SectorCount = 32u;
+// Cosine-weighted fraction of a slice's hemisphere the mask leaves open.
+// Sector i spans [i, i + 1] / 32 of the hemisphere around the projected
+// normal, so a run of occluded sectors [a, b) blocks
+// (cos(a pi / 32) - cos(b pi / 32)) / 2. Walking runs instead of bits keeps
+// it to a couple of cosines (a table indexed per bit spilled to local memory).
+float sectorVisibility(uint occluded) {
+    float blocked = 0.0;
+    while (occluded != 0u) {
+        const uint start = firstbitlow(occluded);
+        const uint rest = ~(occluded >> start);
+        const uint end = rest == 0u ? SectorCount : start + firstbitlow(rest);
+        blocked += cos(float(start) * (SsgiPi / 32.0)) - cos(float(end) * (SsgiPi / 32.0));
+        occluded = end >= SectorCount ? 0u : occluded & (0xFFFFFFFFu << end);
+    }
+    return 1.0 - 0.5 * blocked;
+}
+
+// GTAO's output curve, so materials keep the contrast they were tuned for.
+float finalAo(float visibility) {
+    return max(0.03, pow(saturate(visibility), 2.2));
+}
 
 uint occludedSectors(float2 horizonAngles, float normalAngle) {
     // Map both horizon angles into [0, 1] across the hemisphere centred on the
@@ -52,10 +82,13 @@ void main(uint3 id:SV_DispatchThreadID){
     const float2 uv = (float2(id.xy) + 0.5) / halfSize;
     const uint2 centerGeometry = geometry[id.xy];
     const float depth = asfloat(centerGeometry.x);
-    if (depth >= SsgiBackgroundDepth || settings.radianceValid == 0u) {
+    if (depth >= SsgiBackgroundDepth) {
         rawGi[id.xy] = float4(0.0, 0.0, 0.0, depth);
+        rawAo[id.xy] = 1.0;
         return;
     }
+    // Without last frame's radiance only the occlusion is gathered.
+    const bool gatherRadiance = settings.radianceValid != 0u;
     const float3 center = ssgiViewPosition(uv, depth, settings.projectionScale);
     const float3 normal = ssgiUnpackNormal(centerGeometry.y);
     const float3 viewDir = ssgiSafeNormalize(-center);
@@ -67,11 +100,18 @@ void main(uint3 id:SV_DispatchThreadID){
     radiusPixels *= min(1.0, settings.maxRadiusPixels / max(largestRadius, 1e-4));
     if (largestRadius < 1.0) {
         rawGi[id.xy] = float4(0.0, 0.0, 0.0, depth);
+        rawAo[id.xy] = 1.0;
         return;
     }
     const float minSampleDistance = 1.3 / max(max(radiusPixels.x, radiusPixels.y), 1e-4);
     const float falloffStart = 0.7 * settings.radiusView;
     const float falloffScale = 1.0 / max(settings.radiusView - falloffStart, 1e-4);
+    // GTAO's falloff: full weight to 38.5% of the radius, then linear to zero.
+    const float aoRadius = min(settings.aoRadius, settings.radiusView);
+    const float aoFalloffRange = max(0.615 * aoRadius, 1e-6);
+    const float aoFalloffMul = -1.0 / aoFalloffRange;
+    const float aoFalloffAdd = aoRadius * (1.0 - 0.615) / aoFalloffRange + 1.0;
+    float aoVisibility = 0.0;
 
     const float2 noise = ssgiNoise(id.xy, settings.frameIndex);
     // The step loop is bound by the quarter-rate XU pipe (Nsight). Keep its
@@ -101,6 +141,7 @@ void main(uint3 id:SV_DispatchThreadID){
             sign(dot(tangent, projectedNormal)) * ssgiFastAcos(saturate(dot(projectedNormal, viewDir)));
 
         uint occluded = 0u;
+        uint aoOccluded = 0u;
         float3 sliceLight = 0.0;
         for (uint side = 0u; side < 2u; ++side) {
             const float direction = side == 0u ? 1.0 : -1.0;
@@ -127,9 +168,14 @@ void main(uint3 id:SV_DispatchThreadID){
                                                 -1.0, 1.0);
                 const float2 horizonAngles = direction * float2(ssgiFastAcos(horizonCos.x), ssgiFastAcos(horizonCos.y));
                 const uint sectors = occludedSectors(horizonAngles, normalAngle);
+                // A sample in the falloff band occludes in proportion to its
+                // weight over frames (TAA resolves the dither).
+                if (distance < aoRadius &&
+                    saturate(distance * aoFalloffMul + aoFalloffAdd) > frac(stepNoise * 7.31 + 0.5))
+                    aoOccluded |= sectors;
                 const uint newlyOccluded = sectors & ~occluded;
                 occluded |= sectors;
-                if (newlyOccluded == 0u) continue;
+                if (newlyOccluded == 0u || !gatherRadiance) continue;
 
                 const float receiver = saturate(dot(normal, sampleDir));
                 // Surfaces facing away from the receiver cannot light it; their
@@ -147,10 +193,13 @@ void main(uint3 id:SV_DispatchThreadID){
             }
         }
         irradiance += sliceLight;
+        // GTAO weights each slice by the projected normal's length.
+        aoVisibility += lerp(projectedLength, 1.0, 0.05) * sectorVisibility(aoOccluded);
     }
     // A fully occluded slice of unit radiance sums cos over 32 sectors, which is
     // 64/pi; the result is then averaged over slices to match the irradiance map.
     irradiance *= SsgiPi / (64.0 * float(settings.sliceCount));
     if (any(isnan(irradiance))) irradiance = 0.0;
     rawGi[id.xy] = float4(irradiance, depth);
+    rawAo[id.xy] = finalAo(aoVisibility / float(settings.sliceCount));
 }

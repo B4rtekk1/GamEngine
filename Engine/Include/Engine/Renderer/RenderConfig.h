@@ -101,6 +101,10 @@ enum class PbrDebugView : std::uint8_t {
     Reflections,
     /** SSR coverage: green hit confidence, red traced but missed, blue not traced. */
     SsrConfidence,
+    /** Diffuse indirect light as it lands in the image: sky or DDGI irradiance plus the SSGI bounce. */
+    IndirectDiffuse,
+    /** Only the SSGI bounce added on top of the sky irradiance (black while SSGI is off). */
+    SsgiBounce,
 };
 
 /** Tunables are deliberately data, so automated GPU benchmarks can sweep them. */
@@ -438,6 +442,12 @@ struct RenderFeatures final {
     // per meshlet, per-triangle culling) instead of one indexed draw per
     // meshlet run. Ignored on devices without mesh shaders.
     bool meshShaders = true;
+    // Automatic per-section mesh LODs (cooked into .gmesh, see MeshLod.h),
+    // selected per instance on the GPU by the meshlet culler that feeds both
+    // the mesh-shader and the indexed meshlet path.
+    bool automaticMeshLod = true;
+    // Largest projected geometric error, in pixels, a coarse level may show.
+    float meshLodErrorPixels = 1.0F;
 };
 
 /** Distance limits for the GPU-driven grass visibility streams, in metres. */

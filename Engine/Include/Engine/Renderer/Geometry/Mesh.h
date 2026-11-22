@@ -109,6 +109,13 @@ class Mesh final {
     std::vector<std::uint32_t> meshletVertices;
     /** Packed uint8x3 local triangle indices addressed by Meshlet::triangleOffset. */
     std::vector<std::uint32_t> meshletTriangles;
+    /**
+     * Index stream of the automatically generated coarser LOD levels
+     * (build_mesh_lods). It references the same vertices as @ref indices and
+     * is uploaded right after them in the index heap. Draw, collision and
+     * ray-tracing paths that use @ref indices never see these triangles.
+     */
+    std::vector<std::uint32_t> lodIndices;
     /** Baked hierarchy used for coarse meshlet culling and runtime LOD. */
     std::vector<MeshletClusterNode> meshletClusters;
     /** Root for meshes without renderSections. */
@@ -202,6 +209,7 @@ class Mesh final {
     void releaseSourceData() noexcept {
         std::vector<Vertex>{}.swap(vertices);
         std::vector<uint32_t>{}.swap(indices);
+        std::vector<uint32_t>{}.swap(lodIndices);
         for (Image& image : images) {
             std::vector<std::uint8_t>{}.swap(image.rgbaPixels);
             image.cooked.reset();

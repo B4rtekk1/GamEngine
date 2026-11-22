@@ -89,6 +89,8 @@ class ShadowPass final {
     /** Game View's depth-bounded tile light lists (TileLightCullingPass). */
     void setTileLights(std::uint32_t frameIndex, VkBuffer lists) const;
     /** Binds the frame slot's LocalLightShadowPass mask (sampled as uint2). */
+    /** Binds the rain occlusion map in every set of a frame slot (forward wetness, rain). */
+    void setRainOcclusion(std::uint32_t frameIndex, const VkDescriptorImageInfo& map) const;
     void setLocalShadowMask(std::uint32_t frameIndex, const VkDescriptorImageInfo& mask) const;
     void setDdgiResources(std::uint32_t frameIndex, const VkDescriptorImageInfo& irradiance,
                           const VkDescriptorImageInfo& distance, VkBuffer volume, VkDeviceSize volumeSize) const;
@@ -232,6 +234,8 @@ class ShadowPass final {
     static constexpr std::uint32_t TileLightBinding = 26;
     static constexpr std::uint32_t SsrDepthBinding = 27;
     static constexpr std::uint32_t SsrRadianceBinding = 28;
+    /// RainOcclusionPass height map (R32_UINT, GENERAL); see setRainOcclusion().
+    static constexpr std::uint32_t RainOcclusionBinding = 29;
 
   private:
     struct PhysicalPage {

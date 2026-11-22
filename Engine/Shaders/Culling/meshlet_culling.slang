@@ -3,7 +3,10 @@
 
 struct GpuMeshlet { uint4 range; float4 bounds; float4 cone; uint4 material; };
 struct GPUSceneInstanceRecord { float4x4 worldMatrix; float4 localBoundsMin; float4 localBoundsMax; uint4 idsAndFlags; float4 displacementBoundsPadding; };
-struct GPUSceneMeshRecord { uint4 draw; uint4 lod; uint4 clusters; }; // clusters: first, root, count, reserved
+struct GPUSceneMeshRecord { uint4 draw; uint4 lod; uint4 clusters; }; // clusters: first, root, count, LOD chain + 1
+// Automatic LOD nodes (MeshLod.h) reuse this record: cone.x is the level's
+// mesh-space geometric error, cone.z the chain length (asuint, first node
+// only) and range.zw the level's meshlets.
 struct GpuMeshletCluster { float4 bounds; float4 cone; uint4 range; };
 // meshletId packs the first meshlet in its low 24 bits and the length of a
 // run of adjacent meshlets, minus one, in the high 8 bits.
@@ -11,7 +14,7 @@ struct VisibleMeshlet { uint instanceId; uint meshletId; };
 static const uint VisibleMeshletRunShift = 24u;
 static const uint VisibleMeshletIdMask = (1u << VisibleMeshletRunShift) - 1u;
 static const uint VisibleMeshletMaxRun = 256u;
-struct MeshletCullUniforms { float4x4 viewProjection; float4x4 occlusionViewProjection; float3 cameraPosition; uint meshletCount; float4 frustumPlanes[6]; float viewportWidth; float viewportHeight; float depthBias; uint hiZMipCount; uint enableOcclusionCulling; uint cameraCut; uint excludeFoliagePipeline; uint reserved; };
+struct MeshletCullUniforms { float4x4 viewProjection; float4x4 occlusionViewProjection; float3 cameraPosition; uint meshletCount; float4 frustumPlanes[6]; float viewportWidth; float viewportHeight; float depthBias; uint hiZMipCount; uint enableOcclusionCulling; uint cameraCut; uint excludeFoliagePipeline; float lodErrorPixels; };
 
 [[vk::binding(0, 0)]] StructuredBuffer<GpuMeshlet> meshlets;
 [[vk::binding(1, 0)]] StructuredBuffer<GPUSceneInstanceRecord> instances;
@@ -40,6 +43,12 @@ groupshared uint hierarchyMode;
 groupshared uint leafCount;
 groupshared uint leafVisibleBits;
 groupshared uint leafFirstMeshlet[MaxLeafChildren];
+// Meshlet range drawn for this instance: the section's full-detail meshlets
+// or one of its automatic LOD levels.
+groupshared uint drawFirstMeshlet;
+groupshared uint drawMeshletCount;
+groupshared uint drawLodLevel;
+static const uint MaxLodLevels = 16u; // MeshLod.cpp MaxLodLevels
 
 bool rangeContains(uint first, uint count, uint value) {
     return value >= first && value - first < count;
@@ -132,6 +141,39 @@ bool nodeVisible(GpuMeshletCluster node, GPUSceneInstanceRecord instance, bool u
            !sphereOccluded(center, radius);
 }
 
+// Coarsest automatic LOD level whose projected error stays below the
+// configured pixel threshold. Errors grow monotonically along the chain, so
+// the walk stops at the first level that would be visible. The distance is
+// measured to the nearest point of the section's bounding sphere, which is
+// conservative for every meshlet of every level (LOD vertices are a subset of
+// the section's vertices). A camera inside the sphere always gets full detail.
+uint selectLod(GPUSceneMeshRecord mesh, GPUSceneInstanceRecord instance, GpuMeshletCluster root,
+               out uint firstMeshlet, out uint meshletCount) {
+    firstMeshlet = mesh.lod.y;
+    meshletCount = mesh.lod.z;
+    if (culling.lodErrorPixels <= 0.0 || mesh.clusters.w == 0u) return 0u;
+    const float3 center = mul(float4(root.bounds.xyz, 1.0), instance.worldMatrix).xyz;
+    const float radius = (root.bounds.w + instance.displacementBoundsPadding.x) * instanceScale.w;
+    const float distance = length(center - culling.cameraPosition) - radius;
+    if (distance <= 1.0e-3) return 0u;
+    const float4x4 m = culling.viewProjection;
+    const float2 focal = float2(length(float3(m[0].x, m[1].x, m[2].x)),
+                                length(float3(m[0].y, m[1].y, m[2].y)));
+    const float pixelsPerUnit = max(focal.x * culling.viewportWidth, focal.y * culling.viewportHeight) * 0.5 *
+                                instanceScale.w / distance;
+    const uint firstNode = mesh.clusters.w - 1u;
+    const uint levels = min(asuint(clusters[firstNode].cone.z), MaxLodLevels);
+    uint selected = 0u;
+    [loop] for (uint level = 0u; level < levels; ++level) {
+        const GpuMeshletCluster node = clusters[firstNode + level];
+        if (node.cone.x * pixelsPerUnit > culling.lodErrorPixels || node.range.w == 0u) break;
+        firstMeshlet = node.range.z;
+        meshletCount = node.range.w;
+        selected = level + 1u;
+    }
+    return selected;
+}
+
 // Descend only through the branch that owns meshletId. Child and descendant
 // ranges are contiguous in the baked hierarchy, therefore this work is
 // bounded by hierarchy depth rather than meshlet count. Every visited node is
@@ -194,16 +236,27 @@ void main(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID) {
     const bool uniformScale = abs(instanceScale.x - instanceScale.y) < 1.0e-5 &&
                               abs(instanceScale.x - instanceScale.z) < 1.0e-5 &&
                               instance.displacementBoundsPadding.x <= 1.0e-6;
-    const bool hasHierarchy = mesh.clusters.z != 0u && mesh.lod.z != 0u;
+    const bool sectionHasHierarchy = mesh.clusters.z != 0u && mesh.lod.z != 0u;
     if (threadId.x == 0) {
         clusterVisible = 1u;
         hierarchyMode = HierarchyRootIsLeaf;
         leafCount = 0u;
         leafVisibleBits = 0u;
-        if (hasHierarchy) {
+        drawFirstMeshlet = mesh.lod.y;
+        drawMeshletCount = mesh.lod.z;
+        drawLodLevel = 0u;
+        if (sectionHasHierarchy) {
             const GpuMeshletCluster root = clusters[mesh.clusters.y];
             clusterVisible = nodeVisible(root, instance, uniformScale) ? 1u : 0u;
-            if (root.range.y != 0u) {
+            uint lodFirst, lodCount;
+            drawLodLevel = clusterVisible != 0u ? selectLod(mesh, instance, root, lodFirst, lodCount) : 0u;
+            if (drawLodLevel != 0u) {
+                drawFirstMeshlet = lodFirst;
+                drawMeshletCount = lodCount;
+            }
+            // A coarse level is small and has no hierarchy of its own: its
+            // meshlets go straight to fine culling below.
+            if (drawLodLevel == 0u && root.range.y != 0u) {
                 hierarchyMode = HierarchyDeep;
                 if (root.range.y <= MaxLeafChildren && clusters[root.range.x].range.y == 0u) {
                     hierarchyMode = HierarchyLeafChildren;
@@ -214,6 +267,9 @@ void main(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID) {
     }
     GroupMemoryBarrierWithGroupSync();
     if (clusterVisible == 0u) return;
+    const bool hasHierarchy = sectionHasHierarchy && drawLodLevel == 0u;
+    const uint firstDrawMeshlet = drawFirstMeshlet;
+    const uint drawCount = drawMeshletCount;
     if (hierarchyMode == HierarchyLeafChildren) {
         // One lane per leaf. Siblings are contiguous and, like their
         // meshlet ranges, in meshlet order.
@@ -233,11 +289,11 @@ void main(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID) {
 
     // Use rounds rather than a lane-strided loop so every active lane enters
     // each wave operation, including the final partial round.
-    const uint meshletRounds = (mesh.lod.z + 63u) / 64u;
+    const uint meshletRounds = (drawCount + 63u) / 64u;
     for (uint round = 0; round < meshletRounds; ++round) {
         const uint localMeshlet = round * 64u + threadId.x;
-        const uint meshletId = mesh.lod.y + localMeshlet;
-        bool visible = localMeshlet < mesh.lod.z && meshletId < culling.meshletCount;
+        const uint meshletId = firstDrawMeshlet + localMeshlet;
+        bool visible = localMeshlet < drawCount && meshletId < culling.meshletCount;
         GpuMeshlet meshlet = (GpuMeshlet)0;
         float3 worldCenter = 0.0;
 

@@ -77,6 +77,38 @@ void writeBenchmarkReport(const std::vector<double>& wallFrameMs, const std::fil
         }
         for (const auto& [name, value] : gpuSums)
             zones[name].milliseconds.push_back(value);
+        // GPU time outside every top-level zone, keyed by the zones around
+        // it: work nobody timed shows up here instead of vanishing from the
+        // per-pass list (the zones above only add up to part of Frame/gpu).
+        {
+            std::vector<const GpuProfileEvent*> roots;
+            for (const GpuProfileEvent& event : frame.gpuEvents)
+                if (event.depth == 0)
+                    roots.push_back(&event);
+            std::sort(roots.begin(), roots.end(),
+                      [](const GpuProfileEvent* a, const GpuProfileEvent* b) { return a->startMs < b->startMs; });
+            std::map<std::string, double> gapSums;
+            double cursor = 0.0;
+            std::string previous = "<frame begin>";
+            double unattributed = 0.0;
+            for (const GpuProfileEvent* event : roots) {
+                const double gap = static_cast<double>(event->startMs) - cursor;
+                const std::string name{Profiler::name(event->name)};
+                if (gap > 0.0) {
+                    gapSums["GPU gap/" + previous + " -> " + name] += gap;
+                    unattributed += gap;
+                }
+                cursor = std::max(cursor, static_cast<double>(event->endMs));
+                previous = name;
+            }
+            if (const double tail = frame.gpuFrameMs - cursor; tail > 0.0) {
+                gapSums["GPU gap/" + previous + " -> <frame end>"] += tail;
+                unattributed += tail;
+            }
+            gapSums["GPU gap/total"] += unattributed;
+            for (const auto& [name, value] : gapSums)
+                zones[name].milliseconds.push_back(value);
+        }
         graph.pipelineBarriers += frame.renderGraph.pipelineBarriers;
         graph.imageBarriers += frame.renderGraph.imageBarriers;
         graph.passes += frame.renderGraph.passes;

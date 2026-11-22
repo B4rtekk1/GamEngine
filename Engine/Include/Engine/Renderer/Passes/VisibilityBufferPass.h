@@ -26,6 +26,9 @@ class AssetManager;
  *    forward surface shading, writing the HDR colour and the deferred local
  *    light inputs. Pixels whose screen-space reflection may replace the
  *    probe/sky one are queued instead of traced, and
+ *  - in rain, first computes the raindrop ripple slope of every pixel that
+ *    can hold a puddle (visibility_ripples.slang), which the resolve loads
+ *    instead of summing the drops with its own registers, and
  *  - recordReflections() traces the queue with one thread per pixel
  *    (visibility_ssr.slang), so the Hi-Z loop and its registers stay out of
  *    the surface shading.
@@ -45,6 +48,20 @@ class VisibilityBufferPass final {
         VkImageView hdrView{VK_NULL_HANDLE};
         VkImage surface{VK_NULL_HANDLE};
         VkImageView surfaceView{VK_NULL_HANDLE};
+        /**
+         * Inputs of the ripple prepass: the frame UBO, the prepass depth
+         * (DEPTH_STENCIL_READ_ONLY_OPTIMAL) and the GTAO view normals
+         * (SHADER_READ_ONLY_OPTIMAL). `ripples` is false when the frame has
+         * no raindrop ripples, which skips the prepass.
+         */
+        VkBuffer frameUniforms{VK_NULL_HANDLE};
+        VkImageView depthView{VK_NULL_HANDLE};
+        VkSampler depthSampler{VK_NULL_HANDLE};
+        VkImageView viewNormalView{VK_NULL_HANDLE};
+        VkSampler viewNormalSampler{VK_NULL_HANDLE};
+        /// RainOcclusionPass map (GENERAL): no ripples under roofs.
+        VkDescriptorImageInfo rainOcclusion{};
+        bool ripples{false};
     };
 
     ~VisibilityBufferPass();
@@ -102,6 +119,12 @@ class VisibilityBufferPass final {
     Buffer classDispatch_;
     // One packed reflection request per resolved pixel (packSsrRequest).
     Buffer ssrRequests_;
+    // Raindrop ripple slope per pixel (visibility_ripples.slang), GENERAL layout.
+    HdrBuffer rippleSlopes_;
+    VkDescriptorSetLayout rippleLayout_{VK_NULL_HANDLE};
+    std::array<VkDescriptorSet, 2> rippleSets_{};
+    VkPipelineLayout ripplePipelineLayout_{VK_NULL_HANDLE};
+    VkPipeline ripplePipeline_{VK_NULL_HANDLE};
     VkDescriptorPool pool_{VK_NULL_HANDLE};
     VkDescriptorSetLayout classifyLayout_{VK_NULL_HANDLE};
     VkDescriptorSet classifySet_{VK_NULL_HANDLE};
