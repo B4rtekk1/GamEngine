@@ -5,6 +5,7 @@
 
 #include "Engine/Core/Profiler.h"
 #include "Engine/Core/Time.h"
+#include "Engine/Destruction/Destruction.h"
 #include "Engine/Input/Input.h"
 #include "Engine/Physics/PhysicsSystem.h"
 #include "Engine/Renderer/Renderer.h"
@@ -387,6 +388,12 @@ void Application::updateFrame(const float deltaTime) {
     {
         GE_PROFILE_SCOPE("Scripts");
         impl_->scripts.update(scene_, deltaTime);
+    }
+    {
+        // After gameplay (this frame's impacts), before the physics step
+        // that has to see detached chunks.
+        GE_PROFILE_SCOPE("Destruction");
+        Destruction::update(scene_, deltaTime);
     }
     // GAMENGINE_CAMERA_PAN=<degrees per frame> turns the "Preview Camera"
     // (SceneLightBaker --camera) by a fixed step each frame: a reproducible

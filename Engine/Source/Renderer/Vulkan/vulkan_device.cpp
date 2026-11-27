@@ -91,6 +91,7 @@ void VulkanDevice::destroy() noexcept {
     rayQueryExtensionSupported_ = false;
     deferredHostOperationsExtensionSupported_ = false;
     rayQuerySupported_ = false;
+    fragmentQueuesSupported_ = false;
 }
 
 QueueFamilyIndices VulkanDevice::findQueueFamilies(VkPhysicalDevice candidate) const {
@@ -427,6 +428,64 @@ void VulkanDevice::selectPhysicalDevice(const VkInstance candidate) {
         vkGetPhysicalDeviceFeatures2(physicalDevice_, &features);
         opacityMicromapSupported_ = micromap.micromap == VK_TRUE && features.features.shaderInt64 == VK_TRUE;
     }
+    // Cooperative vectors (tensor-core MLP inference inside shaders) for the
+    // neural scope. Slang's CoopVec code also needs the Vulkan memory model
+    // and replicated composites. The FP16 x FP16 -> FP16 combination must be
+    // listed for the exact input/matrix/bias/result types the shader uses.
+    if (hasExtension(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME) &&
+        hasExtension(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME)) {
+        VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT replicated{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT,
+        };
+        VkPhysicalDeviceCooperativeVectorFeaturesNV coopVec{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
+            .pNext = &replicated,
+        };
+        VkPhysicalDeviceVulkan12Features features12{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            .pNext = &coopVec,
+        };
+        VkPhysicalDeviceFeatures2 features{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &features12,
+        };
+        vkGetPhysicalDeviceFeatures2(physicalDevice_, &features);
+        VkPhysicalDeviceCooperativeVectorPropertiesNV coopVecProperties{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV,
+        };
+        VkPhysicalDeviceProperties2 properties{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &coopVecProperties,
+        };
+        vkGetPhysicalDeviceProperties2(physicalDevice_, &properties);
+        bool fp16Combination = false;
+        const auto getCombinations = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV>(
+            vkGetInstanceProcAddr(candidate, "vkGetPhysicalDeviceCooperativeVectorPropertiesNV"));
+        if (getCombinations != nullptr) {
+            uint32_t count = 0;
+            getCombinations(physicalDevice_, &count, nullptr);
+            std::vector<VkCooperativeVectorPropertiesNV> combinations(
+                count, VkCooperativeVectorPropertiesNV{.sType = VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_NV});
+            getCombinations(physicalDevice_, &count, combinations.data());
+            fp16Combination = std::ranges::any_of(combinations, [](const VkCooperativeVectorPropertiesNV& c) {
+                return c.inputType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                       c.inputInterpretation == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                       c.matrixInterpretation == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                       c.biasInterpretation == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                       c.resultType == VK_COMPONENT_TYPE_FLOAT16_KHR;
+                // c.transpose only says whether the matrix may also be used
+                // transposed (the shader multiplies untransposed); NVIDIA
+                // lists FP16 with transpose = VK_TRUE.
+            });
+        }
+        cooperativeVectorSupported_ = coopVec.cooperativeVector == VK_TRUE &&
+                                      replicated.shaderReplicatedComposites == VK_TRUE &&
+                                      features12.vulkanMemoryModel == VK_TRUE &&
+                                      features12.vulkanMemoryModelDeviceScope == VK_TRUE &&
+                                      (coopVecProperties.cooperativeVectorSupportedStages &
+                                       VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                                      fp16Combination;
+    }
     queueFamilies_ = findQueueFamilies(physicalDevice_);
     VkPhysicalDeviceDepthStencilResolveProperties depthResolveProperties{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES,
@@ -471,6 +530,9 @@ void VulkanDevice::createLogicalDevice() {
     VkPhysicalDeviceVulkan13Features features13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     features13.dynamicRendering = VK_TRUE;
     features13.synchronization2 = VK_TRUE;
+    // Mandatory in Vulkan 1.3. Raster forward shading keeps helper lanes out
+    // of the hybrid reflections' queue (IsHelperLane).
+    features13.shaderDemoteToHelperInvocation = VK_TRUE;
     VkPhysicalDeviceVulkan12Features features12{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     features12.timelineSemaphore = VK_TRUE;
     features12.drawIndirectCount = VK_TRUE;
@@ -501,6 +563,20 @@ void VulkanDevice::createLogicalDevice() {
     // The visibility-buffer prepass reads SV_PrimitiveID in its fragment
     // stage, which SPIR-V compilers declare with the Geometry capability.
     features2.features.geometryShader = availableCoreFeatures.geometryShader;
+    // Raster forward shading appends the reflections it hands on to the
+    // ray-traced pass with one wave-aggregated atomic.
+    features2.features.fragmentStoresAndAtomics = availableCoreFeatures.fragmentStoresAndAtomics;
+    {
+        VkPhysicalDeviceSubgroupProperties subgroup{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                               .pNext = &subgroup};
+        vkGetPhysicalDeviceProperties2(physicalDevice_, &properties);
+        fragmentQueuesSupported_ = availableCoreFeatures.fragmentStoresAndAtomics == VK_TRUE &&
+                                   (subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0 &&
+                                   (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0 &&
+                                   (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+                                   (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+    }
     features2.pNext = &features11;
 
     VkPhysicalDeviceMeshShaderFeaturesEXT enabledMeshFeatures{
@@ -582,6 +658,21 @@ void VulkanDevice::createLogicalDevice() {
         *nextFeature = &enabledMicromapFeatures;
         nextFeature = &enabledMicromapFeatures.pNext;
     }
+    VkPhysicalDeviceCooperativeVectorFeaturesNV enabledCoopVecFeatures{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
+        .cooperativeVector = VK_TRUE,
+    };
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT enabledReplicatedFeatures{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT,
+        .shaderReplicatedComposites = VK_TRUE,
+    };
+    if (cooperativeVectorSupported_) {
+        features12.vulkanMemoryModel = VK_TRUE;
+        features12.vulkanMemoryModelDeviceScope = VK_TRUE;
+        *nextFeature = &enabledCoopVecFeatures;
+        enabledCoopVecFeatures.pNext = &enabledReplicatedFeatures;
+        nextFeature = &enabledReplicatedFeatures.pNext;
+    }
     std::vector<const char*> enabledExtensions(kRequiredDeviceExtensions.begin(), kRequiredDeviceExtensions.end());
     if (memoryBudgetExtensionSupported_) {
         enabledExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -603,6 +694,10 @@ void VulkanDevice::createLogicalDevice() {
     }
     if (opacityMicromapSupported_)
         enabledExtensions.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+    if (cooperativeVectorSupported_) {
+        enabledExtensions.push_back(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME);
+        enabledExtensions.push_back(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME);
+    }
     VkDeviceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     createInfo.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size());

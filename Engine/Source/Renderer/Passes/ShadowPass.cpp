@@ -95,7 +95,7 @@ void ShadowPass::create(
         }
 
         // This is a compact list, not an array indexed by binding number.
-        VkDescriptorSetLayoutBinding bindings[30]{};
+        VkDescriptorSetLayoutBinding bindings[33]{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         bindings[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
@@ -161,6 +161,12 @@ void ShadowPass::create(
         bindings[29] = {RainOcclusionBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                         nullptr}; // rain occlusion height map; see setRainOcclusion()
+        // Hybrid reflections: Forward and the visibility-buffer reflection
+        // pass queue what SSR could not resolve; see setRtReflectionQueue().
+        for (const std::uint32_t binding :
+             {RtReflectionRequestBinding, RtReflectionQueueBinding, RtReflectionClaimBinding})
+            bindings[binding] = {binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                 VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         // The DDGI ray generation shader binds this set directly to shade hits
         // with the frame data, materials, their textures and the sky.
         if (rayTracingStages_)
@@ -192,7 +198,7 @@ void ShadowPass::create(
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
              frameCount * 6U * (MaxMaterialTextures + 17U + ReflectionProbeManager::TextureDescriptorCount)},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount * 6U * 2U},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 6U * 10U},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 6U * 13U},
         };
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.maxSets = frameCount * 6;
@@ -238,7 +244,8 @@ void ShadowPass::create(
         for (std::unique_ptr<Buffer>& buffer : pageTableBuffers_) {
             buffer = std::make_unique<Buffer>();
             buffer->createDeviceLocalEmpty(device_, sizeof(std::uint32_t) * pageTable_.size(),
-                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, allocator);
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                           allocator);
         }
 
         const VkDescriptorImageInfo imageInfo{shadowMap_->sampler(), shadowMap_->imageView(),
@@ -686,6 +693,31 @@ void ShadowPass::setTileLights(const std::uint32_t frameIndex, const VkBuffer li
     }
 }
 
+void ShadowPass::setRtReflectionQueue(const std::uint32_t frameIndex, const VkBuffer requests, const VkBuffer queue,
+                                      const VkBuffer claims) const {
+    const std::array<VkDescriptorBufferInfo, 3> infos{{
+        {requests, 0, VK_WHOLE_SIZE},
+        {queue, 0, VK_WHOLE_SIZE},
+        {claims, 0, VK_WHOLE_SIZE},
+    }};
+    for (const auto* sets : {&descriptorSets_, &grassDescriptorSets_, &grassVelocityDescriptorSets_,
+                             &grassShadowDescriptorSets_, &shadowDescriptorSets_, &shadowTwoSidedDescriptorSets_}) {
+        std::array<VkWriteDescriptorSet, 3> writes{};
+        for (std::uint32_t i = 0; i < writes.size(); ++i)
+            writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                         nullptr,
+                         sets->at(frameIndex),
+                         RtReflectionRequestBinding + i,
+                         0,
+                         1,
+                         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                         nullptr,
+                         &infos[i],
+                         nullptr};
+        vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+}
+
 void ShadowPass::setLocalShadowMask(const std::uint32_t frameIndex, const VkDescriptorImageInfo& mask) const {
     for (const auto* sets : {&descriptorSets_, &grassDescriptorSets_, &grassVelocityDescriptorSets_,
                              &grassShadowDescriptorSets_, &shadowDescriptorSets_, &shadowTwoSidedDescriptorSets_}) {
@@ -798,6 +830,23 @@ void ShadowPass::setDirectionalVisibility(const std::uint32_t frameIndex, const 
                                      nullptr,
                                      nullptr};
     vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+}
+
+void ShadowPass::sharePageTables(const ShadowPass& owner) const {
+    for (std::uint32_t frame = 0; frame < descriptorSets_.size(); ++frame) {
+        const VkDescriptorBufferInfo pageTable{owner.pageTableBuffer(frame), 0, VK_WHOLE_SIZE};
+        const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                         nullptr,
+                                         descriptorSets_[frame],
+                                         4,
+                                         0,
+                                         1,
+                                         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                         nullptr,
+                                         &pageTable,
+                                         nullptr};
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    }
 }
 
 void ShadowPass::setShadowInstanceTransforms(const std::uint32_t frameIndex, const VkBuffer transforms,

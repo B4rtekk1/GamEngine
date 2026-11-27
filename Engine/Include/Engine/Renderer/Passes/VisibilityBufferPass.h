@@ -31,7 +31,8 @@ class AssetManager;
  *    instead of summing the drops with its own registers, and
  *  - recordReflections() traces the queue with one thread per pixel
  *    (visibility_ssr.slang), so the Hi-Z loop and its registers stay out of
- *    the surface shading.
+ *    the surface shading. The share the Hi-Z trace cannot resolve goes on
+ *    to RtReflectionPass's queue (hybrid reflections).
  * The lighting pass no longer rasterizes those slots, so no fragment of
  * theirs is shaded twice or in a helper lane of a partly covered quad, and
  * no pixel pays the registers of a heavier material's program.

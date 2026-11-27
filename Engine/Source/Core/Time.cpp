@@ -3,6 +3,7 @@
 #include "Engine/Core/Time.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace Engine {
@@ -38,6 +39,14 @@ void Time::update() {
     s_lastFrame = now;
 
     s_unscaledDeltaTime = elapsed.count();
+    // GAMENGINE_FIXED_FRAME_TIME=<seconds> replaces the measured frame time,
+    // so screenshots of time-driven effects (rain, exposure) are reproducible.
+    static const double fixedFrameTime = [] {
+        const char* value = std::getenv("GAMENGINE_FIXED_FRAME_TIME");
+        return value != nullptr ? std::atof(value) : 0.0;
+    }();
+    if (fixedFrameTime > 0.0)
+        s_unscaledDeltaTime = fixedFrameTime;
 
     s_unscaledDeltaTime = std::min(s_unscaledDeltaTime, MaximumFrameDeltaTime);
     s_deltaTime = s_unscaledDeltaTime * s_timeScale;

@@ -22,12 +22,19 @@ std::string objectName(const Registry& registry, const Entity entity) {
 // one script callback. Names are looked up only if something is logged.
 class ScriptConsoleScope final {
   public:
-    // `className` must outlive the scope; it is read only if something is logged.
+    // The name is read only if something is logged. Prefer the registry's
+    // copy: a script callback that adds a ScriptComponent may move `className`.
     ScriptConsoleScope(const ScriptRegistry& scripts, const Registry& registry, const Entity entity,
-                       const std::string& className) noexcept
-        : owner_{&scripts, &registry, entity, &className}, source_{&owner_, &context}, scope_{source_} {}
+                       const std::string& className)
+        : owner_{&scripts, &registry, entity, stableName(scripts, className)}, source_{&owner_, &context},
+          scope_{source_} {}
 
   private:
+    static const std::string* stableName(const ScriptRegistry& scripts, const std::string& className) {
+        const auto* descriptor = scripts.descriptor(className);
+        return descriptor != nullptr ? &descriptor->name : &className;
+    }
+
     struct Owner final {
         const ScriptRegistry* scripts;
         const Registry* registry;
@@ -195,25 +202,78 @@ bool ScriptSystem::enableRuntime(const Registry& registry, const Entity entity, 
     return false;
 }
 
-bool ScriptSystem::updateRuntime(const Registry& registry, const Entity entity, ScriptComponent& component,
+namespace {
+// A callback may add a ScriptComponent elsewhere (spawnWith, addScript),
+// which can move every ScriptComponent in the pool. Re-resolve before use.
+ScriptComponent* resolveComponent(Registry& registry, const Entity entity, const Script* expected) {
+    if (!registry.valid(entity) || !registry.has<ScriptComponent>(entity))
+        return nullptr;
+    auto& component = registry.get<ScriptComponent>(entity);
+    return component.instance() == expected ? &component : nullptr;
+}
+} // namespace
+
+bool ScriptSystem::updateRuntime(Registry& registry, const Entity entity, ScriptComponent& component,
                                  const float deltaTime) const {
+    Script* const script = component.runtime.instance;
     const ScriptConsoleScope consoleScope{scripts_, registry, entity,
                                           component.runtimeClassName.empty() ? component.className
                                                                              : component.runtimeClassName};
+    const char* phase = "onUpdate";
     try {
-        component.runtime->onUpdate(deltaTime);
+        // Timers fire first, so a callback's changes are visible to onUpdate.
+        phase = "a timer callback";
+        script->timers_.tick(deltaTime);
+        const auto* current = resolveComponent(registry, entity, script);
+        if (current == nullptr || !current->enabled) {
+            return current != nullptr;
+        }
+        phase = "onUpdate";
+        script->onUpdate(deltaTime);
         return true;
     } catch (const std::exception& error) {
-        reportOnce(component, "update:" + component.className, DiagnosticSeverity::Error,
-                   "Script " + component.className + " threw an exception during onUpdate: " + error.what(),
-                   diagnosticContext(registry, entity, component, "Fix onUpdate or remove the script component."));
+        if (auto* current = resolveComponent(registry, entity, script)) {
+            reportOnce(*current, "update:" + current->className, DiagnosticSeverity::Error,
+                       "Script " + current->className + " threw an exception during " + phase + ": " + error.what(),
+                       diagnosticContext(registry, entity, *current, "Fix onUpdate or remove the script component."));
+        }
     } catch (...) {
-        reportOnce(component, "update:" + component.className, DiagnosticSeverity::Error,
-                   "Script " + component.className + " threw an unknown exception during onUpdate.",
-                   diagnosticContext(registry, entity, component, "Fix onUpdate or remove the script component."));
+        if (auto* current = resolveComponent(registry, entity, script)) {
+            reportOnce(*current, "update:" + current->className, DiagnosticSeverity::Error,
+                       "Script " + current->className + " threw an unknown exception during " + phase + ".",
+                       diagnosticContext(registry, entity, *current, "Fix onUpdate or remove the script component."));
+        }
     }
-    destroyRuntime(registry, entity, component);
+    if (auto* current = resolveComponent(registry, entity, script)) {
+        destroyRuntime(registry, entity, *current);
+    }
     return false;
+}
+
+void ScriptSystem::lateUpdateOne(Registry& registry, const Entity entity, ScriptComponent& component,
+                                 const float deltaTime) const {
+    // Only scripts that ran onUpdate this frame, and are still enabled, get a late update.
+    if (!component.runtime || !component.runtimeEnabled || !component.enabled ||
+        component.runtimeClassName != component.className) {
+        return;
+    }
+    Script* const script = component.runtime.instance;
+    const ScriptConsoleScope consoleScope{scripts_, registry, entity, component.runtimeClassName};
+    std::string error;
+    try {
+        script->onLateUpdate(deltaTime);
+        return;
+    } catch (const std::exception& exception) {
+        error = std::string{"an exception during onLateUpdate: "} + exception.what();
+    } catch (...) {
+        error = "an unknown exception during onLateUpdate.";
+    }
+    if (auto* current = resolveComponent(registry, entity, script)) {
+        reportOnce(*current, "lateUpdate:" + current->className, DiagnosticSeverity::Error,
+                   "Script " + current->className + " threw " + error,
+                   diagnosticContext(registry, entity, *current, "Fix onLateUpdate or remove the script component."));
+        destroyRuntime(registry, entity, *current);
+    }
 }
 
 void ScriptSystem::updateOne(Registry& registry, const Entity entity, ScriptComponent& component, const float deltaTime,
@@ -260,6 +320,11 @@ void ScriptSystem::update(Scene& scene, const float deltaTime) const {
             }
             updateOne(registry, entity, registry.get<ScriptComponent>(entity), deltaTime, &scene);
         }
+        for (const Entity entity : scriptedEntities) {
+            if (registry.valid(entity) && registry.has<ScriptComponent>(entity)) {
+                lateUpdateOne(registry, entity, registry.get<ScriptComponent>(entity), deltaTime);
+            }
+        }
     } catch (...) {
         scene.flushScriptUpdateCommands();
         throw;
@@ -276,6 +341,11 @@ void ScriptSystem::update(Registry& registry, const float deltaTime) const {
             continue;
         }
         updateOne(registry, entity, registry.get<ScriptComponent>(entity), deltaTime, nullptr);
+    }
+    for (const Entity entity : scriptedEntities) {
+        if (registry.valid(entity) && registry.has<ScriptComponent>(entity)) {
+            lateUpdateOne(registry, entity, registry.get<ScriptComponent>(entity), deltaTime);
+        }
     }
 }
 } // namespace Engine

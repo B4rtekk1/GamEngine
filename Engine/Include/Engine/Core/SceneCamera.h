@@ -10,13 +10,16 @@ struct SceneCameraPose final {
     Vec3 position;
     float yaw{};
     float pitch{};
+    /** Rotation around the view axis in degrees (lean, recoil, bodycam sway). */
+    float roll{};
 };
 
 /** Matches the renderer's view-angle convention, including parent transforms.
  * Call TransformSystem::updateDirty before reading the world position. */
 [[nodiscard]] inline SceneCameraPose sceneCameraPose(const Registry& registry, const Entity entity) {
     const auto& transform = registry.get<Transform>(entity);
-    SceneCameraPose pose{transform.worldPosition(), transform.rotation.y(), transform.rotation.x()};
+    SceneCameraPose pose{transform.worldPosition(), transform.rotation.y(), transform.rotation.x(),
+                         transform.rotation.z()};
     Entity current = entity;
     for (std::size_t depth = 0; depth < registry.entityIndexCapacity(); ++depth) {
         if (!registry.has<ParentComponent>(current))
@@ -27,6 +30,7 @@ struct SceneCameraPose final {
         const auto& parent = registry.get<Transform>(current);
         pose.yaw += parent.rotation.y();
         pose.pitch += parent.rotation.x();
+        pose.roll += parent.rotation.z();
     }
     return pose;
 }
@@ -40,7 +44,7 @@ struct SceneCameraPose final {
                   settings.nearClip, settings.farClip};
     const auto pose = sceneCameraPose(registry, entity);
     camera.setPosition(pose.position);
-    camera.setRotation(Degrees{pose.yaw}, Degrees{pose.pitch});
+    camera.setRotation(Degrees{pose.yaw}, Degrees{pose.pitch}, Degrees{pose.roll});
     return camera;
 }
 } // namespace Engine

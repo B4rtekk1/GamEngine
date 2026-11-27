@@ -171,6 +171,16 @@ class Renderer final {
     /** Retrieves a finished frame capture as sRGB-encoded RGBA8; false while none is ready. */
     bool takeFrameCapture(std::uint32_t& width, std::uint32_t& height, std::vector<std::uint8_t>& rgba);
 
+    /** Optical sight: full second render or neural reconstruction (see ScopeRenderMode). */
+    void setScopeRenderSettings(const ScopeRenderSettings& settings) noexcept;
+    [[nodiscard]] const ScopeRenderSettings& scopeRenderSettings() const noexcept;
+    /** What the last frame's scope actually ran, e.g. "neural h32_l2 (cooperative vectors), 512 -> 768". */
+    [[nodiscard]] std::string scopeRenderStatus() const;
+    /** Copies the next frame's scope images back to the CPU (see ScopeCapture). */
+    void requestScopeCapture() noexcept;
+    /** Retrieves a finished scope capture; false while none is ready. */
+    bool takeScopeCapture(ScopeCapture& capture);
+
     void setShadowDebugView(ShadowDebugView view) noexcept;
 
     [[nodiscard]] ShadowDebugView shadowDebugView() const noexcept;
@@ -303,6 +313,7 @@ class Renderer final {
     FogSettings configuredFog_{};
     // GI from RenderConfig, used for scenes that do not store their own.
     GlobalIlluminationSettings configuredGlobalIllumination_{};
+    ScopeRenderSettings scopeRenderSettings_{};
     void applySceneSettings(const Scene& scene) noexcept;
     std::unique_ptr<State> state_;
     std::unique_ptr<Backend> backend_;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace Engine {
 /** Public renderer quality and performance settings. No graphics backend types leak here. */
@@ -99,7 +100,7 @@ enum class PbrDebugView : std::uint8_t {
     AmbientOcclusion,
     /** The specular reflection each pixel resolves (SSR -> probe -> sky), before Fresnel. */
     Reflections,
-    /** SSR coverage: green hit confidence, red traced but missed, blue not traced. */
+    /** Reflection coverage: green SSR hit, cyan ray-traced (hybrid), red traced but missed, blue not traced. */
     SsrConfidence,
     /** Diffuse indirect light as it lands in the image: sky or DDGI irradiance plus the SSGI bounce. */
     IndirectDiffuse,
@@ -294,6 +295,107 @@ struct PostProcessSettings final {
 };
 
 /**
+ * Runtime-only optical sight drawn by the final post-process pass: inside a
+ * centred circle the image is magnified, outside it stays the normal view.
+ * Gameplay code sets it every frame (Scene::setScope); it is never saved.
+ * The lens shows a second render of the scene through a narrow camera (the
+ * full Game View pipeline); under MSAA it falls back to a digital zoom.
+ */
+struct ScopeOverlay final {
+    bool enabled = false;
+    /// Linear magnification inside the lens, >= 1.
+    float magnification = 4.0F;
+    /// Lens radius as a fraction of the screen height (0.5 touches top and bottom).
+    float radius = 0.3F;
+    /// Draw the crosshair reticle inside the lens.
+    bool reticle = true;
+    /// Lens render resolution presets (resolutionScale).
+    static constexpr float ResolutionHigh = 1.0F;   ///< every screen pixel the lens covers
+    static constexpr float ResolutionMedium = 0.75F; ///< 56% of them, nearly indistinguishable
+    static constexpr float ResolutionLow = 0.5F;    ///< 25% of them, visibly softer
+    /// Resolution of the lens render relative to the screen pixels it covers,
+    /// 0.5..1. Its GPU cost scales with the square (1080p Bistro, 6x: about
+    /// 3.3 / 2.2 / 1.4 ms for High / Medium / Low).
+    float resolutionScale = ResolutionMedium;
+    /// Eye relief: where the shooter's eye sits relative to the scope's exit
+    /// pupil. Off the pupil, part of the image goes black (scope shadow).
+    /// Lateral misalignment in lens radii, x right and y up; the dark crescent
+    /// appears on the side the eye has moved towards. Both 0: centred.
+    float eyeOffsetX = 0.0F;
+    float eyeOffsetY = 0.0F;
+    /// Distance from the ideal eye relief, 0 (ideal) .. 1 (far off): the
+    /// visible circle shrinks to a small, soft-edged disc.
+    float eyeReliefError = 0.0F;
+    /// Where the weapon (the scope's axis) points relative to the camera, in
+    /// degrees: yaw positive to the right, pitch positive up. The scope view
+    /// looks along that axis and the lens, with its reticle, sits where the
+    /// axis meets the screen; both 0 centre it. Shots should follow it.
+    float aimYaw = 0.0F;
+    float aimPitch = 0.0F;
+    bool operator==(const ScopeOverlay&) const noexcept = default;
+};
+
+/**
+ * How the optical sight's picture is produced.
+ *
+ * Full renders the complete Game View pipeline a second time at lens size.
+ * The Neural modes render a cheap view instead (inputScale of the lens edge;
+ * jittered; no volumetric fog, SSGI, SSR, TAA or local-light/contact shadows,
+ * and sun shadows only from pages already resident) and reconstruct the
+ * lens with a small per-pixel network (NeuralScopePass); the tier picks the
+ * network size, Upsample runs the same temporal reconstruction without one.
+ */
+enum class ScopeRenderMode : std::uint8_t {
+    Full,
+    NeuralUpsample,
+    NeuralLow,
+    NeuralMedium,
+    NeuralHigh,
+    NeuralUltra,
+};
+
+struct ScopeRenderSettings final {
+    ScopeRenderMode mode = ScopeRenderMode::Full;
+    /// Cheap view edge relative to the lens render edge, 0.25..1 (cost ~ square).
+    float inputScale = 0.5F;
+    /// Scales the network's residual; 0 keeps only the temporal upsample.
+    float detailStrength = 1.0F;
+    /// Cheap view samples the sun shadow pages the main view already made
+    /// resident (coarser, no extra page rendering). Without them the network
+    /// cannot know which surfaces lie in shadow.
+    bool inputShadows = true;
+    /// Sub-pixel projection jitter of the cheap view (Halton, 32 phases), so
+    /// the reconstruction accumulates more detail than the cheap view has.
+    bool inputJitter = true;
+    /// Renders the full and the cheap view every frame, for training-data
+    /// capture and side-by-side comparisons (costs both).
+    bool trainingCapture = false;
+    bool operator==(const ScopeRenderSettings&) const noexcept = default;
+};
+
+/** Read back of the scope's images for one frame (see Renderer::requestScopeCapture). */
+struct ScopeCapture final {
+    /// What the lens showed: the full render or the neural reconstruction (RGBA16F).
+    std::uint32_t lensWidth = 0, lensHeight = 0;
+    std::vector<std::uint16_t> lens;
+    /// Full render at lens size (present in Full mode or with trainingCapture).
+    std::vector<std::uint16_t> full;
+    /// Neural reconstruction at lens size (present in Neural modes).
+    std::vector<std::uint16_t> neural;
+    /// Cheap view inputs (present in Neural modes or with trainingCapture).
+    std::uint32_t inputWidth = 0, inputHeight = 0;
+    std::vector<std::uint16_t> inputColor; ///< RGBA16F linear HDR
+    std::vector<float> inputDepth;         ///< device depth
+    std::vector<std::uint16_t> inputVelocity; ///< RG16F, UV units
+    float projectionA = 0.0F, projectionB = 0.0F; ///< projection[2][2], [3][2] of the scope camera
+    /// Cheap view jitter in UV (texel t shows uv = (t + 0.5) / size + jitter) and its change
+    /// since last frame (physical motion = velocity + jitterDelta).
+    float jitterU = 0.0F, jitterV = 0.0F, jitterDeltaU = 0.0F, jitterDeltaV = 0.0F;
+    float exposure = 1.0F;                ///< exposure the tonemapper applies (scene -> display)
+    bool cameraCut = false;
+};
+
+/**
  * Glossy reflections of on-screen surfaces and rain-soaked materials.
  *
  * SSR walks each pixel's reflection ray through a min-depth pyramid built
@@ -301,6 +403,15 @@ struct PostProcessSettings final {
  * previous frame's lit colour, blurred by roughness. It replaces the probe/sky reflection
  * where the ray finds a surface and fades back to it elsewhere. It needs
  * the prepass view normals, so it is inactive under MSAA.
+ *
+ * With rayTracedReflections the reflections are a hybrid: whatever share
+ * of a pixel the Hi-Z trace cannot resolve (the reflected surface is off
+ * screen or hidden, the ray faces the camera, the screen border fades it) is
+ * traced against the scene's triangle TLAS with inline ray queries. A hit
+ * that is visible on screen reuses its lit colour; any other hit is shaded
+ * with the sun (ray-traced shadow), local lights and sky. The probe/sky
+ * stays only where both miss. Needs ray query support and the visibility
+ * buffer Game View path; elsewhere SSR runs alone.
  *
  * Wetness darkens porous albedo and smooths every surface; puddles collect
  * on upward-facing ground (cavities first) and become flat water mirrors.
@@ -315,6 +426,12 @@ struct SurfaceSettings final {
     float ssrThickness = 0.15F;
     /** Hi-Z traversal steps per pixel for mirror-like surfaces; rough ones get half. */
     std::uint32_t ssrMaxSteps = 48;
+    /** Hybrid SSR + ray tracing: trace what the screen cannot resolve against the TLAS. */
+    bool rayTracedReflections = true;
+    /** Materials rougher than this keep the SSR/probe reflection (fading from 60% of it). */
+    float rtReflectionMaxRoughness = 0.5F;
+    /** Length of a reflection ray, in metres. */
+    float rtReflectionMaxDistance = 200.0F;
     /** 0: dry, 1: soaked. */
     float wetness = 0.0F;
     /** Fraction of upward-facing ground covered by standing water. */
@@ -475,6 +592,7 @@ struct RenderConfig final {
     PostProcessSettings postProcess{};
     SurfaceSettings surface{};
     FogSettings fog{};
+    ScopeRenderSettings scope{};
 };
 
 /** Opaque viewport texture handle used by editor integrations. */

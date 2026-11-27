@@ -22,6 +22,9 @@
 #include <utility>
 
 namespace Engine {
+namespace Destruction {
+struct SceneAccess;
+}
 class Actor;
 class Scene;
 class SceneEditor;
@@ -260,6 +263,7 @@ class GameObject final {
     friend class ScenePreset;
     friend class PhysicsSystem;
     friend class Script;
+    friend struct Destruction::SceneAccess;
 
     explicit GameObject(Registry& registry, std::string_view name = {})
         : registry_(&registry), objectId_(nextObjectId()), name_(name) {}

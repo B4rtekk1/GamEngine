@@ -117,8 +117,12 @@ class TextureCookerWorkerPool final {
                             break;
                         (*callback)(options, index);
                     }
-                    if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        // Notify under the waiter's mutex: otherwise the waiter can
+                        // check the count, miss this notification, and sleep forever.
+                        std::scoped_lock completionLock(state->mutex);
                         state->completed.notify_one();
+                    }
                 });
             }
         }

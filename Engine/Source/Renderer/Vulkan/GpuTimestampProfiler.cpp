@@ -104,7 +104,8 @@ bool GpuTimestampProfiler::hasCompletedFrame() const noexcept {
 }
 
 void GpuTimestampProfiler::beginZone(const VkCommandBuffer commandBuffer, const std::uint32_t frameIndex,
-                                     const ProfileNameId name) const {
+                                     const ProfileNameId unprefixedName) const {
+    const ProfileNameId name = zoneName(unprefixedName);
     beginLabel(commandBuffer, name);
     if (!timestampRecordingActive(queryPool_)) {
         return;
@@ -118,6 +119,17 @@ void GpuTimestampProfiler::beginZone(const VkCommandBuffer commandBuffer, const 
     zoneStack_[frameIndex].push_back(eventIndex);
     vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_,
                          query(frameIndex, 2 + eventIndex * 2));
+}
+
+ProfileNameId GpuTimestampProfiler::zoneName(const ProfileNameId name) const {
+    if (zonePrefix_.empty())
+        return name;
+    const auto known = prefixedNames_.find(name);
+    if (known != prefixedNames_.end())
+        return known->second;
+    const ProfileNameId prefixed = Profiler::registerName(zonePrefix_ + std::string{Profiler::name(name)});
+    prefixedNames_.emplace(name, prefixed);
+    return prefixed;
 }
 
 void GpuTimestampProfiler::beginLabel(const VkCommandBuffer commandBuffer, const ProfileNameId name) const {

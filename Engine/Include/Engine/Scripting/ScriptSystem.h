@@ -5,6 +5,7 @@
 #include "Engine/Scripting/ScriptRegistry.h"
 
 #include <string>
+#include <vector>
 
 namespace Engine {
 class Scene;
@@ -29,8 +30,9 @@ class ScriptSystem final {
     void disableRuntime(const Registry& registry, Entity entity, ScriptComponent& component) const;
     [[nodiscard]] bool createRuntime(Registry& registry, Entity entity, ScriptComponent& component, Scene* scene) const;
     [[nodiscard]] bool enableRuntime(const Registry& registry, Entity entity, ScriptComponent& component) const;
-    [[nodiscard]] bool updateRuntime(const Registry& registry, Entity entity, ScriptComponent& component,
+    [[nodiscard]] bool updateRuntime(Registry& registry, Entity entity, ScriptComponent& component,
                                      float deltaTime) const;
+    void lateUpdateOne(Registry& registry, Entity entity, ScriptComponent& component, float deltaTime) const;
 
     ScriptRegistry& scripts_;
 };

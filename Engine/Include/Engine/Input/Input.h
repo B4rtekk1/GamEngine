@@ -75,6 +75,18 @@ class Input {
     static bool actionReleased(std::string_view action);
     static Vec2 axis2D(std::string_view axis);
 
+    /** -1 while only @p negative is held, +1 while only @p positive is held, otherwise 0. */
+    static float keyAxis(KeyCode negative, KeyCode positive);
+
+    /**
+     * WASD / arrow-key movement merged with the left gamepad stick:
+     * x = right, y = forward, length clamped to 1.
+     */
+    static Vec2 movement();
+
+    /** Mouse delta while the cursor is locked (mouse-look), otherwise zero. */
+    static Vec2 look();
+
   private:
     friend class SDLInput;
 

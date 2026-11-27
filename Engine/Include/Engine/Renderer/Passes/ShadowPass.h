@@ -88,6 +88,12 @@ class ShadowPass final {
     void setLocalLights(std::uint32_t frameIndex, VkBuffer lights) const;
     /** Game View's depth-bounded tile light lists (TileLightCullingPass). */
     void setTileLights(std::uint32_t frameIndex, VkBuffer lists) const;
+    /**
+     * The hybrid reflections' ray-traced queue (RtReflectionPass): requests,
+     * queue header and per-pixel claims, written by Forward and the
+     * visibility-buffer reflection pass, read by the ray-traced pass.
+     */
+    void setRtReflectionQueue(std::uint32_t frameIndex, VkBuffer requests, VkBuffer queue, VkBuffer claims) const;
     /** Binds the frame slot's LocalLightShadowPass mask (sampled as uint2). */
     /** Binds the rain occlusion map in every set of a frame slot (forward wetness, rain). */
     void setRainOcclusion(std::uint32_t frameIndex, const VkDescriptorImageInfo& map) const;
@@ -212,6 +218,11 @@ class ShadowPass final {
         return pageTableBuffers_.at(frameIndex)->memoryInfo(physicalDevice);
     }
     void setDirectionalVisibility(std::uint32_t frameIndex, const VkDescriptorImageInfo& texture) const;
+    // Points this pass's scene sets at another pass's virtual page tables. A
+    // second view from the same camera position then samples the owner's
+    // virtual shadow pages (same clipmaps) without allocating or rasterizing
+    // any of its own. updateDescriptors() rebinds the pass's own tables.
+    void sharePageTables(const ShadowPass& owner) const;
     [[nodiscard]] VkDescriptorSet grassDescriptorSet(std::uint32_t frameIndex) const;
     [[nodiscard]] VkDescriptorSet grassVelocityDescriptorSet(std::uint32_t frameIndex) const;
     [[nodiscard]] VkDescriptorSet grassShadowDescriptorSet(std::uint32_t frameIndex) const;
@@ -236,6 +247,10 @@ class ShadowPass final {
     static constexpr std::uint32_t SsrRadianceBinding = 28;
     /// RainOcclusionPass height map (R32_UINT, GENERAL); see setRainOcclusion().
     static constexpr std::uint32_t RainOcclusionBinding = 29;
+    /// RtReflectionPass queue (Common/RayTracedReflectionQueue.slang); see setRtReflectionQueue().
+    static constexpr std::uint32_t RtReflectionRequestBinding = 30;
+    static constexpr std::uint32_t RtReflectionQueueBinding = 31;
+    static constexpr std::uint32_t RtReflectionClaimBinding = 32;
 
   private:
     struct PhysicalPage {

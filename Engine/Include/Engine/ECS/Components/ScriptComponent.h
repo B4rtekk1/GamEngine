@@ -43,6 +43,11 @@ struct ScriptComponent final {
         reset();
     }
 
+    /** The running script instance, or nullptr before it is created (or after a failure). */
+    [[nodiscard]] Script* instance() const noexcept {
+        return runtime.instance;
+    }
+
     void reset() {
         if (runtime) {
             // Component removal can happen outside ScriptSystem (for example

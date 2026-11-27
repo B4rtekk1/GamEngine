@@ -48,6 +48,11 @@ class AccelerationStructureManager final {
         std::uint8_t mask{0x01};
         // Stable GPUSceneInstanceId, limited to Vulkan's 24-bit instanceCustomIndex.
         std::uint32_t customIndex{};
+        // instanceShaderBindingTableRecordOffset (24 bits). Inline ray queries
+        // ignore the SBT and read it back as the instance's hit group
+        // contribution: the ray-traced reflections store the first entry of
+        // the instance's BLAS in their geometry table there.
+        std::uint32_t sbtOffset{};
     };
 
     AccelerationStructureManager() = default;
@@ -61,6 +66,16 @@ class AccelerationStructureManager final {
     void releaseStructures();
     /** Recreates cached BLASes. Call after heap reallocation or mesh edits. */
     void rebuildBlases(VkCommandBuffer commandBuffer, std::span<const MeshBuildInput> meshes);
+    /**
+     * Builds BLASes only for keys that have none yet, without idling the
+     * device or touching existing structures (objects added at runtime).
+     * Returns false when the scratch buffer is too small; the caller then
+     * falls back to rebuildBlases().
+     */
+    [[nodiscard]] bool addBlases(VkCommandBuffer commandBuffer, std::span<const MeshBuildInput> meshes);
+    [[nodiscard]] bool hasBlas(const BlasKey& key) const noexcept {
+        return blases_.contains(key);
+    }
     /** Builds/refits the TLAS from current transforms; BLAS geometry is untouched. */
     void updateTlas(VkCommandBuffer commandBuffer, std::uint32_t frameIndex,
                     std::span<const InstanceBuildInput> instances);

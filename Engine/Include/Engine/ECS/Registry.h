@@ -75,6 +75,9 @@ class Registry {
 
         const bool removedRenderableTopology =
             has<Transform>(entity) && (has<MeshRendererComponent>(entity) || has<TerrainGrassComponent>(entity));
+        // MeshRenderer removals reach observers through its change log;
+        // grass has no incremental renderer path.
+        const bool unattributedTopology = removedRenderableTopology && has<TerrainGrassComponent>(entity);
 
         const std::uint32_t index = entityIndex(entity);
         // Walk the entity's component mask instead of probing every registered
@@ -107,7 +110,9 @@ class Registry {
         ++m_mutationRevision;
         ++m_structuralRevision;
         if (removedRenderableTopology) {
-            markRenderTopologyChanged();
+            ++m_renderTopologyRevision;
+            if (unattributedTopology)
+                ++m_unattributedRenderTopologyRevision;
         }
     }
 
@@ -138,6 +143,7 @@ class Registry {
             throw;
         }
         if (has<Transform>(target) && (has<MeshRendererComponent>(target) || has<TerrainGrassComponent>(target))) {
+            // Pool clones do not write the component change logs.
             markRenderTopologyChanged();
         }
         return target;
@@ -196,6 +202,28 @@ class Registry {
     /** Use after a retained reference changes render-topology fields. */
     void markRenderTopologyChanged() noexcept {
         ++m_renderTopologyRevision;
+        ++m_unattributedRenderTopologyRevision;
+    }
+
+    /**
+     * Counts render-topology changes that the MeshRenderer and Rigidbody
+     * change logs do not describe (grass, Transform add/remove, clones,
+     * explicit markRenderTopologyChanged()). While it is unchanged, an
+     * observer can apply topology changes per entity from those two logs.
+     */
+    [[nodiscard]] std::uint64_t unattributedRenderTopologyRevision() const noexcept {
+        return m_unattributedRenderTopologyRevision;
+    }
+
+    /** True when the change log of T still holds every change after @p revision. */
+    template <typename T> [[nodiscard]] bool componentChangeLogCovers(const std::uint64_t revision) const {
+        const std::size_t type = Detail::componentTypeId<T>();
+        const std::uint64_t current = type < m_componentRevisions.size() ? m_componentRevisions[type] : 0;
+        if (revision >= current)
+            return true;
+        if (type >= m_componentChangeLogs.size() || m_componentChangeLogs[type].records.empty())
+            return false;
+        return revision + 1 >= m_componentChangeLogs[type].firstRevision;
     }
 
     /** Returns the revision of one concrete component type. */
@@ -296,7 +324,7 @@ class Registry {
         ++m_structuralRevision;
         bumpComponentRevision<T>(entity);
         if (changesRenderTopology<T>(entity)) {
-            markRenderTopologyChanged();
+            markRenderTopologyChangedBy<T>();
         }
         return component;
     }
@@ -325,7 +353,7 @@ class Registry {
             ++m_structuralRevision;
             bumpComponentRevision<T>(entity);
             if (changesRenderTopology<T>(entity)) {
-                markRenderTopologyChanged();
+                markRenderTopologyChangedBy<T>();
             }
         }
     }
@@ -350,7 +378,7 @@ class Registry {
         markChanged<T>(entity);
         if constexpr (isRenderTopologyComponent<T>()) {
             if (has<Transform>(entity) && topologyBefore != renderTopologyState(component)) {
-                markRenderTopologyChanged();
+                markRenderTopologyChangedBy<T>();
             }
         }
     }
@@ -551,6 +579,12 @@ class Registry {
     template <typename T> [[nodiscard]] static consteval bool isRenderTopologyComponent() {
         return std::is_same_v<T, MeshRendererComponent> || std::is_same_v<T, TerrainGrassComponent> ||
                std::is_same_v<T, RigidbodyComponent>;
+    }
+
+    template <typename T> void markRenderTopologyChangedBy() noexcept {
+        ++m_renderTopologyRevision;
+        if constexpr (!std::is_same_v<T, MeshRendererComponent> && !std::is_same_v<T, RigidbodyComponent>)
+            ++m_unattributedRenderTopologyRevision;
     }
 
     template <typename T> [[nodiscard]] bool changesRenderTopology(const Entity entity) const {
@@ -902,6 +936,7 @@ class Registry {
     std::uint64_t m_mutationRevision = 0;
     std::uint64_t m_structuralRevision = 0;
     std::uint64_t m_renderTopologyRevision = 0;
+    std::uint64_t m_unattributedRenderTopologyRevision = 0;
     std::uint32_t m_mutableViewDepth = 0;
 
     static std::uint64_t allocateInstanceId() noexcept {

@@ -57,6 +57,33 @@ class TonemapPass final {
     void recordDisplay(VkCommandBuffer commandBuffer, VkExtent2D extent, const PostProcessSettings& settings,
                        std::uint32_t sourceIndex = 0);
 
+    /**
+     * Optical sight drawn by the next record()/recordDisplay(); set once per
+     * frame. `picture` is true when the scope image was rendered this frame.
+     */
+    void setScope(const ScopeOverlay& scope, const bool picture = false, const float centreX = 0.0F,
+                  const float centreY = 0.0F) noexcept {
+        scope_ = scope;
+        scopePicture_ = picture;
+        scopeCentre_ = {centreX, centreY};
+    }
+    /** 1x1 adapted scene luminance (R32F, GENERAL), valid once exposureMetered(). */
+    [[nodiscard]] VkImageView exposureView() const noexcept {
+        return exposure_.imageView();
+    }
+    [[nodiscard]] VkImage exposureImage() const noexcept {
+        return exposure_.image();
+    }
+    [[nodiscard]] VkSampler exposureSampler() const noexcept {
+        return exposure_.sampler();
+    }
+    [[nodiscard]] bool exposureMetered() const noexcept {
+        return exposureMetered_;
+    }
+
+    /** Image sampled inside the lens. Call only while the device is idle. */
+    void setScopeImage(VkSampler sampler, VkImageView view);
+
     /** Offscreen display image in the swapchain format, for the editor's Game View. */
     [[nodiscard]] VkImageView displayView() const noexcept {
         return display_.imageView();
@@ -73,6 +100,15 @@ class TonemapPass final {
 
     VkDevice device_ = VK_NULL_HANDLE;
     bool hasVelocity_ = false;
+    ScopeOverlay scope_{};
+    bool scopePicture_ = false;
+    // Lens centre from the screen centre, in screen heights (x right, y down).
+    std::array<float, 2> scopeCentre_{};
+    VkSampler scopeSampler_ = VK_NULL_HANDLE;
+    VkImageView scopeView_ = VK_NULL_HANDLE;
+    // The HDR source bound in place of a missing scope image.
+    VkSampler fallbackSampler_ = VK_NULL_HANDLE;
+    VkImageView fallbackView_ = VK_NULL_HANDLE;
     bool hasTemporalDepth_ = false;
     GraphicsPipeline pipeline_;
     VkDescriptorSetLayout descriptorSetLayout_ = VK_NULL_HANDLE;

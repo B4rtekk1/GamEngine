@@ -5,6 +5,8 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -24,10 +26,15 @@ class GpuTimestampProfiler final {
     void beginLabel(VkCommandBuffer commandBuffer, ProfileNameId name) const;
     void endLabel(VkCommandBuffer commandBuffer) const;
     [[nodiscard]] std::optional<GpuProfileFrame> completedFrame(std::uint32_t frameIndex) const;
+    /** Zones recorded until the prefix is cleared are named "<prefix><name>"
+     * (a second view recording the same passes keeps its own entries). */
+    void setZonePrefix(std::string prefix) {
+        zonePrefix_ = std::move(prefix);
+    }
 
   private:
     static constexpr std::uint32_t FramesInFlight = 2;
-    static constexpr std::uint32_t MaxZonesPerFrame = 64;
+    static constexpr std::uint32_t MaxZonesPerFrame = 160;
     static constexpr std::uint32_t QueriesPerFrame = 2 + MaxZonesPerFrame * 2;
     struct PendingEvent final {
         ProfileNameId name{};
@@ -50,5 +57,8 @@ class GpuTimestampProfiler final {
     mutable std::array<std::uint32_t, FramesInFlight> suppressedZoneDepth_{};
     std::array<std::uint64_t, FramesInFlight> frameNumbers_{};
     mutable bool hasCompletedFrame_{};
+    std::string zonePrefix_;
+    mutable std::unordered_map<ProfileNameId, ProfileNameId> prefixedNames_;
+    [[nodiscard]] ProfileNameId zoneName(ProfileNameId name) const;
 };
 } // namespace Engine

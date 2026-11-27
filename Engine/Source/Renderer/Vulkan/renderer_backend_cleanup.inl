@@ -7,9 +7,10 @@ void cleanup() {
     if (device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device);
         gpuRetirementQueue.collectAll();
+        destroyScopeView();
         cleanupSwapChain();
 
-        skyPass.destroy();
+        view->skyPass.destroy();
         sceneSkyPass.destroy();
         particlePipeline.destroy();
         sceneParticlePipeline.destroy();
@@ -21,34 +22,42 @@ void cleanup() {
         destroySceneViewportForwardPass();
         sceneViewportVelocity.destroy();
         sceneViewportNormals.destroy();
-        forwardPass.destroy();
-        virtualWaterRenderer.destroy();
+        view->forwardPass.destroy();
+        view->virtualWaterRenderer.destroy();
         sceneVirtualWaterRenderer.destroy();
-        lightingForwardPass.destroy();
-        waterPass.destroy();
-        glassPass.destroy();
+        view->lightingForwardPass.destroy();
+        view->waterPass.destroy();
+        view->glassPass.destroy();
         sceneGlassPass.destroy();
-        gtaoPass.destroy();
-        ssgiPass.destroy();
-        ssrPass.destroy();
-        volumetricFogPass.destroy();
-        rainPass.destroy();
+        view->gtaoPass.destroy();
+        view->ssgiPass.destroy();
+        view->ssrPass.destroy();
+        view->rtReflectionPass.destroy();
+        view->volumetricFogPass.destroy();
+        view->rainPass.destroy();
         rainOcclusion.destroy();
+        for (Buffer& capture : scopeCaptureBuffers)
+            capture.destroy();
+        scopeCaptureCapacity.fill(0);
         for (Buffer& capture : hdrCaptureBuffers)
             capture.destroy();
         for (Buffer& capture : frameCaptureBuffers)
             capture.destroy();
-        rtContactShadowPass.destroy();
-        localLightShadowPass.destroy();
-        tileLightCulling.destroy();
-        deferredLocalLighting.destroy();
-        visibilityBuffer.destroy();
-        directionalVisibilityPass.destroy();
+        view->rtContactShadowPass.destroy();
+        view->localLightShadowPass.destroy();
+        view->tileLightCulling.destroy();
+        view->deferredLocalLighting.destroy();
+        view->visibilityBuffer.destroy();
+        view->rtReflectionPass.destroyPipeline();
+        view->directionalVisibilityPass.destroy();
         accelerationStructures.destroy();
+        rtReflectionGeometryTable.destroy();
+        for (Buffer& table : rtReflectionMaterialTables)
+            table.destroy();
         // The DDGI trace pipeline layout embeds the forward set layout.
         clusterScene.destroy();
         ddgiPass.destroy();
-        shadowPass.destroy();
+        view->shadowPass.destroy();
         sceneDescriptorPass.destroy();
         // Cubemap owns samplers, views, images and memory; the BRDF
         // LUT is VMA-backed.  Release all IBL resources while both
@@ -94,23 +103,26 @@ void cleanup() {
             buffer.destroy();
         for (Buffer& buffer : gpuSceneMaterialBuffers)
             buffer.destroy();
-        for (Buffer& buffer : visibleInstanceBuffers)
+        for (Buffer& buffer : view->visibleInstanceBuffers)
             buffer.destroy();
-        for (Buffer& buffer : visibleInstanceCountBuffers)
+        for (Buffer& buffer : view->visibleInstanceCountBuffers)
             buffer.destroy();
-        for (Buffer& buffer : meshletCullDispatchBuffers)
+        for (Buffer& buffer : view->meshletCullDispatchBuffers)
             buffer.destroy();
-        for (Buffer& buffer : visibleMeshletBuffers)
+        for (Buffer& buffer : view->visibleMeshletBuffers)
             buffer.destroy();
-        for (Buffer& buffer : visibleMeshletCountBuffers)
+        for (Buffer& buffer : view->visibleMeshletCountBuffers)
             buffer.destroy();
-        for (Buffer& buffer : meshletIndexedIndirectBuffers)
+        for (Buffer& buffer : view->meshletIndexedIndirectBuffers)
             buffer.destroy();
-        for (Buffer& buffer : meshletIndexedDrawCountBuffers)
+        for (Buffer& buffer : view->meshletIndexedDrawCountBuffers)
             buffer.destroy();
-        for (Buffer& buffer : meshletCullingUniformBuffers)
+        for (Buffer& buffer : view->meshletCullingUniformBuffers)
             buffer.destroy();
-        for (Buffer& uniformBuffer : uniformBuffers) {
+        for (Buffer& uniformBuffer : view->uniformBuffers) {
+            uniformBuffer.destroy();
+        }
+        for (Buffer& uniformBuffer : sceneUniformBuffers) {
             uniformBuffer.destroy();
         }
         for (Buffer& reflectionProbeBuffer : reflectionProbeBuffers) {
@@ -158,11 +170,11 @@ void cleanup() {
             vkDestroySemaphore(device, renderGraphTransferTimeline, nullptr);
             renderGraphTransferTimeline = VK_NULL_HANDLE;
         }
-        for (auto& buffers : renderGraphCommandBuffers)
+        for (auto& buffers : view->renderGraphCommandBuffers)
             buffers.clear();
-        for (auto& buffers : presentationGraphCommandBuffers)
+        for (auto& buffers : view->presentationGraphCommandBuffers)
             buffers.clear();
-        postViewportGraphicsCommandBuffers.clear();
+        view->postViewportGraphicsCommandBuffers.clear();
         if (transferCommandPool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(device, transferCommandPool, nullptr);
             transferCommandPool = VK_NULL_HANDLE;

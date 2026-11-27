@@ -5,11 +5,14 @@
 #include "Engine/Scene/Scene.h"
 #include "Engine/Scripting/Script.h"
 #include "Engine/Scripting/ScriptRegistry.h"
+#include "Engine/Scripting/ScriptEvents.h"
 #include "Engine/Scripting/ScriptSystem.h"
+#include "Engine/Scripting/ScriptTimers.h"
 
 #include <gtest/gtest.h>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -238,6 +241,198 @@ TEST(ScriptSystem, AllowsStructuralGameplayChangesDuringScriptUpdate) {
     EXPECT_EQ(SpawningTestScript::updates, 1);
     EXPECT_FALSE(doomed.valid());
     EXPECT_TRUE(scene.findActor("Spawned enemy").valid());
+}
+
+
+// ---------------------------------------------------------------------------
+// High-level script API
+// ---------------------------------------------------------------------------
+
+TEST(ScriptTimers, RunsDelayedRepeatingAndCancelledCallbacks) {
+    Engine::ScriptTimers timers;
+    int once = 0;
+    int repeated = 0;
+    int cancelled = 0;
+    timers.after(0.5F, [&] { ++once; });
+    const auto repeating = timers.every(0.25F, [&] { ++repeated; });
+    const auto doomed = timers.after(0.1F, [&] { ++cancelled; });
+    EXPECT_TRUE(timers.cancel(doomed));
+    EXPECT_FALSE(timers.cancel(doomed));
+
+    timers.tick(0.3F);
+    EXPECT_EQ(once, 0);
+    EXPECT_EQ(repeated, 1);
+    timers.tick(0.3F);
+    EXPECT_EQ(once, 1);
+    EXPECT_EQ(repeated, 2);
+    EXPECT_TRUE(timers.active(repeating));
+    // A long frame catches up on a repeating timer.
+    timers.tick(0.75F);
+    EXPECT_EQ(repeated, 5);
+    EXPECT_EQ(once, 1);
+    EXPECT_EQ(cancelled, 0);
+    EXPECT_EQ(timers.size(), 1U);
+}
+
+TEST(ScriptTimers, CallbacksMayScheduleAndCancelTimers) {
+    Engine::ScriptTimers timers;
+    std::vector<int> order;
+    Engine::TimerId self = Engine::NullTimerId;
+    self = timers.every(0.1F, [&] {
+        order.push_back(1);
+        timers.after(0.1F, [&] { order.push_back(2); });
+        EXPECT_TRUE(timers.cancel(self));
+    });
+    timers.tick(0.1F);
+    timers.tick(0.1F);
+    timers.tick(0.1F);
+    EXPECT_EQ(order, (std::vector<int>{1, 2}));
+    EXPECT_EQ(timers.size(), 0U);
+}
+
+struct TestDamageEvent {
+    int amount{};
+};
+
+TEST(EventBus, DeliversTypedAndNamedEventsUntilUnsubscribed) {
+    Engine::EventBus bus;
+    int damage = 0;
+    int named = 0;
+    {
+        auto typed = bus.subscribe<TestDamageEvent>([&](const TestDamageEvent& event) { damage += event.amount; });
+        auto door = bus.subscribe("door.opened", [&] { ++named; });
+        bus.publish(TestDamageEvent{3});
+        bus.publish("door.opened");
+        bus.publish(std::string{"door.opened"});
+        bus.publish("other");
+        EXPECT_EQ(bus.subscriberCount<TestDamageEvent>(), 1U);
+    }
+    bus.publish(TestDamageEvent{10});
+    bus.publish("door.opened");
+    EXPECT_EQ(damage, 3);
+    EXPECT_EQ(named, 2);
+    EXPECT_EQ(bus.subscriberCount<TestDamageEvent>(), 0U);
+}
+
+TEST(EventBus, HandlerMayUnsubscribeAnotherDuringDelivery) {
+    Engine::EventBus bus;
+    int first = 0;
+    int second = 0;
+    Engine::EventBus::Subscription later;
+    auto early = bus.subscribe("tick", [&] {
+        ++first;
+        later.reset();
+    });
+    later = bus.subscribe("tick", [&] { ++second; });
+    bus.publish("tick");
+    bus.publish("tick");
+    EXPECT_EQ(first, 2);
+    EXPECT_EQ(second, 0);
+}
+
+class TimedTestScript final : public Engine::Script {
+  public:
+    static inline int fired = 0;
+    static inline int updates = 0;
+    static inline int lateUpdates = 0;
+    static inline bool lateSawUpdate = false;
+
+    void onCreate() override {
+        after(0.5F, [this] {
+            ++fired;
+            setEnabled(false);
+        });
+    }
+    void onUpdate(float) override {
+        ++updates;
+    }
+    void onLateUpdate(float) override {
+        ++lateUpdates;
+        lateSawUpdate = updates == lateUpdates;
+    }
+};
+
+TEST(ScriptApi, TimersRunBeforeUpdateAndCanDisableTheScript) {
+    TimedTestScript::fired = 0;
+    TimedTestScript::updates = 0;
+    TimedTestScript::lateUpdates = 0;
+    auto& scripts = Engine::ScriptRegistry::instance();
+    scripts.registerClass<TimedTestScript>("TimedTestScript");
+    Engine::Scene scene;
+    const auto actor = scene.createActor("Timed");
+    actor.addScript("TimedTestScript");
+    Engine::ScriptSystem system{scripts};
+
+    system.update(scene, 0.25F);
+    system.update(scene, 0.25F); // timer fires and disables before onUpdate
+    system.update(scene, 0.25F);
+    EXPECT_EQ(TimedTestScript::fired, 1);
+    EXPECT_EQ(TimedTestScript::updates, 1);
+    EXPECT_EQ(TimedTestScript::lateUpdates, 1);
+    EXPECT_TRUE(TimedTestScript::lateSawUpdate);
+}
+
+struct TestScoreEvent {
+    int points{};
+};
+
+class ScoreKeeperTestScript final : public Engine::Script {
+  public:
+    int score = 0;
+    void onCreate() override {
+        on<TestScoreEvent>([this](const TestScoreEvent& event) { score += event.points; });
+        on("reset", [this] { score = 0; });
+    }
+};
+
+class ScorerTestScript final : public Engine::Script {
+  public:
+    static inline ScoreKeeperTestScript* keeper = nullptr;
+    static inline ScoreKeeperTestScript* foundByType = nullptr;
+    static inline Engine::Actor spawned;
+
+    void onUpdate(float) override {
+        keeper = getScript<ScoreKeeperTestScript>(find("Keeper"));
+        foundByType = findScript<ScoreKeeperTestScript>();
+        emit(TestScoreEvent{5});
+        if (!spawned.valid())
+            spawned = spawnWith<LifecycleTestScript>("Spawned", {1.0F, 2.0F, 3.0F});
+    }
+};
+
+TEST(ScriptApi, ScriptsFindEachOtherAndCommunicateThroughEvents) {
+    ScorerTestScript::keeper = nullptr;
+    ScorerTestScript::foundByType = nullptr;
+    ScorerTestScript::spawned = {};
+    LifecycleTestScript::reset();
+    auto& scripts = Engine::ScriptRegistry::instance();
+    scripts.registerClass<ScoreKeeperTestScript>("ScoreKeeperTestScript");
+    scripts.registerClass<ScorerTestScript>("ScorerTestScript");
+    scripts.registerClass<LifecycleTestScript>("LifecycleTestScript");
+    Engine::Scene scene;
+    const auto keeperActor = scene.createActor("Keeper");
+    keeperActor.addScript("ScoreKeeperTestScript");
+    const auto scorer = scene.createActor("Scorer");
+    scorer.addScript("ScorerTestScript");
+    Engine::ScriptSystem system{scripts};
+
+    system.update(scene, 0.1F);
+    ASSERT_NE(ScorerTestScript::keeper, nullptr);
+    EXPECT_EQ(ScorerTestScript::keeper, ScorerTestScript::foundByType);
+    EXPECT_EQ(ScorerTestScript::keeper->score, 5);
+    ASSERT_TRUE(ScorerTestScript::spawned.valid());
+    EXPECT_FLOAT_EQ(ScorerTestScript::spawned.position().y(), 2.0F);
+
+    system.update(scene, 0.1F);
+    EXPECT_EQ(ScorerTestScript::keeper->score, 10);
+    EXPECT_EQ(LifecycleTestScript::created, 1);
+    Engine::EventBus::global().publish("reset");
+    EXPECT_EQ(ScorerTestScript::keeper->score, 0);
+
+    // Destroying the keeper ends its subscriptions.
+    scene.destroy(keeperActor);
+    EXPECT_EQ(Engine::EventBus::global().subscriberCount<TestScoreEvent>(), 0U);
+    ScorerTestScript::spawned = {};
 }
 
 } // namespace

@@ -97,18 +97,18 @@ void initSceneResources() {
 
     timeInitialization("Depth", [&] {
         GE_PROFILE_SCOPE("Renderer.RenderTargets");
-        depthBuffer.initialize(vulkanDevice.physical(), device, vulkanDevice.allocator());
+        view->depthBuffer.initialize(vulkanDevice.physical(), device, vulkanDevice.allocator());
         const VkSampleCountFlagBits requestedSamples =
             antialiasingLevel == AntialiasingLevel::MSAA4x   ? VK_SAMPLE_COUNT_4_BIT
             : antialiasingLevel == AntialiasingLevel::MSAA2x ? VK_SAMPLE_COUNT_2_BIT
                                                              : VK_SAMPLE_COUNT_1_BIT;
         msaa.initialize(vulkanDevice.physical(), device, requestedSamples, vulkanDevice.allocator());
-        hdrBuffer.create(vulkanDevice.physical(), device, swapchain.extent(), vulkanDevice.allocator(),
+        view->hdrBuffer.create(vulkanDevice.physical(), device, viewExtent(), vulkanDevice.allocator(),
                      VK_FILTER_LINEAR, HdrBuffer::Format, true); // storage: deferred local lights
-        hdrBufferInitialized = false;
-        opaqueSceneColor.create(vulkanDevice.physical(), device, swapchain.extent(), vulkanDevice.allocator());
-        opaqueSceneColorInitialized = false;
-        msaa.create(swapchain.extent(), HdrBuffer::Format);
+        view->hdrBufferInitialized = false;
+        view->opaqueSceneColor.create(vulkanDevice.physical(), device, viewExtent(), vulkanDevice.allocator());
+        view->opaqueSceneColorInitialized = false;
+        msaa.create(viewExtent(), HdrBuffer::Format);
         createDepthResources();
     });
     timeInitialization("GTAO", [&] {
@@ -136,6 +136,7 @@ void initSceneResources() {
         GE_PROFILE_SCOPE("Renderer.InstanceBuffers");
         createInstanceBuffer();
     });
+    captureRenderTopologyBaseline();
     timeInitialization("Uniform buffers", [&] {
         GE_PROFILE_SCOPE("Renderer.UniformBuffers");
         createUniformBuffers();
@@ -401,18 +402,19 @@ void createDepthResources() {
         vulkanDevice.hasAsyncComputeQueue() && depthFamilies[0] != depthFamilies[1]
             ? std::span<const std::uint32_t>(depthFamilies)
             : std::span<const std::uint32_t>{};
-    depthBuffer.create(swapchain.extent(), msaa.sampleCount(), VK_FORMAT_UNDEFINED, sharingFamilies);
-    sceneViewportDepthBuffer.initialize(vulkanDevice.physical(), device, vulkanDevice.allocator());
-    hiZDepthBuffer.initialize(vulkanDevice.physical(), device, vulkanDevice.allocator());
+    view->depthBuffer.create(viewExtent(), msaa.sampleCount(), VK_FORMAT_UNDEFINED, sharingFamilies);
+    if (view == &mainView)
+        sceneViewportDepthBuffer.initialize(vulkanDevice.physical(), device, vulkanDevice.allocator());
+    view->hiZDepthBuffer.initialize(vulkanDevice.physical(), device, vulkanDevice.allocator());
     if (msaa.enabled()) {
-        hiZDepthBuffer.create(swapchain.extent(), VK_SAMPLE_COUNT_1_BIT, depthBuffer.format(), sharingFamilies);
+        view->hiZDepthBuffer.create(viewExtent(), VK_SAMPLE_COUNT_1_BIT, view->depthBuffer.format(), sharingFamilies);
     }
 }
 
 void destroyDepthResources() {
     sceneViewportDepthBuffer.destroy();
-    hiZDepthBuffer.destroy();
-    depthBuffer.destroy();
+    view->hiZDepthBuffer.destroy();
+    view->depthBuffer.destroy();
 }
 
 void createGtaoPass() {
@@ -421,7 +423,7 @@ void createGtaoPass() {
         vulkanDevice.hasAsyncComputeQueue() && gtaoFamilies[0] != gtaoFamilies[1]
             ? std::span<const std::uint32_t>(gtaoFamilies)
             : std::span<const std::uint32_t>{};
-    gtaoPass.create(vulkanDevice.physical(), device, commandPool, vulkanDevice.graphicsQueue(), swapchain.extent(),
+    view->gtaoPass.create(vulkanDevice.physical(), device, commandPool, vulkanDevice.graphicsQueue(), viewExtent(),
                     vulkanDevice.allocator(), assetManager, gtaoQualitySettings(gtaoQuality), sharingFamilies);
 }
 
@@ -434,7 +436,7 @@ void createSsgiPass() {
         vulkanDevice.hasAsyncComputeQueue() && ssgiFamilies[0] != ssgiFamilies[1]
             ? std::span<const std::uint32_t>(ssgiFamilies)
             : std::span<const std::uint32_t>{};
-    ssgiPass.create(vulkanDevice.physical(), device, swapchain.extent(), vulkanDevice.allocator(), assetManager,
+    view->ssgiPass.create(vulkanDevice.physical(), device, viewExtent(), vulkanDevice.allocator(), assetManager,
                     sharingFamilies);
 }
 
@@ -443,19 +445,23 @@ void createSsgiPass() {
 // into hiZDepthBuffer, the single-sample copy the pyramid can sample.
 void createSsrPass() {
     const std::array families{vulkanDevice.graphicsQueueFamily(), vulkanDevice.computeQueueFamily()};
-    const DepthBuffer& depth = msaa.enabled() ? hiZDepthBuffer : depthBuffer;
-    ssrPass.create({.physicalDevice = vulkanDevice.physical(),
+    const DepthBuffer& depth = msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer;
+    view->ssrPass.create({.physicalDevice = vulkanDevice.physical(),
                     .device = device,
                     .allocator = vulkanDevice.allocator(),
                     .assets = &assetManager,
-                    .extent = swapchain.extent(),
+                    .extent = viewExtent(),
                     .depthView = depth.imageView(),
                     .depthSampler = depth.sampler(),
-                    .colorView = hdrBuffer.imageView(),
-                    .colorSampler = hdrBuffer.sampler(),
+                    .colorView = view->hdrBuffer.imageView(),
+                    .colorSampler = view->hdrBuffer.sampler(),
                     .sharingFamilies = vulkanDevice.hasAsyncComputeQueue() && families[0] != families[1]
                                            ? std::span<const std::uint32_t>(families)
                                            : std::span<const std::uint32_t>{}});
+    // The hybrid reflections' queue sits beside SSR in the scene set; it
+    // traces only where ray queries exist and fragment shaders can append.
+    view->rtReflectionPass.create(device, viewExtent(), vulkanDevice.allocator(),
+                                  vulkanDevice.supportsRayQuery() && vulkanDevice.supportsFragmentQueues());
 }
 
 // Rain wetness and SSR parameters of the frame UBO (Forward PBR).
@@ -477,22 +483,22 @@ void createRtContactShadowPass() {
     if (!vulkanDevice.supportsRayQuery() || msaa.enabled())
         return;
     const float scale = std::clamp(rtContactShadowSettings.resolutionScale, 0.25F, 1.0F);
-    const VkExtent2D fullExtent = swapchain.extent();
+    const VkExtent2D fullExtent = viewExtent();
     const VkExtent2D targetExtent{std::max(1u, static_cast<std::uint32_t>(float(fullExtent.width) * scale)),
                                   std::max(1u, static_cast<std::uint32_t>(float(fullExtent.height) * scale))};
-    if (rtContactShadowPass.resultView(0) != VK_NULL_HANDLE &&
-        rtContactShadowPass.extent().width == targetExtent.width &&
-        rtContactShadowPass.extent().height == targetExtent.height)
+    if (view->rtContactShadowPass.resultView(0) != VK_NULL_HANDLE &&
+        view->rtContactShadowPass.extent().width == targetExtent.width &&
+        view->rtContactShadowPass.extent().height == targetExtent.height)
         return;
     // A resolution change replaces descriptors/images shared by both
     // in-flight slots. This happens only after a UI setting change or
     // resize, so retire all old users before destroying them.
-    if (rtContactShadowPass.resultView(0) != VK_NULL_HANDLE && vkDeviceWaitIdle(device) != VK_SUCCESS)
+    if (view->rtContactShadowPass.resultView(0) != VK_NULL_HANDLE && vkDeviceWaitIdle(device) != VK_SUCCESS)
         throw std::runtime_error("Could not idle device to resize RT contact shadows");
     std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> buffers{};
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
-        buffers[frame] = uniformBuffers[frame].handle();
-    rtContactShadowPass.create(vulkanDevice.physical(), device, targetExtent, vulkanDevice.allocator(), assetManager,
+        buffers[frame] = view->uniformBuffers[frame].handle();
+    view->rtContactShadowPass.create(vulkanDevice.physical(), device, targetExtent, vulkanDevice.allocator(), assetManager,
                                buffers);
 }
 
@@ -506,10 +512,10 @@ void bindLocalShadowMask(const ShadowPass& descriptors) {
         descriptors.setRainOcclusion(frame, rainOcclusion.descriptor());
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
     {
-        descriptors.setLocalShadowMask(frame, {localLightShadowPass.resultSampler(frame),
-                                               localLightShadowPass.resultView(frame),
+        descriptors.setLocalShadowMask(frame, {view->localLightShadowPass.resultSampler(frame),
+                                               view->localLightShadowPass.resultView(frame),
                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
-        descriptors.setTileLights(frame, tileLightCulling.lists(frame));
+        descriptors.setTileLights(frame, view->tileLightCulling.lists(frame));
     }
 }
 
@@ -524,54 +530,56 @@ static bool megaLightsRequested() noexcept {
 }
 
 void createLocalLightShadowPass() {
-    const VkExtent2D extent = swapchain.extent();
-    if (localLightShadowPass.resultView(0) != VK_NULL_HANDLE && localLightShadowPass.extent().width == extent.width &&
-        localLightShadowPass.extent().height == extent.height)
+    const VkExtent2D extent = viewExtent();
+    if (view->localLightShadowPass.resultView(0) != VK_NULL_HANDLE && view->localLightShadowPass.extent().width == extent.width &&
+        view->localLightShadowPass.extent().height == extent.height)
         return;
     // Both frame slots' masks are replaced; retire their users first.
-    if (localLightShadowPass.resultView(0) != VK_NULL_HANDLE && vkDeviceWaitIdle(device) != VK_SUCCESS)
+    if (view->localLightShadowPass.resultView(0) != VK_NULL_HANDLE && vkDeviceWaitIdle(device) != VK_SUCCESS)
         throw std::runtime_error("Could not idle device to resize local light shadows");
     std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> buffers{};
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
-        buffers[frame] = uniformBuffers[frame].handle();
-    localLightShadowPass.create(vulkanDevice.physical(), device, extent, vulkanDevice.allocator(), assetManager,
+        buffers[frame] = view->uniformBuffers[frame].handle();
+    view->localLightShadowPass.create(vulkanDevice.physical(), device, extent, vulkanDevice.allocator(), assetManager,
                                 buffers, vulkanDevice.supportsRayQuery() && !msaa.enabled(),
                                 vulkanDevice.supportsClusterRayTracing() && !msaa.enabled());
     // Same extent and lifetime: built from the same single-sample depth.
-    tileLightCulling.create(device, extent, vulkanDevice.allocator(), assetManager, buffers, !msaa.enabled());
+    view->tileLightCulling.create(device, extent, vulkanDevice.allocator(), assetManager, buffers, !msaa.enabled());
     // The single-sample lighting pass hands its local lights to this pass.
     if (msaa.enabled())
-        deferredLocalLighting.destroy();
+        view->deferredLocalLighting.destroy();
     else
-        deferredLocalLighting.create(vulkanDevice.physical(), device, extent, vulkanDevice.allocator(), assetManager,
+        view->deferredLocalLighting.create(vulkanDevice.physical(), device, extent, vulkanDevice.allocator(), assetManager,
                                      buffers, megaLightsRequested());
-    localShadowMaskInitialized.fill(false);
-    bindLocalShadowMask(shadowPass);
-    bindLocalShadowMask(sceneDescriptorPass);
+    view->localShadowMaskInitialized.fill(false);
+    bindLocalShadowMask(view->shadowPass);
+    if (view == &mainView)
+        bindLocalShadowMask(sceneDescriptorPass);
 }
 
 void createDirectionalVisibilityPass() {
     if (msaa.enabled())
         return;
-    const VkExtent2D targetExtent = swapchain.extent();
-    if (directionalVisibilityPass.resultView(0) != VK_NULL_HANDLE &&
-        directionalVisibilityPass.extent().width == targetExtent.width &&
-        directionalVisibilityPass.extent().height == targetExtent.height)
+    const VkExtent2D targetExtent = viewExtent();
+    if (view->directionalVisibilityPass.resultView(0) != VK_NULL_HANDLE &&
+        view->directionalVisibilityPass.extent().width == targetExtent.width &&
+        view->directionalVisibilityPass.extent().height == targetExtent.height)
         return;
-    if (directionalVisibilityPass.resultView(0) != VK_NULL_HANDLE && vkDeviceWaitIdle(device) != VK_SUCCESS)
+    if (view->directionalVisibilityPass.resultView(0) != VK_NULL_HANDLE && vkDeviceWaitIdle(device) != VK_SUCCESS)
         throw std::runtime_error("Could not idle device to resize directional visibility");
     std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> frames{};
     std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> pages{};
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
-        frames[frame] = uniformBuffers[frame].handle();
-        pages[frame] = shadowPass.pageTableBuffer(frame);
+        frames[frame] = view->uniformBuffers[frame].handle();
+        // A secondary view samples the main view's virtual pages.
+        pages[frame] = mainView.shadowPass.pageTableBuffer(frame);
     }
-    directionalVisibilityPass.create(vulkanDevice.physical(), device, targetExtent, vulkanDevice.allocator(),
+    view->directionalVisibilityPass.create(vulkanDevice.physical(), device, targetExtent, vulkanDevice.allocator(),
                                      assetManager, physicalShadowPagePool, frames, pages);
 }
 
 void bindGtaoTexture(ShadowPass& descriptors) {
-    const VkDescriptorImageInfo gtao{gtaoPass.resultSampler(), gtaoPass.resultView(),
+    const VkDescriptorImageInfo gtao{view->gtaoPass.resultSampler(), view->gtaoPass.resultView(),
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
         descriptors.setGtaoTexture(frame, gtao);
@@ -590,9 +598,9 @@ void createDdgiPass() {
     if (vulkanDevice.supportsClusterRayTracing()) {
         try {
             ddgiPass.create(vulkanDevice.physical(), device, vulkanDevice.allocator(), assetManager, true,
-                            shadowPass.descriptorSetLayout(), sharingFamilies);
+                            view->shadowPass.descriptorSetLayout(), sharingFamilies);
             clusterScene.create(vulkanDevice.physical(), device, vulkanDevice.allocator(), assetManager,
-                                shadowPass.descriptorSetLayout());
+                                view->shadowPass.descriptorSetLayout());
             return;
         } catch (const std::exception& error) {
             Diagnostics::instance().report(DiagnosticSeverity::Warning,
@@ -623,19 +631,22 @@ void bindDdgiResources(ShadowPass& descriptors) {
 }
 
 void bindSsgiTexture(ShadowPass& descriptors) {
-    const VkDescriptorImageInfo ssgi{ssgiPass.resultSampler(), ssgiPass.resultView(),
+    const VkDescriptorImageInfo ssgi{view->ssgiPass.resultSampler(), view->ssgiPass.resultView(),
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
         descriptors.setSsgiTexture(frame, ssgi);
 }
 
 void bindSsrTextures(ShadowPass& descriptors) {
-    const VkDescriptorImageInfo depth{ssrPass.pyramid().sampler(), ssrPass.pyramid().fullView(),
+    const VkDescriptorImageInfo depth{view->ssrPass.pyramid().sampler(), view->ssrPass.pyramid().fullView(),
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo radiance{ssrPass.radianceSampler(), ssrPass.radianceView(),
+    const VkDescriptorImageInfo radiance{view->ssrPass.radianceSampler(), view->ssrPass.radianceView(),
                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
+    for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
         descriptors.setSsrTextures(frame, depth, radiance);
+        descriptors.setRtReflectionQueue(frame, view->rtReflectionPass.requests(), view->rtReflectionPass.queue(),
+                                         view->rtReflectionPass.claims());
+    }
 }
 
 void bindLocalLights(const ShadowPass& descriptors) {
@@ -662,7 +673,7 @@ void createShadowPass() {
     std::vector<VkBuffer> clusterRangeBuffers;
     std::vector<VkBuffer> clusterIndexBuffers;
     std::vector<VkBuffer> reflectionBuffers;
-    buffers.reserve(uniformBuffers.size());
+    buffers.reserve(view->uniformBuffers.size());
     gpuMaterialBuffers.reserve(materialBuffers.size());
     gpuInstanceBuffers.reserve(instanceBuffers.size());
     gpuPreviousTransformBuffers.reserve(previousTransformBuffers.size());
@@ -670,10 +681,10 @@ void createShadowPass() {
     gpuGrassInstanceBuffers.reserve(generatedGrassInstanceBuffers.size());
     gpuGrassClusterBuffers.reserve(grassClusterBuffers.size());
     gpuGrassDeformationBuffers.reserve(grassDeformationBuffers.size());
-    clusterRangeBuffers.reserve(clusteredLightRangeBuffers.size());
-    clusterIndexBuffers.reserve(clusteredLightIndexBuffers.size());
+    clusterRangeBuffers.reserve(view->clusteredLightRangeBuffers.size());
+    clusterIndexBuffers.reserve(view->clusteredLightIndexBuffers.size());
     reflectionBuffers.reserve(reflectionProbeBuffers.size());
-    for (const Buffer& buffer : uniformBuffers) {
+    for (const Buffer& buffer : view->uniformBuffers) {
         buffers.push_back(buffer.handle());
     }
     for (const Buffer& buffer : materialBuffers) {
@@ -699,41 +710,46 @@ void createShadowPass() {
         gpuGrassDeformationBuffers.push_back(grassDeformationBuffers[i].handle() != VK_NULL_HANDLE
                                                  ? grassDeformationBuffers[i].handle()
                                                  : instanceBuffers[i].handle());
-    for (const Buffer& buffer : clusteredLightRangeBuffers)
+    for (const Buffer& buffer : view->clusteredLightRangeBuffers)
         clusterRangeBuffers.push_back(buffer.handle());
-    for (const Buffer& buffer : clusteredLightIndexBuffers)
+    for (const Buffer& buffer : view->clusteredLightIndexBuffers)
         clusterIndexBuffers.push_back(buffer.handle());
     for (const Buffer& buffer : reflectionProbeBuffers)
         reflectionBuffers.push_back(buffer.handle());
-    if (shadowPass.descriptorSetLayout() == VK_NULL_HANDLE) {
-        shadowPass.setRayTracingStages(vulkanDevice.supportsClusterRayTracing());
-        shadowPass.setMeshShaderStages(vulkanDevice.supportsMeshShaders());
+    if (view->shadowPass.descriptorSetLayout() == VK_NULL_HANDLE) {
+        view->shadowPass.setRayTracingStages(vulkanDevice.supportsClusterRayTracing());
+        view->shadowPass.setMeshShaderStages(vulkanDevice.supportsMeshShaders());
         ensureMeshletDrawLayout();
-        shadowPass.setMeshletDrawLayout(meshletDrawDescriptorSetLayout);
-        shadowPass.create(vulkanDevice.physical(), device, physicalShadowPagePool, buffers, gpuMaterialBuffers,
+        view->shadowPass.setMeshletDrawLayout(meshletDrawDescriptorSetLayout);
+        view->shadowPass.create(vulkanDevice.physical(), device, physicalShadowPagePool, buffers, gpuMaterialBuffers,
                           gpuInstanceBuffers, gpuPreviousTransformBuffers, gpuInstanceIndexBuffers,
                           gpuGrassInstanceBuffers, gpuGrassClusterBuffers, gpuGrassDeformationBuffers,
                           clusterRangeBuffers, clusterIndexBuffers, reflectionBuffers, materialTextureDescriptors,
                           imageBasedLighting.descriptors(), sizeof(UniformBufferObject), vulkanDevice.allocator(),
                           assetManager);
     } else {
-        shadowPass.updateDescriptors(buffers, gpuMaterialBuffers, gpuInstanceBuffers, gpuPreviousTransformBuffers,
+        view->shadowPass.updateDescriptors(buffers, gpuMaterialBuffers, gpuInstanceBuffers, gpuPreviousTransformBuffers,
                                      gpuInstanceIndexBuffers, gpuGrassInstanceBuffers, gpuGrassClusterBuffers,
                                      gpuGrassDeformationBuffers, clusterRangeBuffers, clusterIndexBuffers,
                                      reflectionBuffers, materialTextureDescriptors, imageBasedLighting.descriptors(),
                                      sizeof(UniformBufferObject));
     }
-    bindGtaoTexture(shadowPass);
-    bindSsgiTexture(shadowPass);
-    bindSsrTextures(shadowPass);
-    bindLocalLights(shadowPass);
+    // A secondary view (the optical sight) looks from the main view's camera
+    // position: it samples the main view's VSM pages, never allocating or
+    // rasterizing its own (the physical atlas keeps a single writer).
+    if (view != &mainView)
+        view->shadowPass.sharePageTables(mainView.shadowPass);
+    bindGtaoTexture(view->shadowPass);
+    bindSsgiTexture(view->shadowPass);
+    bindSsrTextures(view->shadowPass);
+    bindLocalLights(view->shadowPass);
     createDdgiPass();
-    bindDdgiResources(shadowPass);
-    bindContactShadowFallback(shadowPass);
+    bindDdgiResources(view->shadowPass);
+    bindContactShadowFallback(view->shadowPass);
     createDirectionalVisibilityPass();
     createRtContactShadowPass();
     createLocalLightShadowPass();
-    bindLocalShadowMask(shadowPass);
+    bindLocalShadowMask(view->shadowPass);
 }
 
 void createSceneDescriptorPass() {
@@ -821,11 +837,11 @@ void createForwardPass() {
     // triangle ids (single-sample mesh-shader path only).
     const bool visibilityIds = visibilityBufferRequested() && !msaa.enabled() &&
                                meshletDrawDescriptorSetLayout != VK_NULL_HANDLE;
-    forwardPass.create(device, visibilityIds ? VisibilityBufferPass::IdFormat : HdrBuffer::Format,
-                       depthBuffer.format(), msaa.sampleCount(),
-                       msaa.enabled() ? hiZDepthBuffer.format() : VK_FORMAT_UNDEFINED,
+    view->forwardPass.create(device, visibilityIds ? VisibilityBufferPass::IdFormat : HdrBuffer::Format,
+                       view->depthBuffer.format(), msaa.sampleCount(),
+                       msaa.enabled() ? view->hiZDepthBuffer.format() : VK_FORMAT_UNDEFINED,
                        msaa.enabled() ? vulkanDevice.depthResolveMode() : VK_RESOLVE_MODE_NONE,
-                       shadowPass.descriptorSetLayout(), assetManager, VK_IMAGE_LAYOUT_UNDEFINED, false,
+                       view->shadowPass.descriptorSetLayout(), assetManager, VK_IMAGE_LAYOUT_UNDEFINED, false,
                        !msaa.enabled() ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_UNDEFINED,
                        !msaa.enabled() ? VK_FORMAT_R16G16_SNORM : VK_FORMAT_UNDEFINED, false, true, true,
                        VK_FORMAT_UNDEFINED, meshletDrawDescriptorSetLayout);
@@ -835,31 +851,31 @@ void createForwardPass() {
     // lighting pass used to clear a full-resolution RG16F target and
     // recompute the same motion vectors for every opaque fragment, which
     // doubled velocity bandwidth in the heaviest pass of the frame.
-    lightingForwardPass.create(device, HdrBuffer::Format, depthBuffer.format(), msaa.sampleCount(),
-                               msaa.enabled() ? hiZDepthBuffer.format() : VK_FORMAT_UNDEFINED,
+    view->lightingForwardPass.create(device, HdrBuffer::Format, view->depthBuffer.format(), msaa.sampleCount(),
+                               msaa.enabled() ? view->hiZDepthBuffer.format() : VK_FORMAT_UNDEFINED,
                                msaa.enabled() ? vulkanDevice.depthResolveMode() : VK_RESOLVE_MODE_NONE,
-                               shadowPass.descriptorSetLayout(), assetManager, VK_IMAGE_LAYOUT_UNDEFINED, false,
+                               view->shadowPass.descriptorSetLayout(), assetManager, VK_IMAGE_LAYOUT_UNDEFINED, false,
                                VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, true, false, true,
                                msaa.enabled() ? VK_FORMAT_UNDEFINED : DeferredLocalLightingPass::SurfaceFormat,
                                meshletDrawDescriptorSetLayout);
-    waterPass.create(
-        device, HdrBuffer::Format, depthBuffer.format(), msaa.sampleCount(),
-        msaa.enabled() ? hiZDepthBuffer.format() : VK_FORMAT_UNDEFINED,
-        msaa.enabled() ? vulkanDevice.depthResolveMode() : VK_RESOLVE_MODE_NONE, shadowPass.descriptorSetLayout(),
+    view->waterPass.create(
+        device, HdrBuffer::Format, view->depthBuffer.format(), msaa.sampleCount(),
+        msaa.enabled() ? view->hiZDepthBuffer.format() : VK_FORMAT_UNDEFINED,
+        msaa.enabled() ? vulkanDevice.depthResolveMode() : VK_RESOLVE_MODE_NONE, view->shadowPass.descriptorSetLayout(),
         assetManager, antialiasingLevel == AntialiasingLevel::TAA,
-        {opaqueSceneColor.sampler(), opaqueSceneColor.imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {(msaa.enabled() ? hiZDepthBuffer : depthBuffer).sampler(),
-         (msaa.enabled() ? hiZDepthBuffer : depthBuffer).imageView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL});
+        {view->opaqueSceneColor.sampler(), view->opaqueSceneColor.imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {(msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer).sampler(),
+         (msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer).imageView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL});
     // Glass composites single-sampled: under MSAA it draws into the resolved
     // HDR target and reads the resolved depth.
-    const DepthBuffer& glassDepth = msaa.enabled() ? hiZDepthBuffer : depthBuffer;
-    glassPass.destroy();
-    glassPassInfo = GlassPass::CreateInfo{.physicalDevice = vulkanDevice.physical(),
+    const DepthBuffer& glassDepth = msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer;
+    view->glassPass.destroy();
+    view->glassPassInfo = GlassPass::CreateInfo{.physicalDevice = vulkanDevice.physical(),
                       .device = device,
                       .allocator = vulkanDevice.allocator(),
                       .assets = &assetManager,
-                      .sceneLayout = shadowPass.descriptorSetLayout(),
-                      .extent = swapchain.extent(),
+                      .sceneLayout = view->shadowPass.descriptorSetLayout(),
+                      .extent = viewExtent(),
                       .depthFormat = glassDepth.format(),
                       .sceneDepthView = glassDepth.imageView(),
                       .sceneDepthSampler = glassDepth.sampler()};
@@ -934,7 +950,7 @@ void createParticleResources() {
     GraphicsPipelineOptions options{};
     options.colorFormat = HdrBuffer::Format;
     options.dynamicRendering = true;
-    options.depthFormat = depthBuffer.format();
+    options.depthFormat = view->depthBuffer.format();
     options.samples = msaa.sampleCount();
     options.additionalColorFormat =
         antialiasingLevel == AntialiasingLevel::TAA ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_UNDEFINED;
@@ -995,7 +1011,7 @@ void reconfigureAntialiasing(const AntialiasingLevel requestedLevel) {
     // prevents recreating HDR attachments with that transient size.
     waitForDrawableExtent();
     antialiasingLevel = requestedLevel;
-    taaSampleIndex = 0;
+    view->taaSampleIndex = 0;
 
     // Retire only frames and uploads which can reference these
     // attachments; do not idle unrelated queues during live resize.
@@ -1003,33 +1019,35 @@ void reconfigureAntialiasing(const AntialiasingLevel requestedLevel) {
 
     // These descriptor sets bind packed grass buffers, which are
     // recreated together with culling resources below.
-    virtualWaterRenderer.destroy();
-    forwardPass.destroy();
-    lightingForwardPass.destroy();
-    waterPass.destroy();
-    glassPass.destroy();
-    directionalVisibilityPass.destroy();
+    view->virtualWaterRenderer.destroy();
+    view->forwardPass.destroy();
+    view->lightingForwardPass.destroy();
+    view->waterPass.destroy();
+    view->glassPass.destroy();
+    view->directionalVisibilityPass.destroy();
     // The visibility resolve layout embeds shadowPass's set layout.
-    visibilityBuffer.destroy();
+    view->visibilityBuffer.destroy();
+    view->rtReflectionPass.destroyPipeline();
     // The DDGI trace pipeline layout embeds the forward set layout.
     clusterScene.destroy();
     ddgiPass.destroy();
-    shadowPass.destroy();
+    view->shadowPass.destroy();
     sceneDescriptorPass.destroy();
     destroyCullingResources();
     destroyEditorUiResources();
     canvasRenderer.destroy();
     tonemapPass.destroy();
-    temporalAaPass.destroy();
+    view->temporalAaPass.destroy();
     bloomPass.destroy();
-    gtaoPass.destroy();
-    ssgiPass.destroy();
-    ssrPass.destroy();
-    volumetricFogPass.destroy();
-    rainPass.destroy();
+    view->gtaoPass.destroy();
+    view->ssgiPass.destroy();
+    view->ssrPass.destroy();
+    view->rtReflectionPass.destroy();
+    view->volumetricFogPass.destroy();
+    view->rainPass.destroy();
     destroyVelocityResources();
 
-    skyPass.destroy();
+    view->skyPass.destroy();
     sceneSkyPass.destroy();
     destroySceneViewportResources();
 
@@ -1037,10 +1055,10 @@ void reconfigureAntialiasing(const AntialiasingLevel requestedLevel) {
     sceneParticlePipeline.destroy();
 
     msaa.destroy();
-    hdrBuffer.destroy();
-    hdrBufferInitialized = false;
-    opaqueSceneColor.destroy();
-    opaqueSceneColorInitialized = false;
+    view->hdrBuffer.destroy();
+    view->hdrBufferInitialized = false;
+    view->opaqueSceneColor.destroy();
+    view->opaqueSceneColorInitialized = false;
     destroyDepthResources();
 
     const VkSampleCountFlagBits requestedSamples =
@@ -1048,12 +1066,12 @@ void reconfigureAntialiasing(const AntialiasingLevel requestedLevel) {
         : antialiasingLevel == AntialiasingLevel::MSAA2x ? VK_SAMPLE_COUNT_2_BIT
                                                          : VK_SAMPLE_COUNT_1_BIT;
     msaa.initialize(vulkanDevice.physical(), device, requestedSamples, vulkanDevice.allocator());
-    hdrBuffer.create(vulkanDevice.physical(), device, swapchain.extent(), vulkanDevice.allocator(),
+    view->hdrBuffer.create(vulkanDevice.physical(), device, viewExtent(), vulkanDevice.allocator(),
                      VK_FILTER_LINEAR, HdrBuffer::Format, true); // storage: deferred local lights
-    hdrBufferInitialized = false;
-    opaqueSceneColor.create(vulkanDevice.physical(), device, swapchain.extent(), vulkanDevice.allocator());
-    opaqueSceneColorInitialized = false;
-    msaa.create(swapchain.extent(), HdrBuffer::Format);
+    view->hdrBufferInitialized = false;
+    view->opaqueSceneColor.create(vulkanDevice.physical(), device, viewExtent(), vulkanDevice.allocator());
+    view->opaqueSceneColorInitialized = false;
+    msaa.create(viewExtent(), HdrBuffer::Format);
     createDepthResources();
     createGtaoPass();
     createSsgiPass();
@@ -1107,14 +1125,14 @@ void createSkyPass() const {
     // The sky is drawn inside the lighting forward pass, which has no velocity
     // attachment (velocity is written once, by the depth prepass).
     std::vector<VkBuffer> buffers;
-    buffers.reserve(uniformBuffers.size());
-    for (const Buffer& buffer : uniformBuffers) {
+    buffers.reserve(view->uniformBuffers.size());
+    for (const Buffer& buffer : view->uniformBuffers) {
         buffers.push_back(buffer.handle());
     }
-    skyPass.create(vulkanDevice.physical(), device, commandPool, vulkanDevice.graphicsQueue(), HdrBuffer::Format,
-                   depthBuffer.format(), msaa.sampleCount(), buffers, sizeof(UniformBufferObject), assetManager,
+    view->skyPass.create(vulkanDevice.physical(), device, commandPool, vulkanDevice.graphicsQueue(), HdrBuffer::Format,
+                   view->depthBuffer.format(), msaa.sampleCount(), buffers, sizeof(UniformBufferObject), assetManager,
                    vulkanDevice.allocator());
-    skyPass.setEnvironment(imageBasedLighting.environmentDescriptor());
+    view->skyPass.setEnvironment(imageBasedLighting.environmentDescriptor());
 }
 
 void createSceneSkyPass() {
@@ -1123,7 +1141,7 @@ void createSceneSkyPass() {
     for (const Buffer& buffer : sceneUniformBuffers)
         buffers.push_back(buffer.handle());
     sceneSkyPass.create(vulkanDevice.physical(), device, commandPool, vulkanDevice.graphicsQueue(), HdrBuffer::Format,
-                        depthBuffer.format(), msaa.sampleCount(), buffers, sizeof(UniformBufferObject), assetManager,
+                        view->depthBuffer.format(), msaa.sampleCount(), buffers, sizeof(UniformBufferObject), assetManager,
                         vulkanDevice.allocator());
     sceneSkyPass.setEnvironment(imageBasedLighting.environmentDescriptor());
 }
@@ -1131,30 +1149,30 @@ void createSceneSkyPass() {
 void createTonemapPass() const {
     const bool temporal = antialiasingLevel == AntialiasingLevel::TAA;
     tonemapPass.create(vulkanDevice.physical(), device, vulkanDevice.allocator(), swapchain.format(),
-                       swapchain.extent(), swapchain.imageViews(), hdrBuffer.imageView(), hdrBuffer.sampler(),
-                       bloomPass.resultView(), assetManager, temporalAaPass.historyViews(),
-                       temporal ? temporalAaPass.historyDepthViews() : std::array<VkImageView, 2>{},
-                       msaa.enabled() ? VK_NULL_HANDLE : velocityBuffer.imageView());
+                       viewExtent(), swapchain.imageViews(), view->hdrBuffer.imageView(), view->hdrBuffer.sampler(),
+                       bloomPass.resultView(), assetManager, view->temporalAaPass.historyViews(),
+                       temporal ? view->temporalAaPass.historyDepthViews() : std::array<VkImageView, 2>{},
+                       msaa.enabled() ? VK_NULL_HANDLE : view->velocityBuffer.imageView());
 }
 
 void createBloomPass() {
-    bloomPass.create(vulkanDevice.physical(), device, swapchain.extent(), vulkanDevice.allocator(), assetManager);
+    bloomPass.create(vulkanDevice.physical(), device, viewExtent(), vulkanDevice.allocator(), assetManager);
 }
 
 void createTemporalAaPass() {
     if (antialiasingLevel != AntialiasingLevel::TAA)
         return;
-    temporalAaPass.create(vulkanDevice.physical(), device, swapchain.extent(), vulkanDevice.allocator(),
-                          hdrBuffer.imageView(), hdrBuffer.sampler(), velocityBuffer.imageView(),
-                          velocityBuffer.sampler(), (msaa.enabled() ? hiZDepthBuffer : depthBuffer).imageView(),
-                          (msaa.enabled() ? hiZDepthBuffer : depthBuffer).sampler(),
-                          virtualWaterRenderer.velocityView(), virtualWaterRenderer.velocitySampler(),
-                          virtualWaterRenderer.metaView(), virtualWaterRenderer.metaSampler(),
-                          virtualWaterRenderer.surfaceView(), virtualWaterRenderer.surfaceSampler(), assetManager);
+    view->temporalAaPass.create(vulkanDevice.physical(), device, viewExtent(), vulkanDevice.allocator(),
+                          view->hdrBuffer.imageView(), view->hdrBuffer.sampler(), view->velocityBuffer.imageView(),
+                          view->velocityBuffer.sampler(), (msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer).imageView(),
+                          (msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer).sampler(),
+                          view->virtualWaterRenderer.velocityView(), view->virtualWaterRenderer.velocitySampler(),
+                          view->virtualWaterRenderer.metaView(), view->virtualWaterRenderer.metaSampler(),
+                          view->virtualWaterRenderer.surfaceView(), view->virtualWaterRenderer.surfaceSampler(), assetManager);
 }
 
 void createUIResources() {
-    const VkExtent2D extent = swapchain.extent();
+    const VkExtent2D extent = viewExtent();
     scene.uiCanvas().resize(UI::Canvas::Width{extent.width}, UI::Canvas::Height{extent.height});
 
     if (!fpsFontTexture.valid()) {
@@ -1191,9 +1209,9 @@ void createEditorUiResources(const bool addViewportTextures = true) {
         return;
     }
     gameViewportDescriptor = reinterpret_cast<VkDescriptorSet>(editorUiBackend->addTexture(
-        reinterpret_cast<std::uint64_t>(hdrBuffer.imageView()), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        reinterpret_cast<std::uint64_t>(view->hdrBuffer.imageView()), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
     if (antialiasingLevel == AntialiasingLevel::TAA) {
-        const auto historyViews = temporalAaPass.historyViews();
+        const auto historyViews = view->temporalAaPass.historyViews();
         for (std::size_t index = 0; index < historyViews.size(); ++index) {
             gameViewportTemporalDescriptors[index] = reinterpret_cast<VkDescriptorSet>(editorUiBackend->addTexture(
                 reinterpret_cast<std::uint64_t>(historyViews[index]), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
@@ -1257,9 +1275,9 @@ void refreshEditorViewportTextures() {
     gameViewportDisplayDescriptor = reinterpret_cast<VkDescriptorSet>(editorUiBackend->addTexture(
         reinterpret_cast<std::uint64_t>(tonemapPass.displayView()), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
     gameViewportDescriptor = reinterpret_cast<VkDescriptorSet>(editorUiBackend->addTexture(
-        reinterpret_cast<std::uint64_t>(hdrBuffer.imageView()), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        reinterpret_cast<std::uint64_t>(view->hdrBuffer.imageView()), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
     if (antialiasingLevel == AntialiasingLevel::TAA) {
-        const auto historyViews = temporalAaPass.historyViews();
+        const auto historyViews = view->temporalAaPass.historyViews();
         for (std::size_t index = 0; index < historyViews.size(); ++index) {
             gameViewportTemporalDescriptors[index] = reinterpret_cast<VkDescriptorSet>(editorUiBackend->addTexture(
                 reinterpret_cast<std::uint64_t>(historyViews[index]), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));

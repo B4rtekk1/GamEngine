@@ -134,6 +134,26 @@ Vec2 Input::axis2D(const std::string_view axis) {
     return InputMap::axis2D(axis);
 }
 
+float Input::keyAxis(const KeyCode negative, const KeyCode positive) {
+    return (keyDown(positive) ? 1.0F : 0.0F) - (keyDown(negative) ? 1.0F : 0.0F);
+}
+
+Vec2 Input::movement() {
+    constexpr float stickDeadZone = 0.15F;
+    Vec2 result{std::clamp(keyAxis(KeyCode::A, KeyCode::D) + keyAxis(KeyCode::Left, KeyCode::Right), -1.0F, 1.0F),
+                std::clamp(keyAxis(KeyCode::S, KeyCode::W) + keyAxis(KeyCode::Down, KeyCode::Up), -1.0F, 1.0F)};
+    // SDL reports stick up as negative Y.
+    const Vec2 stick{gamepadAxis(GamepadAxis::LeftX), -gamepadAxis(GamepadAxis::LeftY)};
+    if (stick.length() >= stickDeadZone)
+        result += stick;
+    const float length = result.length();
+    return length > 1.0F ? result * (1.0F / length) : result;
+}
+
+Vec2 Input::look() {
+    return cursorMode() == CursorMode::Locked ? mouseDelta() : Vec2{};
+}
+
 void Input::setKey(KeyCode key, bool down) {
     if (!isValidKey(key) || key == KeyCode::Unknown)
         return;

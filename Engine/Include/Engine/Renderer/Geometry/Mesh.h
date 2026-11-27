@@ -135,6 +135,12 @@ class Mesh final {
      */
     std::vector<std::shared_ptr<const Mesh>> convexCollisionParts;
 
+    /** Optional PhysX-cooked convex hull of the vertices at scale 1
+     * (PhysicsSystem::cookConvexHull), prepared off the main thread. The
+     * physics system loads it instead of cooking; stale once the vertices change.
+     */
+    std::shared_ptr<const std::vector<std::uint8_t>> cookedConvex;
+
     /** @brief Physically based materials used by the mesh. */
     std::vector<PBRMaterial> materials;
 

@@ -2,6 +2,7 @@
 
 #include "CookCache.h"
 #include "DdsImage.h"
+#include "MegascansMetadata.h"
 #include "Engine/Renderer/Geometry/Mesh.h"
 #include "Engine/Renderer/Geometry/Meshlet.h"
 
@@ -42,6 +43,20 @@ Scene open_scene(const std::filesystem::path& path) {
     opts.retain_vertex_attrib_w = true;
     const auto name = utf8_path(path);
     return Scene{ufbx_load_file(name.c_str(), &opts, nullptr), &ufbx_free_scene};
+}
+
+std::filesystem::path texture_path(const std::filesystem::path& model, const ufbx_texture_file& file);
+
+// True when the FBX names at least one texture that exists (or embeds its data).
+// UEFN and other exports can name textures that are not on disk; those fall back
+// to the Megascans sidecar maps beside the model.
+bool has_resolvable_texture_files(const ufbx_scene& scene, const std::filesystem::path& model) {
+    for (std::size_t i = 0; i < scene.texture_files.count; ++i) {
+        const auto& file = scene.texture_files.data[i];
+        if (file.content.size || !texture_path(model, file).empty())
+            return true;
+    }
+    return false;
 }
 
 std::filesystem::path texture_path(const std::filesystem::path& model, const ufbx_texture_file& file) {
@@ -339,9 +354,18 @@ struct SidecarMaps {
     std::filesystem::path metalness;
     std::filesystem::path ao;
     std::filesystem::path opacity;
+    // Megascans "Displacement" (8-bit height, tier-1 scale in the metadata json).
+    std::filesystem::path displacement;
+    // Megascans "Cavity": darkens crevices, multiplied into the packed AO.
+    std::filesystem::path cavity;
+    // Megascans "Fuzz": sheen mask.
+    std::filesystem::path fuzz;
+    // Megascans "Specular": dielectric F0 at 0.5 (Unreal convention, F0 = 0.08 * value).
+    std::filesystem::path specular;
     [[nodiscard]] bool empty() const noexcept {
         return baseColor.empty() && normal.empty() && roughness.empty() && gloss.empty() && metalness.empty() &&
-               ao.empty() && opacity.empty();
+               ao.empty() && opacity.empty() && displacement.empty() && cavity.empty() && fuzz.empty() &&
+               specular.empty();
     }
 };
 
@@ -385,7 +409,11 @@ SidecarMaps find_sidecar_maps(const std::filesystem::path& model) {
             continue;
         const std::string_view map = rest.substr(separator + 2);
         // Diffuse is the legacy map Megascans ships beside BaseColor on metals.
-        const std::array<std::tuple<std::string_view, std::filesystem::path*, int>, 9> names{{
+        const std::array<std::tuple<std::string_view, std::filesystem::path*, int>, 13> names{{
+            {"displacement", &maps.displacement, 0},
+            {"cavity", &maps.cavity, 0},
+            {"fuzz", &maps.fuzz, 0},
+            {"specular", &maps.specular, 0},
             {"basecolor", &maps.baseColor, 0},
             {"albedo", &maps.baseColor, 1},
             {"diffuse", &maps.baseColor, 2},
@@ -441,10 +469,28 @@ std::int32_t append_file_image(Mesh& mesh, const std::filesystem::path& file, co
 // The engine's metallic/roughness image (glTF layout): occlusion in red,
 // roughness in green, metalness in blue. Megascans ships each as its own
 // grey map, and only a few assets carry metalness or nothing but gloss.
+// Megascans specular is an F0 scale of 0.5 for dielectrics. The shader's F0
+// path reads a plain tint (F0 = 0.04 * tint), so the map is doubled here, and
+// stored as decoded pixels so the cooker takes the same embedded path.
+std::int32_t append_specular_image(Mesh& mesh, const std::filesystem::path& file) {
+    if (file.empty())
+        return -1;
+    Mesh::Image image;
+    if (!load_rgba_file(file, image.rgbaPixels, image.width, image.height))
+        return -1;
+    for (std::size_t i = 0; i < image.rgbaPixels.size(); i += 4)
+        for (std::size_t channel = 0; channel < 3; ++channel)
+            image.rgbaPixels[i + channel] =
+                static_cast<std::uint8_t>(std::min(255U, 2U * image.rgbaPixels[i + channel]));
+    const auto index = static_cast<std::int32_t>(mesh.images.size());
+    mesh.images.push_back(std::move(image));
+    return index;
+}
+
 std::int32_t append_packed_orm(Mesh& mesh, const SidecarMaps& maps) {
     const bool invertGloss = maps.roughness.empty();
     const auto& roughnessFile = invertGloss ? maps.gloss : maps.roughness;
-    std::vector<std::uint8_t> ao, roughness, metalness;
+    std::vector<std::uint8_t> ao, roughness, metalness, cavity;
     std::uint32_t width{}, height{};
     const auto load = [&](const std::filesystem::path& file, std::vector<std::uint8_t>& rgba) {
         if (file.empty())
@@ -461,14 +507,18 @@ std::int32_t append_packed_orm(Mesh& mesh, const SidecarMaps& maps) {
             rgba.clear();
         return true;
     };
-    if (!load(roughnessFile, roughness) || !load(maps.metalness, metalness) || !load(maps.ao, ao) || width == 0)
+    if (!load(roughnessFile, roughness) || !load(maps.metalness, metalness) || !load(maps.ao, ao) ||
+        !load(maps.cavity, cavity) || width == 0)
         return -1;
     Mesh::Image packed;
     packed.width = width;
     packed.height = height;
     packed.rgbaPixels.resize(static_cast<std::size_t>(width) * height * 4);
     for (std::size_t i = 0; i < packed.rgbaPixels.size(); i += 4) {
-        packed.rgbaPixels[i] = ao.empty() ? 255 : ao[i];
+        // Cavity darkens AO in crevices: ao * cavity / 255.
+        const unsigned aoValue = ao.empty() ? 255U : ao[i];
+        const unsigned cavityValue = cavity.empty() ? 255U : cavity[i];
+        packed.rgbaPixels[i] = static_cast<std::uint8_t>(aoValue * cavityValue / 255U);
         packed.rgbaPixels[i + 1] =
             roughness.empty() ? 255 : (invertGloss ? static_cast<std::uint8_t>(255 - roughness[i]) : roughness[i]);
         packed.rgbaPixels[i + 2] = metalness.empty() ? 0 : metalness[i];
@@ -641,16 +691,26 @@ std::shared_ptr<const Mesh> load_fbx_mesh(const std::filesystem::path& path, boo
         std::int32_t normal{-1};
         std::int32_t orm{-1};
         std::int32_t opacity{-1};
+        std::int32_t displacement{-1};
+        std::int32_t fuzz{-1};
+        std::int32_t specular{-1};
+        std::optional<MegascansDisplacement> displacementSettings;
         bool hasAo{false};
         bool hasRoughness{false};
     } sidecar;
-    if (scene->texture_files.count == 0 && !bistro) {
+    if (!has_resolvable_texture_files(*scene, path) && !bistro) {
         if (const auto maps = find_sidecar_maps(path); !maps.empty()) {
             sidecar.baseColor = append_file_image(result, maps.baseColor, forCooking);
             sidecar.normal = append_file_image(result, maps.normal, forCooking);
             sidecar.opacity = append_file_image(result, maps.opacity, forCooking);
+            sidecar.displacement = append_file_image(result, maps.displacement, forCooking);
+            sidecar.fuzz = append_file_image(result, maps.fuzz, forCooking);
+            sidecar.specular = append_specular_image(result, maps.specular);
+            if (sidecar.displacement >= 0)
+                if (const auto metadata = megascans_metadata_file(path))
+                    sidecar.displacementSettings = megascans_displacement(*metadata);
             sidecar.orm = append_packed_orm(result, maps);
-            sidecar.hasAo = !maps.ao.empty();
+            sidecar.hasAo = !maps.ao.empty() || !maps.cavity.empty();
             sidecar.hasRoughness = !maps.roughness.empty() || !maps.gloss.empty() || !maps.metalness.empty();
         }
     }
@@ -768,7 +828,21 @@ std::shared_ptr<const Mesh> load_fbx_mesh(const std::filesystem::path& path, boo
                 return {};
         }
         material.displacementTexture = image_index(source.pbr.displacement_map, imageIndices);
+        // Megascans sidecar maps are the only displacement source for FBX
+        // files that reference no textures.
+        if (material.displacementTexture < 0 && sidecar.displacement >= 0)
+            material.displacementTexture = sidecar.displacement;
+        if (sidecar.fuzz >= 0)
+            material.fuzzTexture = sidecar.fuzz;
+        if (sidecar.displacementSettings)
+            apply_megascans_displacement(material, *sidecar.displacementSettings);
         material.specularColorTexture = image_index(source.pbr.specular_color, imageIndices);
+        // Megascans specular is the F0 tint: the extension path reads it from
+        // specularColorTexture with strength 1.
+        if (sidecar.specular >= 0 && material.specularColorTexture < 0) {
+            material.specularColorTexture = sidecar.specular;
+            material.hasSpecularExtension = true;
+        }
         if (bistro) {
             const auto packed = image_index(source.fbx.specular_color, imageIndices);
             const auto specular =
@@ -985,12 +1059,12 @@ std::optional<std::uint64_t> fbx_source_hash(const std::filesystem::path& path) 
     }
     // Maps found beside the model by name (see load_fbx_mesh). Added only
     // when present, so other models keep their existing cache keys.
-    if (scene->texture_files.count == 0) {
+    if (!has_resolvable_texture_files(*scene, path)) {
         const auto maps = find_sidecar_maps(path);
         if (!maps.empty())
             hash.add("fbx-sidecar-maps-v1");
-        for (const auto* file :
-             {&maps.baseColor, &maps.normal, &maps.roughness, &maps.gloss, &maps.metalness, &maps.ao, &maps.opacity}) {
+        for (const auto* file : {&maps.baseColor, &maps.normal, &maps.roughness, &maps.gloss, &maps.metalness,
+                                 &maps.ao, &maps.opacity, &maps.displacement, &maps.cavity, &maps.fuzz, &maps.specular}) {
             if (file->empty())
                 continue;
             const auto contentHash = CookCache::hash_file(*file);
@@ -998,6 +1072,16 @@ std::optional<std::uint64_t> fbx_source_hash(const std::filesystem::path& path) 
                 return std::nullopt;
             hash.add(file->lexically_normal().generic_string());
             hash.add(*contentHash);
+        }
+        // The displacement scale comes from the metadata json beside the model.
+        if (!maps.displacement.empty()) {
+            if (const auto metadata = megascans_metadata_file(path)) {
+                const auto contentHash = CookCache::hash_file(*metadata);
+                if (!contentHash)
+                    return std::nullopt;
+                hash.add(metadata->lexically_normal().generic_string());
+                hash.add(*contentHash);
+            }
         }
     }
     return hash.value;

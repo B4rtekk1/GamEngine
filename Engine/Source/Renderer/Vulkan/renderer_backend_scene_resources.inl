@@ -425,7 +425,7 @@ void createMaterialTextures() {
         glm::vec4{source.normalScale, source.translucency, source.displacementScale, source.specular},
         glm::vec4{source.displacementScale, source.displacementOffset, 0.0F, 0.0F},
         glm::ivec4{textureIndex(source.emissiveTexture), textureIndex(source.specularTexture),
-                   textureIndex(source.specularColorTexture), -1},
+                   textureIndex(source.specularColorTexture), textureIndex(source.fuzzTexture)},
         glm::vec4{source.specularColor.r(), source.specularColor.g(), source.specularColor.b(), 1.0F},
         glm::vec4{source.emissiveColor.r(), source.emissiveColor.g(), source.emissiveColor.b(),
                   std::max(0.0F, source.emissiveIntensity)},
@@ -869,6 +869,11 @@ void createMeshBuffers() {
         // The empty-scene path below keeps valid dummy bindings.
     } else {
         const auto geometryCapacity = [](const VkDeviceSize required) {
+            // Small scenes keep room for runtime geometry (debris, carved
+            // meshes) so incremental topology syncs rarely meet a full heap.
+            constexpr VkDeviceSize minimumHeap = 8ULL * 1024 * 1024;
+            if (required < minimumHeap)
+                return minimumHeap;
             constexpr VkDeviceSize smallLimit = 16ULL * 1024 * 1024;
             constexpr VkDeviceSize largeLimit = 128ULL * 1024 * 1024;
             constexpr VkDeviceSize page = 32ULL * 1024 * 1024;
@@ -1240,8 +1245,8 @@ void createMeshBuffers() {
         const auto resolveShaderSlot = [&]() {
             if (const char* forced = std::getenv("GE_DEBUG_GRAPH")) { // TEMP-DEBUG
                 const ShaderGraphProgram program{0x1234U, {}, forced}; // TEMP-DEBUG
-                const std::uint32_t slot = forwardPass.registerShaderGraph(program, renderer.material.renderState); // TEMP-DEBUG
-                static_cast<void>(lightingForwardPass.registerShaderGraph(program, renderer.material.renderState)); // TEMP-DEBUG
+                const std::uint32_t slot = view->forwardPass.registerShaderGraph(program, renderer.material.renderState); // TEMP-DEBUG
+                static_cast<void>(view->lightingForwardPass.registerShaderGraph(program, renderer.material.renderState)); // TEMP-DEBUG
                 return slot; // TEMP-DEBUG
             } // TEMP-DEBUG
             if (renderer.material.shaderSource == MaterialShaderSource::BuiltIn) {
@@ -1255,8 +1260,8 @@ void createMeshBuffers() {
             if (renderer.material.shaderProgramSpirv.empty())
                 throw std::runtime_error("Shader Graph material has no cooked SPIR-V module");
             const ShaderGraphProgram program{renderer.material.shaderProgram, {}, renderer.material.shaderProgramSpirv};
-            const std::uint32_t shaderSlot = forwardPass.registerShaderGraph(program, renderer.material.renderState);
-            static_cast<void>(lightingForwardPass.registerShaderGraph(program, renderer.material.renderState));
+            const std::uint32_t shaderSlot = view->forwardPass.registerShaderGraph(program, renderer.material.renderState);
+            static_cast<void>(view->lightingForwardPass.registerShaderGraph(program, renderer.material.renderState));
             // In the single-sample editor path Scene View owns a
             // cache-compatible ForwardPass. It needs the same graph
             // pipeline registry as Game View rather than falling
@@ -1748,7 +1753,10 @@ void createInstanceBuffer() {
         const std::size_t minimumCount = std::max<std::size_t>(1, requiredCount);
         for (Buffer& buffer : buffers) {
             const std::size_t oldCapacity = static_cast<std::size_t>(buffer.size() / elementSize);
-            const std::size_t capacity = std::max(minimumCount, oldCapacity + oldCapacity / 2U);
+            // Headroom lets incremental topology syncs append records
+            // without reallocating (renderer_backend_topology.inl).
+            const std::size_t capacity =
+                std::max(minimumCount + minimumCount / 4U + 256U, oldCapacity + oldCapacity / 2U);
             if (buffer.handle() == VK_NULL_HANDLE || oldCapacity < minimumCount) {
                 buffer.createDeviceLocalEmpty(device, capacity * elementSize, usage, vulkanDevice.allocator());
             }
@@ -1764,7 +1772,8 @@ void createInstanceBuffer() {
                 static_cast<std::size_t>(current.size() / sizeof(RendererPreviousTransformData));
             if (current.handle() == VK_NULL_HANDLE || oldCapacity < minimumCount) {
                 Buffer replacement;
-                const std::size_t capacity = std::max(minimumCount, oldCapacity + oldCapacity / 2U);
+                const std::size_t capacity =
+                    std::max(minimumCount + minimumCount / 4U + 256U, oldCapacity + oldCapacity / 2U);
                 replacement.createDeviceLocalEmpty(device, capacity * sizeof(RendererPreviousTransformData),
                                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vulkanDevice.allocator());
                 if (current.handle() != VK_NULL_HANDLE) {
@@ -1774,8 +1783,9 @@ void createInstanceBuffer() {
             }
         }
     }
-    ensureDeviceLocalCapacity(materialBuffers, materials.size(), sizeof(GPUMaterialData),
-                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    // Every entity owns materialSlots entries: reserve whole entities.
+    ensureDeviceLocalCapacity(materialBuffers, materials.size() + std::size_t{512} * materialSlots,
+                              sizeof(GPUMaterialData), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     updateRenderableBuffers();
     // Packed grass has no RenderableRecord. Populate its shared
     // material ranges directly from TerrainGrassComponent instead.
@@ -2150,23 +2160,37 @@ void refreshGPUSceneRoot(const std::uint32_t frame) {
     return instanceResized || visibilityResized || meshResized || materialResized;
 }
 
-void refreshGPUSceneDescriptors(const std::uint32_t frame) const {
+// Rebinds the GPU-scene tables in every view's sets (handles change when
+// a table grows).
+void refreshGPUSceneDescriptors(const std::uint32_t frame) {
+    refreshViewGPUSceneDescriptors(frame);
+    for (RenderView* scope : {scopeView.get(), scopeInputView.get()}) {
+        if (scope == nullptr)
+            continue;
+        RenderView* const previous = view;
+        view = scope;
+        refreshViewGPUSceneDescriptors(frame);
+        view = previous;
+    }
+}
+
+void refreshViewGPUSceneDescriptors(const std::uint32_t frame) const {
     // These are the only descriptors that directly retain GPU-scene
     // buffers.  VkBuffer handles change when a mapped buffer grows.
-    if (cullingDescriptorPool == VK_NULL_HANDLE || instanceCullSets[frame] == VK_NULL_HANDLE)
+    if (cullingDescriptorPool == VK_NULL_HANDLE || view->instanceCullSets[frame] == VK_NULL_HANDLE)
         return;
 
     const VkDescriptorBufferInfo instanceInfo{gpuVisibilityInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-    const VkDescriptorBufferInfo visibleInfo{visibleInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-    const VkDescriptorBufferInfo visibleCountInfo{visibleInstanceCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-    const VkDescriptorBufferInfo cullingUniformInfo{cullingUniformBuffers[frame].handle(), 0,
+    const VkDescriptorBufferInfo visibleInfo{view->visibleInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo visibleCountInfo{view->visibleInstanceCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo cullingUniformInfo{view->cullingUniformBuffers[frame].handle(), 0,
                                                     sizeof(Culling::CullingUniformData)};
     const std::array<const VkDescriptorBufferInfo*, 4> instanceInfos{&instanceInfo, &visibleInfo, &visibleCountInfo,
                                                                      &cullingUniformInfo};
     std::array<VkWriteDescriptorSet, 4> instanceWrites{};
     for (std::uint32_t binding = 0; binding < instanceWrites.size(); ++binding) {
         instanceWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                   .dstSet = instanceCullSets[frame],
+                                   .dstSet = view->instanceCullSets[frame],
                                    .dstBinding = binding,
                                    .descriptorCount = 1,
                                    .descriptorType = binding == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
@@ -2176,22 +2200,22 @@ void refreshGPUSceneDescriptors(const std::uint32_t frame) const {
     vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(instanceWrites.size()), instanceWrites.data(), 0,
                            nullptr);
 
-    if (meshletCullSets[frame] != VK_NULL_HANDLE && meshletBuffer.handle() != VK_NULL_HANDLE) {
+    if (view->meshletCullSets[frame] != VK_NULL_HANDLE && meshletBuffer.handle() != VK_NULL_HANDLE) {
         const std::array<VkDescriptorBufferInfo, 10> meshletInfos{{
             {meshletBuffer.handle(), 0, VK_WHOLE_SIZE},
             {gpuSceneInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
             {gpuSceneMeshBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {visibleInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {visibleInstanceCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
-            {visibleMeshletBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {visibleMeshletCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
-            {meshletCullingUniformBuffers[frame].handle(), 0, sizeof(Culling::MeshletCullUniforms)},
+            {view->visibleInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {view->visibleInstanceCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
+            {view->visibleMeshletBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {view->visibleMeshletCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
+            {view->meshletCullingUniformBuffers[frame].handle(), 0, sizeof(Culling::MeshletCullUniforms)},
             {}, // binding 8 is the Hi-Z image
             {meshletClusterBuffer.handle(), 0, VK_WHOLE_SIZE},
         }};
         const auto previousHiZFrame = (frame + MAX_FRAMES_IN_FLIGHT - 1U) % MAX_FRAMES_IN_FLIGHT;
-        const auto& hiZBuffer = hiZBuffers[previousHiZFrame];
-        const auto& meshletDepthFallback = msaa.enabled() ? hiZDepthBuffer : depthBuffer;
+        const auto& hiZBuffer = view->hiZBuffers[previousHiZFrame];
+        const auto& meshletDepthFallback = msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer;
         const VkDescriptorImageInfo meshletHiZInfo =
             hiZBuffer.image() != VK_NULL_HANDLE
                 ? VkDescriptorImageInfo{hiZBuffer.sampler(), hiZBuffer.fullView(),
@@ -2201,7 +2225,7 @@ void refreshGPUSceneDescriptors(const std::uint32_t frame) const {
         VkWriteDescriptorSet meshletWrites[10]{};
         for (std::uint32_t binding = 0; binding < std::size(meshletWrites); ++binding) {
             meshletWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                      .dstSet = meshletCullSets[frame],
+                                      .dstSet = view->meshletCullSets[frame],
                                       .dstBinding = binding,
                                       .descriptorCount = 1,
                                       .descriptorType = binding == 8
@@ -2278,15 +2302,15 @@ void refreshGPUSceneDescriptors(const std::uint32_t frame) const {
                            shadowTwoSidedMeshletObjectCountBuffers[frame], shadowTwoSidedMeshletCommandBuffers[frame],
                            shadowTwoSidedMeshletCommandCountBuffers[frame], shadowTwoSidedIndirectBuffers[frame],
                            shadowTwoSidedMeshletTaskCommandBuffers[frame]);
-    if (meshletDispatchSets[frame] != VK_NULL_HANDLE) {
+    if (view->meshletDispatchSets[frame] != VK_NULL_HANDLE) {
         const VkDescriptorBufferInfo meshletDispatchInfos[] = {
-            {visibleInstanceCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
-            {meshletCullDispatchBuffers[frame].handle(), 0, sizeof(VkDispatchIndirectCommand)},
+            {view->visibleInstanceCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
+            {view->meshletCullDispatchBuffers[frame].handle(), 0, sizeof(VkDispatchIndirectCommand)},
         };
         VkWriteDescriptorSet meshletDispatchWrites[2]{};
         for (std::uint32_t binding = 0; binding < std::size(meshletDispatchWrites); ++binding) {
             meshletDispatchWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                              .dstSet = meshletDispatchSets[frame],
+                                              .dstSet = view->meshletDispatchSets[frame],
                                               .dstBinding = binding,
                                               .descriptorCount = 1,
                                               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -2294,22 +2318,22 @@ void refreshGPUSceneDescriptors(const std::uint32_t frame) const {
         }
         vkUpdateDescriptorSets(device, std::size(meshletDispatchWrites), meshletDispatchWrites, 0, nullptr);
     }
-    if (meshletIndirectSets[frame] != VK_NULL_HANDLE && meshletBuffer.handle() != VK_NULL_HANDLE &&
+    if (view->meshletIndirectSets[frame] != VK_NULL_HANDLE && meshletBuffer.handle() != VK_NULL_HANDLE &&
         gpuSceneInstanceBuffers[frame].handle() != VK_NULL_HANDLE &&
         gpuSceneMaterialBuffers[frame].handle() != VK_NULL_HANDLE) {
         const VkDescriptorBufferInfo meshletIndirectInfos[] = {
-            {visibleMeshletBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {visibleMeshletCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
+            {view->visibleMeshletBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {view->visibleMeshletCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
             {meshletBuffer.handle(), 0, VK_WHOLE_SIZE},
             {gpuSceneInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
             {gpuSceneMaterialBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {meshletIndexedIndirectBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {meshletIndexedDrawCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {view->meshletIndexedIndirectBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {view->meshletIndexedDrawCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
         };
         VkWriteDescriptorSet meshletIndirectWrites[7]{};
         for (std::uint32_t binding = 0; binding < std::size(meshletIndirectWrites); ++binding) {
             meshletIndirectWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                              .dstSet = meshletIndirectSets[frame],
+                                              .dstSet = view->meshletIndirectSets[frame],
                                               .dstBinding = binding,
                                               .descriptorCount = 1,
                                               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -2318,7 +2342,7 @@ void refreshGPUSceneDescriptors(const std::uint32_t frame) const {
         vkUpdateDescriptorSets(device, std::size(meshletIndirectWrites), meshletIndirectWrites, 0, nullptr);
         // Mesh-shader forward path: the bin pass mirrors the set above with
         // the entry list at binding 5; the draw set is MeshletDraw.slang.
-        if (meshletDrawSets[frame] != VK_NULL_HANDLE && meshletDrawListBuffers[frame].handle() != VK_NULL_HANDLE &&
+        if (view->meshletDrawSets[frame] != VK_NULL_HANDLE && view->meshletDrawListBuffers[frame].handle() != VK_NULL_HANDLE &&
             meshletVertexBuffer.handle() != VK_NULL_HANDLE && meshletTriangleBuffer.handle() != VK_NULL_HANDLE) {
             const auto writeStorageSet = [&](const VkDescriptorSet set,
                                              const std::span<const VkDescriptorBufferInfo> infos) {
@@ -2334,22 +2358,22 @@ void refreshGPUSceneDescriptors(const std::uint32_t frame) const {
             };
             std::array<VkDescriptorBufferInfo, 7> binInfos{};
             std::ranges::copy(meshletIndirectInfos, binInfos.begin());
-            binInfos[5] = {meshletDrawListBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-            writeStorageSet(meshletDrawBinSets[frame], binInfos);
+            binInfos[5] = {view->meshletDrawListBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
+            writeStorageSet(view->meshletDrawBinSets[frame], binInfos);
             const std::array<VkDescriptorBufferInfo, 2> commandInfos{{
-                {meshletIndexedDrawCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-                {meshletDrawCommandBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+                {view->meshletIndexedDrawCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+                {view->meshletDrawCommandBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
             }};
-            writeStorageSet(meshletDrawCommandSets[frame], commandInfos);
+            writeStorageSet(view->meshletDrawCommandSets[frame], commandInfos);
             const std::array<VkDescriptorBufferInfo, 6> drawInfos{{
                 {meshletBuffer.handle(), 0, VK_WHOLE_SIZE},
                 {meshletVertexBuffer.handle(), 0, VK_WHOLE_SIZE},
                 {meshletTriangleBuffer.handle(), 0, VK_WHOLE_SIZE},
                 {vertexBuffer.handle(), 0, VK_WHOLE_SIZE},
-                {meshletDrawListBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-                {meshletIndexedDrawCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+                {view->meshletDrawListBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+                {view->meshletIndexedDrawCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
             }};
-            writeStorageSet(meshletDrawSets[frame], drawInfos);
+            writeStorageSet(view->meshletDrawSets[frame], drawInfos);
         }
     }
 
@@ -2375,13 +2399,13 @@ void refreshGPUSceneDescriptors(const std::uint32_t frame) const {
         vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     };
     updateGrassSet(grassBuildSets[frame],
-                   {gpuSceneInstanceBuffers[frame].handle(), visibleInstanceBuffers[frame].handle(),
-                    visibleInstanceCountBuffers[frame].handle(), gpuSceneMeshBuffers[frame].handle(),
+                   {gpuSceneInstanceBuffers[frame].handle(), view->visibleInstanceBuffers[frame].handle(),
+                    view->visibleInstanceCountBuffers[frame].handle(), gpuSceneMeshBuffers[frame].handle(),
                     grassBinCountBuffers[frame].handle()},
                    grassIndirectUniformBuffers[frame].handle());
     updateGrassSet(grassScatterSets[frame],
-                   {gpuSceneInstanceBuffers[frame].handle(), visibleInstanceBuffers[frame].handle(),
-                    visibleInstanceCountBuffers[frame].handle(), grassBinOffsetBuffers[frame].handle(),
+                   {gpuSceneInstanceBuffers[frame].handle(), view->visibleInstanceBuffers[frame].handle(),
+                    view->visibleInstanceCountBuffers[frame].handle(), grassBinOffsetBuffers[frame].handle(),
                     grassBinCursorBuffers[frame].handle(), compactGrassInstanceBuffers[frame].handle()},
                    grassIndirectUniformBuffers[frame].handle());
     updateGrassSet(grassFinalizeSets[frame],
@@ -2651,8 +2675,13 @@ void updateRenderableBuffers() {
                 appendGrassShadowBounds(false);
         }
     }
+    // Shadow pages under casters an incremental topology sync removed.
+    for (const AABB& bounds : pendingRemovedShadowBounds)
+        appendDirtyShadowBounds(bounds);
+    pendingRemovedShadowBounds.clear();
     if (transformRevision == lastTransformRevision && meshRendererRevision == lastMeshRendererRevision &&
-        terrainGrassRevision == lastTerrainGrassRevision && parentRevision == lastParentRevision) {
+        terrainGrassRevision == lastTerrainGrassRevision && parentRevision == lastParentRevision &&
+        pendingIncrementalRecords.empty()) {
         uploadPendingRenderableBuffers();
         return;
     }
@@ -2709,7 +2738,13 @@ void updateRenderableBuffers() {
         }
         registry.forEachComponentChangedSinceUnique<MeshRenderer>(
             lastMeshRendererRevision, [&](const Entity entity) { addChangedEntity(entity, rendererChange); });
+        // Records an incremental topology sync appended: initialize them
+        // (instance, material table, GPU Scene proxy) like a fresh edit.
+        for (const std::size_t index : pendingIncrementalRecords)
+            if (index < renderables.size() && renderables[index].entity != NullEntity)
+                addIndex(index, static_cast<std::uint8_t>(transformChange | rendererChange));
     }
+    pendingIncrementalRecords.clear();
     renderableWorldTransformSerial = TransformSystem::worldTransformSerial(registry);
 
     const Registry& readRegistry = registry;
@@ -2790,7 +2825,14 @@ void updateRenderableBuffers() {
                 record.lastTransformEntity = entity;
             }
             if (transformChanged) {
-                rtTlasInputDirty = true;
+                // Only shadow-casting opaque batches enter the RT TLAS (see the
+                // TLAS input gather in renderer_backend_frame.inl). Moving
+                // anything else (tracers, decals, VFX meshes) must not force a
+                // full TLAS input rebuild every frame.
+                if (record.batchIndex >= instanceBatches.size() ||
+                    (instanceBatches[record.batchIndex].castShadow &&
+                     instanceBatches[record.batchIndex].alphaMode == AlphaMode::Opaque))
+                    rtTlasInputDirty = true;
                 // Preserve history only for an instance whose pose is
                 // changing. The dirty upload below carries both poses to
                 // every frame-in-flight, so velocity always observes the
@@ -3062,7 +3104,7 @@ void updateRenderableBuffers() {
     // The previous vertex position uses the current height parameters.
     // Discard TAA history when they change until previous material data is available.
     if (displacementChanged)
-        temporalAaPass.reset();
+        view->temporalAaPass.reset();
     uploadPendingRenderableBuffers();
     registry.view<TerrainGrassComponent>([](const Entity, const TerrainGrassComponent& grass) {
         grass.clearDirtyInstances();
@@ -3083,83 +3125,79 @@ void updateCullingUniformBuffer(const uint32_t frame) const {
     // Empty editor scenes intentionally do not allocate culling
     // resources. The render passes already skip zero-object draws,
     // so there is no uniform buffer to update in that case.
-    if (cullingUniformBuffers[frame].handle() == VK_NULL_HANDLE)
+    if (view->cullingUniformBuffers[frame].handle() == VK_NULL_HANDLE)
         return;
     constexpr float hizDepthBias = 0.0025F;
     constexpr float hizAabbExpansion = 0.01F;
     const auto previousHiZFrame = (frame + MAX_FRAMES_IN_FLIGHT - 1U) % MAX_FRAMES_IN_FLIGHT;
-    const auto& hiZBuffer = hiZBuffers[previousHiZFrame];
+    const auto& hiZBuffer = view->hiZBuffers[previousHiZFrame];
     Culling::CullingUniformData data{};
-    if (!cameraController.camera()) {
+    if (!viewCamera()) {
         throw std::runtime_error("Camera must be initialized before culling");
     }
     const glm::mat4 viewProjection =
-        cameraController.camera()->projectionMatrix().native() * cameraController.camera()->viewMatrix().native();
+        viewCamera()->projectionMatrix().native() * viewCamera()->viewMatrix().native();
     std::memcpy(data.viewProjection.data, &viewProjection, sizeof(viewProjection));
-    std::memcpy(data.occlusionViewProjection.data, &hiZViewProjections[previousHiZFrame],
-                sizeof(hiZViewProjections[previousHiZFrame]));
+    std::memcpy(data.occlusionViewProjection.data, &view->hiZViewProjections[previousHiZFrame],
+                sizeof(view->hiZViewProjections[previousHiZFrame]));
     const auto frustumPlanes = extractFrustumPlanes(viewProjection);
     for (std::size_t i = 0; i < frustumPlanes.size(); ++i)
         std::memcpy(&data.frustumPlanes[i], &frustumPlanes[i], sizeof(frustumPlanes[i]));
-    data.cameraPosition = {cameraController.camera()->position().x(), cameraController.camera()->position().y(),
-                           cameraController.camera()->position().z(), 1.0F};
+    data.cameraPosition = {viewCamera()->position().x(), viewCamera()->position().y(),
+                           viewCamera()->position().z(), 1.0F};
     data.objectCount = static_cast<uint32_t>(gpuObjects.size());
     data.maxDrawCount = data.objectCount;
     data.hizMipCount = hiZBuffer.mipCount();
     data.enableOcclusionCulling = canUseHiZOcclusionCulling() ? 1U : 0U;
-    data.viewportWidth = static_cast<float>(swapchain.extent().width);
-    data.viewportHeight = static_cast<float>(swapchain.extent().height);
+    data.viewportWidth = static_cast<float>(viewExtent().width);
+    data.viewportHeight = static_cast<float>(viewExtent().height);
     data.depthBias = hizDepthBias;
     data.aabbExpansion = hizAabbExpansion;
     // Never reject objects using an uninitialized hierarchy.
-    data.cameraCut = hiZValid[previousHiZFrame] ? 0u : 1u;
+    data.cameraCut = view->hiZValid[previousHiZFrame] ? 0u : 1u;
     data.shadowPass = 0;
     data.enableFrustumCulling = optimizationFeatures.gpuCulling ? 1u : 0u;
     data.drawCategory = 0;
     std::ranges::copy(drawBinOffsets[0], data.binOffsets);
-    cullingUniformBuffers[frame].update(&data, sizeof(data));
+    view->cullingUniformBuffers[frame].update(&data, sizeof(data));
     data.drawCategory = 1;
     std::ranges::copy(drawBinOffsets[1], data.binOffsets);
-    foliageCullingUniformBuffers[frame].update(&data, sizeof(data));
+    view->foliageCullingUniformBuffers[frame].update(&data, sizeof(data));
 }
 
 void updateMeshletCullingUniformBuffer(const uint32_t frame) const {
-    if (meshletCullingUniformBuffers[frame].handle() == VK_NULL_HANDLE || !cameraController.camera())
+    if (view->meshletCullingUniformBuffers[frame].handle() == VK_NULL_HANDLE || !viewCamera())
         return;
     Culling::MeshletCullUniforms data{};
     const auto previousHiZFrame = (frame + MAX_FRAMES_IN_FLIGHT - 1U) % MAX_FRAMES_IN_FLIGHT;
     const glm::mat4 viewProjection =
-        cameraController.camera()->projectionMatrix().native() * cameraController.camera()->viewMatrix().native();
+        viewCamera()->projectionMatrix().native() * viewCamera()->viewMatrix().native();
     std::memcpy(data.viewProjection.data, &viewProjection, sizeof(viewProjection));
-    std::memcpy(data.occlusionViewProjection.data, &hiZViewProjections[previousHiZFrame],
-                sizeof(hiZViewProjections[previousHiZFrame]));
+    std::memcpy(data.occlusionViewProjection.data, &view->hiZViewProjections[previousHiZFrame],
+                sizeof(view->hiZViewProjections[previousHiZFrame]));
     const auto planes = extractFrustumPlanes(viewProjection);
     for (std::size_t index = 0; index < planes.size(); ++index)
         std::memcpy(&data.frustumPlanes[index], &planes[index], sizeof(planes[index]));
-    data.cameraX = cameraController.camera()->position().x();
-    data.cameraY = cameraController.camera()->position().y();
-    data.cameraZ = cameraController.camera()->position().z();
+    data.cameraX = viewCamera()->position().x();
+    data.cameraY = viewCamera()->position().y();
+    data.cameraZ = viewCamera()->position().z();
     data.meshletCount = globalMeshletCount;
-    data.viewportWidth = static_cast<float>(swapchain.extent().width);
-    data.viewportHeight = static_cast<float>(swapchain.extent().height);
+    data.viewportWidth = static_cast<float>(viewExtent().width);
+    data.viewportHeight = static_cast<float>(viewExtent().height);
     data.depthBias = 0.0025F;
-    data.hiZMipCount = hiZValid[previousHiZFrame] ? hiZBuffers[previousHiZFrame].mipCount() : 0U;
+    data.hiZMipCount = view->hiZValid[previousHiZFrame] ? view->hiZBuffers[previousHiZFrame].mipCount() : 0U;
     data.enableOcclusionCulling = canUseHiZOcclusionCulling() ? 1U : 0U;
-    data.cameraCut = hiZValid[previousHiZFrame] ? 0U : 1U;
+    data.cameraCut = view->hiZValid[previousHiZFrame] ? 0U : 1U;
     data.lodErrorPixels =
         optimizationFeatures.automaticMeshLod ? std::max(optimizationFeatures.meshLodErrorPixels, 0.0F) : 0.0F;
-    meshletCullingUniformBuffers[frame].update(&data, sizeof(data));
+    view->meshletCullingUniformBuffers[frame].update(&data, sizeof(data));
 }
 
 void updateSceneCullingUniformBuffer(const uint32_t frame) const {
     if (sceneCullingUniformBuffers[frame].handle() == VK_NULL_HANDLE)
         return;
     Culling::CullingUniformData data{};
-    const float aspect = static_cast<float>(sceneViewportTarget.extent().width) /
-                         static_cast<float>(sceneViewportTarget.extent().height);
-    Camera sceneCamera{Degrees{60.0F}, aspect, 0.1F, 1000.0F};
-    sceneCamera.setPosition(cameraController.editorPosition());
-    sceneCamera.setRotation(Degrees{cameraController.editorYaw()}, Degrees{cameraController.editorPitch()});
+    const Camera sceneCamera = secondaryViewCamera();
     const glm::mat4 viewProjection = sceneCamera.projectionMatrix().native() * sceneCamera.viewMatrix().native();
     std::memcpy(data.viewProjection.data, &viewProjection, sizeof(viewProjection));
     std::memcpy(data.occlusionViewProjection.data, &viewProjection, sizeof(viewProjection));
@@ -3199,7 +3237,7 @@ void updateShadowCullingUniformBuffer(const uint32_t frame) const {
     for (std::size_t i = 0; i < frustumPlanes.size(); ++i)
         std::memcpy(&data.frustumPlanes[i], &frustumPlanes[i], sizeof(frustumPlanes[i]));
     const Vec3 shadowCamera =
-        sceneViewportActive ? cameraController.editorPosition() : cameraController.camera()->position();
+        sceneViewportActive ? cameraController.editorPosition() : viewCamera()->position();
     data.cameraPosition = {shadowCamera.x(), shadowCamera.y(), shadowCamera.z(), 1.0F};
     data.objectCount = static_cast<uint32_t>(gpuObjects.size());
     data.maxDrawCount = shadowCullingPasses[frame].maxDrawCount();
@@ -3222,15 +3260,18 @@ void updateShadowCullingUniformBuffer(const uint32_t frame) const {
 
 void createUniformBuffers() {
     // Device-local when possible; see createCullingResources().
-    for (Buffer& buffer : uniformBuffers) {
+    for (Buffer& buffer : view->uniformBuffers) {
         buffer.createHostVisibleDeviceLocal(device, sizeof(UniformBufferObject), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                                             vulkanDevice.allocator());
     }
 }
 
 void createSceneUniformBuffers() {
-    // Scene descriptor sets bind ViewRenderScratchResources::uniformBuffers.
-    // The storage is created once by createUniformBuffers().
+    // The secondary view (Scene View / optical sight) owns its camera uniforms.
+    for (Buffer& buffer : sceneUniformBuffers) {
+        buffer.createHostVisibleDeviceLocal(device, sizeof(UniformBufferObject), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                            vulkanDevice.allocator());
+    }
 }
 
 VkPipeline createComputePipeline(const char* shaderPath, VkPipelineLayout layout) const {

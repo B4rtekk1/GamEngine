@@ -35,6 +35,9 @@
 #include <vector>
 
 namespace Engine {
+namespace Destruction {
+struct SceneAccess;
+}
 class SceneSerializer;
 }
 
@@ -57,6 +60,10 @@ class Application;
 class Scene {
   public:
     Scene();
+    /** Releases destruction bookkeeping kept for this scene. */
+    ~Scene();
+    Scene(const Scene&) = delete;
+    Scene& operator=(const Scene&) = delete;
 
     /** Asset-root-relative equirectangular HDR/EXR used for global IBL. */
     [[nodiscard]] const std::filesystem::path& environmentEquirectangular() const noexcept {
@@ -78,6 +85,13 @@ class Scene {
     }
     void setPostProcess(std::optional<PostProcessSettings> settings) noexcept {
         postProcess_ = settings;
+    }
+    /** Runtime optical sight (see ScopeOverlay). Not saved with the scene. */
+    [[nodiscard]] const ScopeOverlay& scope() const noexcept {
+        return scope_;
+    }
+    void setScope(const ScopeOverlay& scope) noexcept {
+        scope_ = scope;
     }
     /** Screen-space reflections and rain wetness, saved next to the scene file. */
     [[nodiscard]] const std::optional<SurfaceSettings>& surface() const noexcept {
@@ -505,6 +519,40 @@ class Scene {
         return registry_.renderTopologyRevision();
     }
 
+    /** A range of a mesh's vertices rewritten in place (see requestMeshGeometryUpload). */
+    struct MeshGeometryUpload final {
+        Entity entity{NullEntity};
+        std::uint32_t firstVertex{};
+        std::uint32_t vertexCount{};
+    };
+
+    /**
+     * Queues an in-place rewrite of `entity`'s mesh vertices for the renderer.
+     * The vertex count and index buffer must be unchanged (fixed-capacity
+     * geometry such as carved destruction meshes); the renderer uploads only
+     * the given range instead of rebuilding the scene's GPU tables.
+     * Requests for the same entity within a frame merge into one range.
+     */
+    void requestMeshGeometryUpload(const Entity entity, const std::uint32_t firstVertex = 0,
+                                   const std::uint32_t vertexCount = std::numeric_limits<std::uint32_t>::max()) {
+        for (MeshGeometryUpload& pending : pendingMeshGeometryUploads_) {
+            if (pending.entity != entity)
+                continue;
+            const std::uint64_t end =
+                std::max<std::uint64_t>(std::uint64_t{pending.firstVertex} + pending.vertexCount,
+                                        std::uint64_t{firstVertex} + vertexCount);
+            pending.firstVertex = std::min(pending.firstVertex, firstVertex);
+            pending.vertexCount = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(end - pending.firstVertex, std::numeric_limits<std::uint32_t>::max()));
+            return;
+        }
+        pendingMeshGeometryUploads_.push_back({entity, firstVertex, vertexCount});
+    }
+    /** Renderer side: the ranges queued by requestMeshGeometryUpload() since the last call. */
+    [[nodiscard]] std::vector<MeshGeometryUpload> takeMeshGeometryUploads() noexcept {
+        return std::exchange(pendingMeshGeometryUploads_, {});
+    }
+
     [[nodiscard]] std::uint64_t structuralRevision() const noexcept {
         return registry_.structuralRevision();
     }
@@ -615,9 +663,11 @@ class Scene {
     }
 
   private:
+    std::vector<MeshGeometryUpload> pendingMeshGeometryUploads_;
     std::filesystem::path environmentEquirectangular_;
     std::optional<GlobalIlluminationSettings> globalIllumination_;
     std::optional<PostProcessSettings> postProcess_;
+    ScopeOverlay scope_{};
     std::optional<SurfaceSettings> surface_;
     std::optional<FogSettings> fog_;
     friend class ScriptModuleManager;
@@ -629,6 +679,7 @@ class Scene {
     friend class ScriptSystem;
     friend class Physics;
     friend class PhysicsSystem;
+    friend struct Destruction::SceneAccess;
 
     void rebuildObjectHandles();
     void indexObject(GameObject& object) {
@@ -698,7 +749,18 @@ class Scene {
         objectByEntity_.clear();
         entityByObjectId_.clear();
         entityByUuid_.clear();
+        invalidateHierarchyIndex();
+    }
+
+    /**
+     * Drops the parent -> children index. The revision watermarks must be
+     * reset too: a reloaded registry (Play mode snapshot) can reach exactly
+     * the same revisions, which left children() empty after the second Play.
+     */
+    void invalidateHierarchyIndex() const noexcept {
         childrenByParent_.clear();
+        hierarchyComponentRevision_ = std::numeric_limits<std::uint64_t>::max();
+        hierarchyStructuralRevision_ = std::numeric_limits<std::uint64_t>::max();
     }
 
     Registry registry_;

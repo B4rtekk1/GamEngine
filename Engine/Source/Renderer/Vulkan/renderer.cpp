@@ -5,6 +5,7 @@
 #include "Engine/Renderer/Vulkan/SceneGpuResources.h"
 #include "Engine/Renderer/Vulkan/renderer_scene_helpers.h"
 #include "Engine/Renderer/Vulkan/renderer_types.h"
+#include "Engine/Renderer/NeuralScope/NeuralScopePass.h"
 
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
@@ -68,6 +69,7 @@
 #include "Engine/Renderer/Passes/ShadowPass.h"
 #include "Engine/Renderer/Passes/SkyPass.h"
 #include "Engine/Renderer/Passes/SsgiPass.h"
+#include "Engine/Renderer/Passes/RtReflectionPass.h"
 #include "Engine/Renderer/Passes/SsrPass.h"
 #include "Engine/Renderer/Passes/VolumetricFogPass.h"
 #include "Engine/Renderer/Passes/RainOcclusionPass.h"
@@ -174,6 +176,7 @@ struct SceneFrameDataCache final {
     Vec3 primaryCameraPosition;
     float primaryCameraYaw{};
     float primaryCameraPitch{};
+    float primaryCameraRoll{};
     bool hasWind{};
     bool initialized{};
     std::uint64_t transformRevision{};
@@ -212,12 +215,8 @@ class Renderer::State {
   public:
     Assets::AssetManager assetManager{};
     std::filesystem::path projectRoot;
-    ForwardPass forwardPass{};
-    SkyPass skyPass;
     TonemapPass tonemapPass;
-    TemporalAaPass temporalAaPass;
     BloomPass bloomPass;
-    GtaoPass gtaoPass;
     GraphicsPipeline particlePipeline;
     UI::CanvasRenderer canvasRenderer;
 };
@@ -233,12 +232,10 @@ class Renderer::Backend {
                      const SsgiSettings& ssgiSettings, const DdgiSettings& ddgiSettings,
                      const PostProcessSettings& postProcessSettings, const SurfaceSettings& surfaceSettings,
                      const FogSettings& fogSettings,
-                     std::filesystem::path projectRoot, Assets::AssetManager& assetManager, ForwardPass& forwardPass,
-                     SkyPass& skyPass, TonemapPass& tonemapPass, TemporalAaPass& temporalAaPass, BloomPass& bloomPass,
-                     GtaoPass& gtaoPass, GraphicsPipeline& particlePipeline, UI::CanvasRenderer& canvasRenderer,
+                     std::filesystem::path projectRoot, Assets::AssetManager& assetManager,
+                     TonemapPass& tonemapPass, BloomPass& bloomPass, GraphicsPipeline& particlePipeline, UI::CanvasRenderer& canvasRenderer,
                      EditorUiBackend* editorUiBackend)
-        : window(window), forwardPass(forwardPass), particlePipeline(particlePipeline), skyPass(skyPass),
-          tonemapPass(tonemapPass), temporalAaPass(temporalAaPass), bloomPass(bloomPass), gtaoPass(gtaoPass),
+        : window(window), particlePipeline(particlePipeline), tonemapPass(tonemapPass), bloomPass(bloomPass),
           canvasRenderer(canvasRenderer), editorUiBackend(editorUiBackend), projectRoot(std::move(projectRoot)),
           scene(scene), registry(scene.registry()), optimizationFeatures(optimizationFeatures), renderPath(renderPath),
           antialiasingLevel(antialiasingLevel), shadowQuality(shadowQuality),
@@ -335,7 +332,7 @@ class Renderer::Backend {
         append("Frame instances", instanceBuffers[currentFrame]);
         append("Previous transforms", previousTransformBuffers[currentFrame]);
         append("Frame materials", materialBuffers[currentFrame]);
-        const Buffer::MemoryInfo pageTableInfo = shadowPass.pageTableMemoryInfo(currentFrame, vulkanDevice.physical());
+        const Buffer::MemoryInfo pageTableInfo = view->shadowPass.pageTableMemoryInfo(currentFrame, vulkanDevice.physical());
         if (pageTableInfo.bytes != 0) {
             result.push_back({"VSM page table", pageTableInfo.heapIndex,
                               (pageTableInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
@@ -399,8 +396,8 @@ class Renderer::Backend {
         // Scene View temporarily suppresses the Game View TAA resolve.
         // In that case the temporal history has not been written or
         // transitioned yet, so ImGui must keep sampling the HDR target.
-        if (taaResolveActive) {
-            const VkDescriptorSet descriptor = gameViewportTemporalDescriptors[temporalAaPass.nextResolvedIndex()];
+        if (view->taaResolveActive) {
+            const VkDescriptorSet descriptor = gameViewportTemporalDescriptors[view->temporalAaPass.nextResolvedIndex()];
             if (descriptor != VK_NULL_HANDLE) {
                 return descriptor;
             }
@@ -559,6 +556,12 @@ class Renderer::Backend {
         // Retire and rebuild stale batches before drawFrame dereferences
         // their MeshGpuResource identities (loaded panes may release them).
         synchronizeSceneResources(scene);
+        // In-place vertex rewrites (destruction): upload only the vertices
+        // of meshes whose vertex count and indices did not change.
+        for (const Scene::MeshGeometryUpload& upload : scene.takeMeshGeometryUploads()) {
+            if (registry.valid(upload.entity))
+                updateMeshGeometry(upload.entity, upload.firstVertex, upload.vertexCount);
+        }
         drawFrame();
     }
 
@@ -617,10 +620,12 @@ class Renderer::Backend {
             imageBasedLighting.swap(replacement);
             sceneFrameDataCache.initialized = false;
             const auto descriptors = imageBasedLighting.descriptors();
-            shadowPass.updateImageBasedLightingDescriptors(descriptors);
+            // The scope view is rebuilt with the new maps on next use.
+            destroyScopeView();
+            view->shadowPass.updateImageBasedLightingDescriptors(descriptors);
             sceneDescriptorPass.updateImageBasedLightingDescriptors(descriptors);
             const auto environment = imageBasedLighting.environmentDescriptor();
-            skyPass.setEnvironment(environment);
+            view->skyPass.setEnvironment(environment);
             sceneSkyPass.setEnvironment(environment);
             environmentEquirectangularPath = path;
             builtIblKey = iblBuildKey(path, runtimeRoot / "Library");
@@ -665,7 +670,7 @@ class Renderer::Backend {
         vkDeviceWaitIdle(device);
         try {
             tonemapPass.destroy();
-            temporalAaPass.destroy();
+            view->temporalAaPass.destroy();
             bloomPass.destroy();
             destroyVelocityResources();
             if (hdrFramebuffer != VK_NULL_HANDLE) {
@@ -685,13 +690,14 @@ class Renderer::Backend {
                 vkDestroyPipelineLayout(device, particleComputePipelineLayout, nullptr);
                 particleComputePipelineLayout = VK_NULL_HANDLE;
             }
-            skyPass.destroy();
+            view->skyPass.destroy();
             sceneSkyPass.destroy();
             destroySceneViewportForwardPass();
-            forwardPass.destroy();
+            view->forwardPass.destroy();
             // Its resolve layout embeds shadowPass's set layout.
-            visibilityBuffer.destroy();
-            shadowPass.destroy();
+            view->visibilityBuffer.destroy();
+            view->rtReflectionPass.destroyPipeline();
+            view->shadowPass.destroy();
             sceneDescriptorPass.destroy();
             destroyCullingResources();
 
@@ -724,7 +730,7 @@ class Renderer::Backend {
     // Rebuild only registry-derived GPU data. The instance, device,
     // swapchain and ImGui backend survive ordinary editor scene changes.
     void addWaterInteraction(const Vec3& worldPosition, const float radius, const float strength) {
-        virtualWaterRenderer.queueInteraction(worldPosition, radius, strength);
+        view->virtualWaterRenderer.queueInteraction(worldPosition, radius, strength);
     }
 
     void reloadSceneResources(const Scene& updatedScene) {
@@ -744,7 +750,7 @@ class Renderer::Backend {
 
         destroyCullingResources();
         tonemapPass.destroy();
-        temporalAaPass.destroy();
+        view->temporalAaPass.destroy();
         bloomPass.destroy();
         destroyVelocityResources();
         if (hdrFramebuffer != VK_NULL_HANDLE) {
@@ -762,24 +768,25 @@ class Renderer::Backend {
         destroySceneViewportResources();
         particlePipeline.destroy();
         sceneParticlePipeline.destroy();
-        skyPass.destroy();
+        view->skyPass.destroy();
         sceneSkyPass.destroy();
-        forwardPass.destroy();
-        virtualWaterRenderer.destroy();
-        lightingForwardPass.destroy();
-        waterPass.destroy();
-        glassPass.destroy();
+        view->forwardPass.destroy();
+        view->virtualWaterRenderer.destroy();
+        view->lightingForwardPass.destroy();
+        view->waterPass.destroy();
+        view->glassPass.destroy();
         // These passes retain descriptors for the frame UBO and VSM page
         // table. A scene reload replaces both buffers even at the same extent.
-        rtContactShadowPass.destroy();
-        localLightShadowPass.destroy();
-        tileLightCulling.destroy();
-        deferredLocalLighting.destroy();
+        view->rtContactShadowPass.destroy();
+        view->localLightShadowPass.destroy();
+        view->tileLightCulling.destroy();
+        view->deferredLocalLighting.destroy();
         // The resolve pipeline layout embeds shadowPass's set layout; the
         // frame recreates the visibility buffer lazily against the new one.
-        visibilityBuffer.destroy();
-        directionalVisibilityPass.destroy();
-        shadowPass.destroy();
+        view->visibilityBuffer.destroy();
+        view->rtReflectionPass.destroyPipeline();
+        view->directionalVisibilityPass.destroy();
+        view->shadowPass.destroy();
         sceneDescriptorPass.destroy();
         // The Geometry Heap, the meshlet heaps and the material textures
         // are keyed by mesh resource identity, not by the registry. A
@@ -804,16 +811,16 @@ class Renderer::Backend {
         for (Buffer& buffer : gpuSceneMaterialBuffers) {
             buffer.destroy();
         }
-        for (Buffer& buffer : visibleInstanceBuffers) {
+        for (Buffer& buffer : view->visibleInstanceBuffers) {
             buffer.destroy();
         }
-        for (Buffer& buffer : visibleInstanceCountBuffers) {
+        for (Buffer& buffer : view->visibleInstanceCountBuffers) {
             buffer.destroy();
         }
-        for (Buffer& buffer : meshletCullDispatchBuffers) {
+        for (Buffer& buffer : view->meshletCullDispatchBuffers) {
             buffer.destroy();
         }
-        for (Buffer& buffer : uniformBuffers) {
+        for (Buffer& buffer : view->uniformBuffers) {
             buffer.destroy();
         }
         // Keyed by mesh pointer, which a reload may change; rebuilt by
@@ -838,7 +845,7 @@ class Renderer::Backend {
         lastMeshRendererRevision = std::numeric_limits<std::uint64_t>::max();
         lastTerrainGrassRevision = std::numeric_limits<std::uint64_t>::max();
         lastParentRevision = std::numeric_limits<std::uint64_t>::max();
-        hiZValid.fill(false);
+        view->hiZValid.fill(false);
 
         // SceneSerializer replaces the Registry at the same address. Its
         // revision numbers can match the previous Registry by coincidence.
@@ -933,6 +940,12 @@ class Renderer::Backend {
             updatedSmokeEmitterRevision == lastSmokeEmitterRevision) {
             return;
         }
+        // Spawned, destroyed and re-meshed objects: per-entity deltas, no
+        // table rebuild and no wait for the frames in flight.
+        if (synchronizeSceneIncrementally()) {
+            lastRenderTopologyRevision = updatedTopologyRevision;
+            return;
+        }
         sceneViewportNeedsRender = true;
         // Retire the previous scene generation before changing shared
         // descriptor bindings and scene tables.  This is fence/timeline
@@ -971,7 +984,7 @@ class Renderer::Backend {
         lastMeshRendererRevision = std::numeric_limits<std::uint64_t>::max();
         lastTerrainGrassRevision = std::numeric_limits<std::uint64_t>::max();
         lastParentRevision = std::numeric_limits<std::uint64_t>::max();
-        hiZValid.fill(false);
+        view->hiZValid.fill(false);
 
         createMaterialTextures();
         createMeshBuffers();
@@ -993,6 +1006,23 @@ class Renderer::Backend {
         }
         createShadowPass();
         createSceneDescriptorPass();
+        if (scopeView || scopeInputView) {
+            // Reused culling lists keep the scope views' capacities too: rebind
+            // their scene sets and slot offsets. Water rebuilds them on next use.
+            if (!Water::WaterRenderWorld::capture(registry, sceneGpu).empty()) {
+                destroyScopeView();
+            } else {
+                for (RenderView* scope : {scopeView.get(), scopeInputView.get()}) {
+                    if (scope == nullptr)
+                        continue;
+                    view = scope;
+                    if (meshletBinBudget != 0)
+                        uploadMeshletBinOffsets();
+                    createShadowPass();
+                    view = &mainView;
+                }
+            }
+        }
         {
             std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> virtualInstances{};
             std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> virtualCulling{};
@@ -1000,21 +1030,21 @@ class Renderer::Backend {
             std::array<VkDescriptorImageInfo, MAX_FRAMES_IN_FLIGHT> virtualHiZ{};
             for (std::size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
                 virtualInstances[i] = instanceBuffers[i].handle();
-                virtualCulling[i] = cullingUniformBuffers[i].handle();
+                virtualCulling[i] = view->cullingUniformBuffers[i].handle();
                 sceneVirtualCulling[i] = sceneCullingUniformBuffers[i].handle();
                 const auto previousHiZFrame = (i + MAX_FRAMES_IN_FLIGHT - 1U) % MAX_FRAMES_IN_FLIGHT;
-                virtualHiZ[i] = {hiZBuffers[previousHiZFrame].sampler(), hiZBuffers[previousHiZFrame].fullView(),
+                virtualHiZ[i] = {view->hiZBuffers[previousHiZFrame].sampler(), view->hiZBuffers[previousHiZFrame].fullView(),
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 // Match initial water resource creation: with occlusion
                 // culling disabled there is no Hi-Z image to bind.
                 if (virtualHiZ[i].imageView == VK_NULL_HANDLE) {
-                    const DepthBuffer& sampledDepth = msaa.enabled() ? hiZDepthBuffer : depthBuffer;
+                    const DepthBuffer& sampledDepth = msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer;
                     virtualHiZ[i] = {sampledDepth.sampler(), sampledDepth.imageView(),
                                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
                 }
             }
             const Water::WaterRenderWorld waterWorld = Water::WaterRenderWorld::capture(registry, sceneGpu);
-            const VkExtent2D waterExtent = virtualWaterRenderer.extent();
+            const VkExtent2D waterExtent = view->virtualWaterRenderer.extent();
             const VkExtent2D fullExtent = swapchain.extent();
             if (!waterWorld.empty() &&
                 (waterExtent.width != fullExtent.width || waterExtent.height != fullExtent.height)) {
@@ -1023,13 +1053,13 @@ class Renderer::Backend {
                 // an explicit idle covers the async queues too.
                 waitIdle();
                 createVirtualWaterResources();
-                temporalAaPass.updateWaterInputs(
-                    virtualWaterRenderer.velocityView(), virtualWaterRenderer.velocitySampler(),
-                    virtualWaterRenderer.metaView(), virtualWaterRenderer.metaSampler(),
-                    virtualWaterRenderer.surfaceView(), virtualWaterRenderer.surfaceSampler());
+                view->temporalAaPass.updateWaterInputs(
+                    view->virtualWaterRenderer.velocityView(), view->virtualWaterRenderer.velocitySampler(),
+                    view->virtualWaterRenderer.metaView(), view->virtualWaterRenderer.metaSampler(),
+                    view->virtualWaterRenderer.surfaceView(), view->virtualWaterRenderer.surfaceSampler());
             } else {
-                virtualWaterRenderer.updateFrameBindings(virtualInstances, virtualCulling, virtualHiZ);
-                virtualWaterRenderer.rebuild(waterWorld);
+                view->virtualWaterRenderer.updateFrameBindings(virtualInstances, virtualCulling, virtualHiZ);
+                view->virtualWaterRenderer.rebuild(waterWorld);
             }
             // Scene View Virtual Water is intentionally not rebuilt here:
             // topology changes must not enter the still-fragile editor
@@ -1037,6 +1067,7 @@ class Renderer::Backend {
             // Its dedicated view resources are rebuilt by the Scene View
             // initialization/update path instead.
         }
+        captureRenderTopologyBaseline();
         lastRenderTopologyRevision = updatedTopologyRevision;
         lastParticleEmitterRevision = updatedParticleEmitterRevision;
         lastSmokeEmitterRevision = updatedSmokeEmitterRevision;
@@ -1144,13 +1175,31 @@ class Renderer::Backend {
         lastRenderTopologyRevision = registry.renderTopologyRevision();
         lastParticleEmitterRevision = registry.componentRevision<ParticleEmitterComponent>();
         lastSmokeEmitterRevision = registry.componentRevision<SmokeEmitterComponent>();
-        hiZValid.fill(false);
-        // Vertex edits can change every depth sample inside the previous
-        // and current bounds. They are interactive and infrequent, so a
-        // full shadow refresh is preferable to retaining stale terrain.
+        view->hiZValid.fill(false);
         if (changedBatch.castShadow) {
-            shadowPass.invalidateCache();
-            sceneDescriptorPass.invalidateCache();
+            if (vertexCount < sourceMesh->vertexCount() / 2U) {
+                // A local edit (destruction): only the shadow pages over the
+                // rewritten range are stale. Removed geometry lies in the
+                // same neighbourhood, so pad the box a little.
+                glm::vec3 low{std::numeric_limits<float>::max()};
+                glm::vec3 high{std::numeric_limits<float>::lowest()};
+                for (std::uint32_t index = 0; index < vertexCount; ++index) {
+                    const glm::vec3 p = sourceMesh->vertices[firstVertex + index].position.native();
+                    low = glm::min(low, p);
+                    high = glm::max(high, p);
+                }
+                AABB changed = AABB{Vec3{low}, Vec3{high}}.transformed(registry.get<Transform>(entity).worldMatrix().native());
+                changed.min -= Vec3{0.1F, 0.1F, 0.1F};
+                changed.max += Vec3{0.1F, 0.1F, 0.1F};
+                pendingRemovedShadowBounds.push_back(changed);
+                sceneViewportNeedsRender = true;
+            } else {
+                // Vertex edits can change every depth sample inside the previous
+                // and current bounds. They are interactive and infrequent, so a
+                // full shadow refresh is preferable to retaining stale terrain.
+                view->shadowPass.invalidateCache();
+                sceneDescriptorPass.invalidateCache();
+            }
         }
     }
 
@@ -1158,6 +1207,7 @@ class Renderer::Backend {
 #include "renderer_backend_resources.inl"
 #include "renderer_backend_frame.inl"
 #include "renderer_backend_cleanup.inl"
+#include "renderer_backend_topology.inl"
 };
 
 #include "renderer_api.inl"

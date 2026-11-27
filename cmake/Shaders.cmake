@@ -43,7 +43,7 @@ function(gameengine_add_engine_shaders)
     set(shader_entries
         Culling/gpu_culling.slang Culling/gpu_instance_culling.slang Culling/meshlet_culling.slang Culling/meshlet_build_dispatch.slang Culling/meshlet_build_indirect.slang Culling/meshlet_build_indexed.slang Culling/meshlet_build_mesh_draws.slang Culling/meshlet_build_mesh_commands.slang Culling/shadow_meshlet_culling.slang Culling/shadow_meshlet_build_indirect.slang Culling/shadow_meshlet_refine.slang Culling/shadow_meshlet_build_mesh_commands.slang Culling/hiz_initialize.slang Culling/hiz_reduce.slang Glass/glass_depth_reduce.slang Glass/glass_depth_seed.slang Glass/glass_depth_downsample.slang Glass/glass_snapshot_downsample.slang Glass/glass_inputs_gate.slang Culling/clustered_light_culling.slang
         Grass/grass_generate.slang Grass/grass_cull.slang Grass/grass_packed_cull.slang Grass/grass_cluster_cull.slang Grass/grass_shadow_page_cull.slang Grass/grass_packed_bin.slang Grass/grass_packed_prefix.slang Grass/grass_packed_scatter.slang Grass/grass_packed_finalize.slang Grass/grass_classify.slang Grass/grass_build_dispatch.slang Grass/grass_forward.slang Grass/grass_shadow.slang Grass/grass_velocity.slang Grass/grass_build_indirect.slang Grass/grass_finalize_indirect.slang Grass/grass_prefix_sum.slang Grass/grass_scatter_instances.slang
-        Environment/skybox.slang Weather/rain.slang Weather/rain_occlusion.slang Forward/forward_pbr.slang Forward/depth_velocity.slang Particles/particle_billboard.slang Particles/particle_simulation.slang Water/water_page_cull.slang Water/water_depth_init.slang Water/water_page_build_indirect.slang Water/water_sssr_depth_init.slang Water/water_sssr_depth_reduce.slang Water/water_state_allocate.slang Water/water_state_update.slang Water/water_far_ocean_prepass.slang Water/water_authored_prepass.slang Water/water_virtual_prepass.slang Water/water_tile_classify.slang Water/water_tile_build_dispatch.slang Water/water_virtual_shade.slang Water/water_virtual_composite.slang PostProcess/aces_tonemap.slang PostProcess/bloom_downsample.slang PostProcess/bloom_upsample.slang PostProcess/gtao_prefilter_depth.slang PostProcess/gtao_denoise.slang PostProcess/gtao_upsample_compute.slang PostProcess/gtao_denoise_upsample.slang PostProcess/ssgi_capture.slang PostProcess/ssgi_prepare.slang PostProcess/ssgi_trace.slang PostProcess/ssgi_temporal.slang PostProcess/ssgi_resolve.slang PostProcess/fog_integrate.slang PostProcess/fog_apply.slang RayTracing/cluster_prepare.slang RayTracing/cluster_displace.slang RayTracing/ptlas_patch_instances.slang GI/ddgi_probe_select.slang GI/ddgi_probe_blend.slang PostProcess/temporal_aa.slang PostProcess/temporal_velocity.slang PostProcess/auto_exposure.slang Samples/basic_pbr.slang Shadow/shadow_map.slang Shadow/shadow_opaque.slang Shadow/vsm_page_marking.slang Shadow/vsm_page_compact.slang Shadow/rt_contact_shadow.slang Shadow/local_light_shadow.slang Shadow/local_light_shadow_denoise.slang Culling/tile_light_culling.slang Lighting/deferred_local_lights.slang Lighting/megalights_shade.slang Lighting/megalights_temporal.slang UI/canvas.slang)
+        Environment/skybox.slang Weather/rain.slang Weather/rain_occlusion.slang Forward/forward_pbr.slang Forward/depth_velocity.slang Forward/view_mask.slang Particles/particle_billboard.slang Particles/particle_simulation.slang Water/water_page_cull.slang Water/water_depth_init.slang Water/water_page_build_indirect.slang Water/water_sssr_depth_init.slang Water/water_sssr_depth_reduce.slang Water/water_state_allocate.slang Water/water_state_update.slang Water/water_far_ocean_prepass.slang Water/water_authored_prepass.slang Water/water_virtual_prepass.slang Water/water_tile_classify.slang Water/water_tile_build_dispatch.slang Water/water_virtual_shade.slang Water/water_virtual_composite.slang PostProcess/aces_tonemap.slang PostProcess/bloom_downsample.slang PostProcess/bloom_upsample.slang PostProcess/gtao_prefilter_depth.slang PostProcess/gtao_denoise.slang PostProcess/gtao_upsample_compute.slang PostProcess/gtao_denoise_upsample.slang PostProcess/ssgi_capture.slang PostProcess/ssgi_prepare.slang PostProcess/ssgi_trace.slang PostProcess/ssgi_temporal.slang PostProcess/ssgi_resolve.slang PostProcess/fog_integrate.slang PostProcess/fog_apply.slang RayTracing/cluster_prepare.slang RayTracing/cluster_displace.slang RayTracing/ptlas_patch_instances.slang GI/ddgi_probe_select.slang GI/ddgi_probe_blend.slang PostProcess/temporal_aa.slang PostProcess/temporal_velocity.slang PostProcess/auto_exposure.slang Samples/basic_pbr.slang Shadow/shadow_map.slang Shadow/shadow_opaque.slang Shadow/vsm_page_marking.slang Shadow/vsm_page_compact.slang Shadow/rt_contact_shadow.slang Shadow/local_light_shadow.slang Shadow/local_light_shadow_denoise.slang Culling/tile_light_culling.slang Lighting/deferred_local_lights.slang Lighting/megalights_shade.slang Lighting/megalights_temporal.slang UI/canvas.slang)
     set(shader_outputs)
     foreach(shader_entry IN LISTS shader_entries)
         set(shader_source "${ENGINE_SHADER_SOURCE_DIR}/${shader_entry}")
@@ -93,6 +93,44 @@ function(gameengine_add_engine_shaders)
         PROFILE spirv_1_6
         DEFINES LOCAL_SHADOW_RAYGEN=1
         COMMENT "Compiling local light shadow ray tracing pipeline")
+    # Neural scope reconstruction: one variant per network tier (hidden width,
+    # hidden layers) for cooperative vectors and for the scalar fallback, plus
+    # a network-free upsample. Must match NetConfig.TIERS in
+    # Tools/NeuralScope/neural_scope/config.py. Storage buffers used by
+    # OpCooperativeVectorMatrixMulAddNV need SPIR-V 1.3+ (StorageBuffer class).
+    set(neural_scope_source "${ENGINE_SHADER_SOURCE_DIR}/PostProcess/neural_scope_reconstruct.slang")
+    foreach(neural_scope_tier IN ITEMS 16_2 32_2 64_2 64_3)
+        string(REPLACE "_" ";" neural_scope_dims "${neural_scope_tier}")
+        list(GET neural_scope_dims 0 neural_scope_hidden)
+        list(GET neural_scope_dims 1 neural_scope_layers)
+        set(neural_scope_name "neural_scope_h${neural_scope_hidden}_l${neural_scope_layers}")
+        gameengine_compile_shader(SOURCE "${neural_scope_source}" OUTPUT "${SHADER_OUT_DIR}/${neural_scope_name}_coopvec.spv"
+            PROFILE spirv_1_6
+            DEFINES NS_HIDDEN=${neural_scope_hidden} NS_HIDDEN_LAYERS=${neural_scope_layers} NS_USE_COOPVEC=1
+            EXTRA_ARGS -capability spvCooperativeVectorNV
+            COMMENT "Compiling neural scope ${neural_scope_name} (cooperative vectors)")
+        gameengine_compile_shader(SOURCE "${neural_scope_source}" OUTPUT "${SHADER_OUT_DIR}/${neural_scope_name}_scalar.spv"
+            PROFILE spirv_1_6
+            DEFINES NS_HIDDEN=${neural_scope_hidden} NS_HIDDEN_LAYERS=${neural_scope_layers} NS_USE_COOPVEC=0
+            COMMENT "Compiling neural scope ${neural_scope_name} (scalar fallback)")
+    endforeach()
+    # Trained weights (Tools/NeuralScope/export_weights.py) ship beside the
+    # shaders, so every runtime/test copy of the shader directory carries them.
+    foreach(neural_scope_tier_name IN ITEMS low medium high ultra)
+        set(neural_scope_weights "${PROJECT_SOURCE_DIR}/Engine/Assets/NeuralScope/neural_scope_${neural_scope_tier_name}.nsw")
+        if(EXISTS "${neural_scope_weights}")
+            set(neural_scope_weights_output "${SHADER_OUT_DIR}/neural_scope_${neural_scope_tier_name}.nsw")
+            add_custom_command(OUTPUT "${neural_scope_weights_output}"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${neural_scope_weights}" "${neural_scope_weights_output}"
+                DEPENDS "${neural_scope_weights}"
+                COMMENT "Copying neural scope weights (${neural_scope_tier_name})" VERBATIM)
+            list(APPEND shader_outputs "${neural_scope_weights_output}")
+        endif()
+    endforeach()
+    gameengine_compile_shader(SOURCE "${neural_scope_source}" OUTPUT "${SHADER_OUT_DIR}/neural_scope_passthrough.spv"
+        PROFILE spirv_1_6
+        DEFINES NS_NETWORK=0
+        COMMENT "Compiling neural scope network-free upsample")
     set(gtao_main_source "${ENGINE_SHADER_SOURCE_DIR}/PostProcess/gtao_main.slang")
     foreach(gtao_variant IN ITEMS low medium high ultra performance_half balanced_half)
         if(gtao_variant STREQUAL "low")
@@ -342,6 +380,9 @@ function(gameengine_add_engine_shaders)
     gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Forward/visibility_ssr.slang"
         OUTPUT "${SHADER_OUT_DIR}/visibility_ssr.spv"
         COMMENT "Compiling visibility-buffer screen-space reflection shader")
+    gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Forward/rt_reflections.slang"
+        OUTPUT "${SHADER_OUT_DIR}/rt_reflections.spv"
+        COMMENT "Compiling hybrid ray-traced reflection shader")
     gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Forward/visibility_ripples.slang"
         OUTPUT "${SHADER_OUT_DIR}/visibility_ripples.spv"
         COMMENT "Compiling visibility-buffer raindrop ripple prepass")

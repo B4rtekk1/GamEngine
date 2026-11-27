@@ -55,6 +55,13 @@ struct RampCollider {
  */
 struct MeshCollider {
     std::shared_ptr<const Mesh> mesh;
+    /**
+     * Collide as convex shapes (the mesh's convexCollisionParts, else its
+     * hull) even on a static body, instead of as a triangle mesh. A body
+     * that later turns dynamic or static again reuses the same cooked shapes.
+     * Runtime only; not saved with the scene.
+     */
+    bool convex = false;
 };
 
 /**

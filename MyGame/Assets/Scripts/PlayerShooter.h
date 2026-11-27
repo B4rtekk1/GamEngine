@@ -1,7 +1,6 @@
 #pragma once
 
-#include <Engine/Scripting/Script.h>
-#include <Engine/Scripting/ScriptAttributes.h>
+#include <Engine/Scripting/Gameplay.h>
 
 /** Attach to a GameObject or camera; shots follow the primary game camera. */
 class PlayerShooter final : public Engine::Script {
@@ -15,5 +14,7 @@ class PlayerShooter final : public Engine::Script {
     float FireRate = 5.0F;
 
   private:
-    float cooldown_{};
+    void fire();
+
+    bool canFire_{true};
 };

@@ -1,6 +1,7 @@
 #include "Engine/Core/Profiler.h"
 #include "Engine/Core/TaskScheduler.h"
 #include "Engine/Core/Transform.h"
+#include "Engine/ECS/Components/CharacterControllerComponent.h"
 #include "Engine/ECS/Components/ColliderComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
 #include "Engine/ECS/Components/RigidbodyRuntime.h"
@@ -304,6 +305,99 @@ bool nonZero(const Vec3& value) noexcept {
     return value.x() != 0.0F || value.y() != 0.0F || value.z() != 0.0F;
 }
 
+/** Entities with a character controller get a PhysX CCT instead of a rigid actor. */
+bool needsRigidActor(const Registry& owner, const Entity entity) {
+    return (owner.has<ColliderComponent>(entity) || owner.has<RigidbodyComponent>(entity)) &&
+           !owner.has<CharacterControllerComponent>(entity);
+}
+
+physx::PxExtendedVec3 toExtended(const Vec3& value) noexcept {
+    return {value.x(), value.y(), value.z()};
+}
+
+Vec3 fromExtended(const physx::PxExtendedVec3& value) noexcept {
+    return {static_cast<float>(value.x), static_cast<float>(value.y), static_cast<float>(value.z)};
+}
+
+/** Clamps authored capsule settings into a range PhysX accepts. */
+CharacterControllerComponent sanitizeCharacter(CharacterControllerComponent config) noexcept {
+    constexpr float MinimumRadius = 0.05F;
+    constexpr float MinimumCylinder = 0.01F;
+    config.radius = std::max(config.radius, MinimumRadius);
+    config.height = std::max(config.height, 2.0F * config.radius + MinimumCylinder);
+    config.crouchHeight = std::clamp(config.crouchHeight, 2.0F * config.radius + MinimumCylinder, config.height);
+    config.skinWidth = std::clamp(config.skinWidth, 0.001F, config.radius * 0.5F);
+    config.stepOffset = std::clamp(config.stepOffset, 0.0F, config.crouchHeight * 0.5F);
+    config.slopeLimit = std::clamp(config.slopeLimit, 0.0F, 89.0F);
+    config.pushForce = std::max(config.pushForce, 0.0F);
+    return config;
+}
+
+/** PhysX capsule height excludes both hemispheres. */
+float cylinderHeight(const float totalHeight, const float radius) noexcept {
+    return std::max(totalHeight - 2.0F * radius, 0.01F);
+}
+
+/** Character controllers walk through trigger volumes and skip one ignored actor. */
+class CharacterQueryFilter final : public physx::PxQueryFilterCallback {
+  public:
+    const physx::PxRigidActor* ignored{};
+
+    physx::PxQueryHitType::Enum preFilter(const physx::PxFilterData&, const physx::PxShape* shape,
+                                          const physx::PxRigidActor* actor, physx::PxHitFlags&) override {
+        if (actor == ignored || shape == nullptr ||
+            shape->getFlags().isSet(physx::PxShapeFlag::eTRIGGER_SHAPE))
+            return physx::PxQueryHitType::eNONE;
+        return physx::PxQueryHitType::eBLOCK;
+    }
+    physx::PxQueryHitType::Enum postFilter(const physx::PxFilterData&, const physx::PxQueryHit&,
+                                           const physx::PxShape*, const physx::PxRigidActor*) override {
+        return physx::PxQueryHitType::eBLOCK;
+    }
+};
+
+/** Pushes dynamic bodies a character walks into and records the ground normal. */
+class CharacterHitReport final : public physx::PxUserControllerHitReport {
+  public:
+    float pushForce{};
+    float deltaTime{};
+    // Most upward-facing surface touched during the current step.
+    physx::PxVec3 groundNormal{0.0F, 1.0F, 0.0F};
+    bool touchedGround{};
+
+    void beginStep(const float force, const float stepTime) noexcept {
+        pushForce = force;
+        deltaTime = stepTime;
+        groundNormal = {0.0F, 1.0F, 0.0F};
+        touchedGround = false;
+    }
+
+    void onShapeHit(const physx::PxControllerShapeHit& hit) override {
+        if (hit.worldNormal.y > 0.0F && (!touchedGround || hit.worldNormal.y > groundNormal.y)) {
+            groundNormal = hit.worldNormal;
+            touchedGround = true;
+        }
+        if (pushForce <= 0.0F || hit.actor == nullptr)
+            return;
+        auto* body = hit.actor->is<physx::PxRigidDynamic>();
+        if (body == nullptr || body->getRigidBodyFlags().isSet(physx::PxRigidBodyFlag::eKINEMATIC))
+            return;
+        // Standing on a crate must not shove it sideways.
+        if (hit.dir.y < -0.5F)
+            return;
+        physx::PxVec3 direction{hit.dir.x, 0.0F, hit.dir.z};
+        if (direction.magnitudeSquared() < 1.0e-6F)
+            return;
+        direction.normalize();
+        const physx::PxVec3 point{static_cast<float>(hit.worldPos.x), static_cast<float>(hit.worldPos.y),
+                                  static_cast<float>(hit.worldPos.z)};
+        physx::PxRigidBodyExt::addForceAtPos(*body, direction * (pushForce * deltaTime), point,
+                                             physx::PxForceMode::eIMPULSE);
+    }
+    void onControllerHit(const physx::PxControllersHit&) override {}
+    void onObstacleHit(const physx::PxControllerObstacleHit&) override {}
+};
+
 physx::PxFilterFlags simulationFilter(physx::PxFilterObjectAttributes attributes0, physx::PxFilterData filter0,
                                       physx::PxFilterObjectAttributes attributes1, physx::PxFilterData filter1,
                                       physx::PxPairFlags& pairFlags, const void* constantBlock,
@@ -392,6 +486,34 @@ struct PhysXContext final {
     return shared;
 }
 
+std::shared_ptr<const std::vector<std::uint8_t>> PhysicsSystem::cookConvexHull(const Mesh& mesh) {
+    using namespace physx;
+    if (mesh.vertices.size() < 4)
+        return nullptr;
+    // Keeps the foundation alive while cooking; cooking itself is stateless.
+    const std::shared_ptr<PhysXContext> context = processPhysXContext();
+    PxTolerancesScale scale;
+    scale.length = 1.0F;
+    scale.speed = 9.81F; // NOLINT g=9.81
+    PxCookingParams parameters{scale};
+    parameters.meshPreprocessParams |= PxMeshPreprocessingFlag::eWELD_VERTICES;
+    parameters.meshWeldTolerance = 1.0e-4F; // NOLINT
+    std::vector<PxVec3> points;
+    points.reserve(mesh.vertices.size());
+    for (const Vertex& vertex : mesh.vertices)
+        points.emplace_back(vertex.position.x(), vertex.position.y(), vertex.position.z());
+    PxConvexMeshDesc description;
+    description.points.count = static_cast<PxU32>(points.size());
+    description.points.stride = sizeof(PxVec3);
+    description.points.data = points.data();
+    description.flags = PxConvexFlag::eCOMPUTE_CONVEX;
+    description.vertexLimit = 255; // NOLINT uint8_t
+    PxDefaultMemoryOutputStream output;
+    if (!PxCookConvexMesh(parameters, description, output))
+        return nullptr;
+    return std::make_shared<const std::vector<std::uint8_t>>(output.getData(), output.getData() + output.getSize());
+}
+
 struct PhysicsSystem::BroadPhaseCache final {
     mutable PhysicsDiagnostics diagnostics;
     struct ActorRecord final {
@@ -458,6 +580,25 @@ struct PhysicsSystem::BroadPhaseCache final {
     std::unordered_map<CookedMeshKey, physx::PxTriangleMesh*, CookedMeshKeyHash> triangleMeshes;
     std::unordered_map<CookedMeshKey, std::weak_ptr<const Mesh>, CookedMeshKeyHash> meshSources;
 
+    struct ControllerRecord final {
+        physx::PxController* controller{};
+        CharacterControllerComponent config{};
+        float verticalSpeed{};
+        float airTime{};
+        bool grounded{};
+        bool crouched{};
+        // Foot positions around the latest fixed step, for render interpolation.
+        Vec3 previousFoot;
+        Vec3 currentFoot;
+        // Last foot position written into Transform; any other value is a teleport.
+        Vec3 presentedFoot;
+    };
+    physx::PxControllerManager* controllerManager{};
+    physx::PxMaterial* controllerMaterial{};
+    std::unordered_map<Entity, ControllerRecord> controllers;
+    CharacterHitReport characterHits;
+    CharacterQueryFilter characterFilter;
+
     BroadPhaseCache() {
         using namespace physx;
         PxTolerancesScale scale;
@@ -507,6 +648,15 @@ struct PhysicsSystem::BroadPhaseCache final {
         if (simulationPending && physicsScene != nullptr)
             physicsScene->fetchResults(true);
         simulationPending = false;
+        releaseControllers();
+        if (controllerManager != nullptr) {
+            controllerManager->release();
+            controllerManager = nullptr;
+        }
+        if (controllerMaterial != nullptr) {
+            controllerMaterial->release();
+            controllerMaterial = nullptr;
+        }
         releaseActors();
         releaseCookedMeshes();
         if (physicsScene != nullptr) {
@@ -524,6 +674,14 @@ struct PhysicsSystem::BroadPhaseCache final {
             }
         }
         actors.clear();
+    }
+
+    void releaseControllers() noexcept {
+        for (auto& record : controllers | std::views::values) {
+            if (record.controller != nullptr)
+                record.controller->release();
+        }
+        controllers.clear();
     }
 
     void releaseCookedMeshes() noexcept {
@@ -627,6 +785,21 @@ struct PhysicsSystem::BroadPhaseCache final {
         const CookedMeshKey key{.mesh = &mesh, .revision = mesh.geometryRevision, .scale = scale};
         if (const auto existing = convexMeshes.find(key); existing != convexMeshes.end()) {
             return existing->second;
+        }
+        // Unit scale within float noise: a moving body's scale is decomposed
+        // from its world matrix and comes back as 0.99999994 and the like.
+        const auto unit = [](const float value) { return std::abs(value - 1.0F) < 1.0e-4F; };
+        if (mesh.cookedConvex && !mesh.cookedConvex->empty() && unit(scale.x()) && unit(scale.y()) &&
+            unit(scale.z())) {
+            // Cooked on a worker: only the load happens here.
+            physx::PxDefaultMemoryInputData input{const_cast<physx::PxU8*>(mesh.cookedConvex->data()),
+                                                  static_cast<physx::PxU32>(mesh.cookedConvex->size())};
+            if (physx::PxConvexMesh* loaded = context->physics->createConvexMesh(input); loaded != nullptr) {
+                ++diagnostics.precookedConvexLoads;
+                convexMeshes.emplace(key, loaded);
+                meshSources[key] = source;
+                return loaded;
+            }
         }
         std::vector<physx::PxVec3> points;
         points.reserve(mesh.vertices.size());
@@ -732,7 +905,7 @@ struct PhysicsSystem::BroadPhaseCache final {
                     if (shape.mesh == nullptr || shape.mesh->vertices.empty()) {
                         return false;
                     }
-                    if (dynamic) {
+                    if (dynamic || shape.convex) {
                         if (!shape.mesh->convexCollisionParts.empty()) {
                             bool success = true;
                             for (const auto& part : shape.mesh->convexCollisionParts) {
@@ -850,10 +1023,11 @@ struct PhysicsSystem::BroadPhaseCache final {
     }
 
     void rebuild(Registry& owner) {
+        releaseControllers();
         releaseActors();
         registry = &owner;
         owner.view<Transform>([&](const Entity entity, Transform&) {
-            if (!owner.has<ColliderComponent>(entity) && !owner.has<RigidbodyComponent>(entity)) {
+            if (!needsRigidActor(owner, entity)) {
                 return;
             }
             Transform world = TransformSystem::worldTransform(owner, entity);
@@ -881,8 +1055,7 @@ struct PhysicsSystem::BroadPhaseCache final {
     }
 
     void synchronizeActor(Registry& owner, const Entity entity) {
-        if (!owner.valid(entity) || !owner.has<Transform>(entity) ||
-            (!owner.has<ColliderComponent>(entity) && !owner.has<RigidbodyComponent>(entity))) {
+        if (!owner.valid(entity) || !owner.has<Transform>(entity) || !needsRigidActor(owner, entity)) {
             removeActor(entity);
             return;
         }
@@ -891,12 +1064,11 @@ struct PhysicsSystem::BroadPhaseCache final {
         actors.emplace(entity, createActor(entity, owner, world));
     }
 
-    void reconcileStructure(Registry& owner) {
+    void reconcileStructure(Registry& owner, std::unordered_set<Entity>& created) {
         std::vector<Entity> stale;
         stale.reserve(actors.size());
         for (auto& [entity, record] : actors) {
-            if (!owner.valid(entity) || !owner.has<Transform>(entity) ||
-                (!owner.has<ColliderComponent>(entity) && !owner.has<RigidbodyComponent>(entity))) {
+            if (!owner.valid(entity) || !owner.has<Transform>(entity) || !needsRigidActor(owner, entity)) {
                 stale.push_back(entity);
             } else {
                 // A Transform can be removed and re-added between physics
@@ -909,12 +1081,12 @@ struct PhysicsSystem::BroadPhaseCache final {
             removeActor(entity);
         }
         owner.view<Transform>([&](const Entity entity, Transform&) {
-            if (actors.contains(entity) ||
-                (!owner.has<ColliderComponent>(entity) && !owner.has<RigidbodyComponent>(entity))) {
+            if (actors.contains(entity) || !needsRigidActor(owner, entity)) {
                 return;
             }
             Transform world = TransformSystem::worldTransform(owner, entity);
             actors.emplace(entity, createActor(entity, owner, world));
+            created.insert(entity);
         });
         // Surviving records had their pose revision reset above so that a
         // Transform removed and re-added between calls is re-pushed even when
@@ -944,28 +1116,37 @@ struct PhysicsSystem::BroadPhaseCache final {
 
     void ensureWorld(Registry& owner) {
         GE_PROFILE_SCOPE("PhysicsActorSyncCPU");
-        pruneCookedMeshes();
         if (registry != &owner) {
             rebuild(owner);
             return;
         }
 
+        std::unordered_set<Entity> created;
         if (structuralRevision != owner.structuralRevision()) {
-            reconcileStructure(owner);
+            reconcileStructure(owner, created);
             structuralRevision = owner.structuralRevision();
         }
+        std::unordered_set<Entity> rebuilt;
         if (colliderRevision != owner.componentRevision<ColliderComponent>()) {
             for (const Entity entity : owner.componentEntitiesChangedSince<ColliderComponent>(colliderRevision)) {
+                if (created.contains(entity))
+                    continue;
                 synchronizeActor(owner, entity);
+                rebuilt.insert(entity);
             }
             colliderRevision = owner.componentRevision<ColliderComponent>();
         }
         if (rigidbodyRevision != owner.componentRevision<RigidbodyComponent>()) {
             for (const Entity entity : owner.componentEntitiesChangedSince<RigidbodyComponent>(rigidbodyRevision)) {
+                if (created.contains(entity))
+                    continue;
                 const auto record = actors.find(entity);
                 if (!owner.valid(entity) || !owner.has<RigidbodyComponent>(entity) || record == actors.end() ||
                     record->second.bodyType != owner.get<RigidbodyComponent>(entity).type) {
-                    synchronizeActor(owner, entity);
+                    if (!rebuilt.contains(entity)) {
+                        synchronizeActor(owner, entity);
+                        rebuilt.insert(entity);
+                    }
                 } else if (record->second.bodyType != RigidbodyType::Static) {
                     const RigidbodyComponent& body = owner.get<RigidbodyComponent>(entity);
                     configureRigidBody(*static_cast<physx::PxRigidDynamic*>(record->second.actor), body);
@@ -988,7 +1169,10 @@ struct PhysicsSystem::BroadPhaseCache final {
             }
         }
         for (const Entity entity : scaleChanged) {
+            if (created.contains(entity) || rebuilt.contains(entity))
+                continue;
             synchronizeActor(owner, entity);
+            rebuilt.insert(entity);
         }
     }
 
@@ -1156,12 +1340,233 @@ struct PhysicsSystem::BroadPhaseCache final {
         }
     }
 
+    physx::PxController* createController(const Entity entity, const CharacterControllerComponent& config,
+                                          const Vec3& foot) {
+        using namespace physx;
+        PxCapsuleControllerDesc description;
+        description.radius = config.radius;
+        description.height = cylinderHeight(config.height, config.radius);
+        description.stepOffset = config.stepOffset;
+        description.slopeLimit = std::cos(config.slopeLimit * DegreesToRadians);
+        description.contactOffset = config.skinWidth;
+        description.upDirection = {0.0F, 1.0F, 0.0F};
+        description.material = controllerMaterial;
+        description.climbingMode = PxCapsuleClimbingMode::eCONSTRAINED;
+        description.nonWalkableMode = PxControllerNonWalkableMode::ePREVENT_CLIMBING_AND_FORCE_SLIDING;
+        description.reportCallback = &characterHits;
+        description.userData = reinterpret_cast<void*>(static_cast<std::uintptr_t>(entity));
+        description.position = {foot.x(), foot.y() + config.skinWidth + config.radius + description.height * 0.5F,
+                                foot.z()};
+        if (!description.isValid())
+            throw std::runtime_error("Invalid character controller settings");
+        PxController* controller = controllerManager->createController(description);
+        if (controller == nullptr)
+            throw std::runtime_error("PhysX character controller creation failed");
+        controller->setFootPosition(toExtended(foot));
+        // Raycasts resolve hits through actor userData, exactly like rigid actors.
+        controller->getActor()->userData = reinterpret_cast<void*>(static_cast<std::uintptr_t>(entity));
+        return controller;
+    }
+
+    void ensureControllers(Registry& owner) {
+        if (controllerManager == nullptr) {
+            controllerManager = PxCreateControllerManager(*physicsScene);
+            if (controllerManager == nullptr)
+                fail("PxCreateControllerManager failed");
+            // Let characters stand on and push moving bodies without overlap recovery fights.
+            controllerManager->setOverlapRecoveryModule(true);
+        }
+        if (controllerMaterial == nullptr) {
+            controllerMaterial = context->physics->createMaterial(0.5F, 0.5F, 0.0F);
+            if (controllerMaterial == nullptr)
+                fail("PhysX character material creation failed");
+        }
+        for (auto it = controllers.begin(); it != controllers.end();) {
+            if (owner.valid(it->first) && owner.has<Transform>(it->first) &&
+                owner.has<CharacterControllerComponent>(it->first)) {
+                ++it;
+                continue;
+            }
+            it->second.controller->release();
+            it = controllers.erase(it);
+        }
+
+        std::vector<Entity> wanted;
+        owner.view<CharacterControllerComponent>([&](const Entity entity, CharacterControllerComponent&) {
+            if (owner.has<Transform>(entity))
+                wanted.push_back(entity);
+        });
+        for (const Entity entity : wanted) {
+            if (owner.has<ParentComponent>(entity))
+                throw std::logic_error("Character controllers cannot be parented; PhysX owns their world position");
+            const CharacterControllerComponent config =
+                sanitizeCharacter(owner.get<CharacterControllerComponent>(entity));
+            auto existing = controllers.find(entity);
+            if (existing == controllers.end()) {
+                const Vec3 foot = TransformSystem::worldTransform(owner, entity).position;
+                ControllerRecord record{
+                    .controller = createController(entity, config, foot),
+                    .config = config,
+                    .previousFoot = foot,
+                    .currentFoot = foot,
+                    .presentedFoot = foot,
+                };
+                record.grounded = false;
+                controllers.emplace(entity, record);
+            } else if (!(existing->second.config == config)) {
+                // Edited capsule settings: rebuild in place, keeping motion.
+                const Vec3 foot = fromExtended(existing->second.controller->getFootPosition());
+                existing->second.controller->release();
+                existing->second.controller = createController(entity, config, foot);
+                existing->second.config = config;
+                existing->second.crouched = false;
+            }
+            // Gameplay scripts only fill these in; they never need to change
+            // ECS structure from inside a script update.
+            if (!owner.has<CharacterControllerState>(entity))
+                owner.add<CharacterControllerState>(entity);
+            if (!owner.has<CharacterControllerInput>(entity))
+                owner.add<CharacterControllerInput>(entity);
+        }
+    }
+
+    [[nodiscard]] bool hasStandingRoom(const ControllerRecord& record) {
+        using namespace physx;
+        const CharacterControllerComponent& config = record.config;
+        const PxExtendedVec3 foot = record.controller->getFootPosition();
+        const float halfCylinder = cylinderHeight(config.height, config.radius) * 0.5F;
+        // Slightly thinner and lifted so the floor and touching walls do not count.
+        const float lift = config.skinWidth + 0.02F;
+        const PxCapsuleGeometry geometry{std::max(config.radius - config.skinWidth, 0.01F), halfCylinder};
+        const PxTransform pose{PxVec3{static_cast<float>(foot.x),
+                                      static_cast<float>(foot.y) + lift + config.radius + halfCylinder,
+                                      static_cast<float>(foot.z)},
+                               PxQuat{PxHalfPi, PxVec3{0.0F, 0.0F, 1.0F}}};
+        characterFilter.ignored = record.controller->getActor();
+        PxOverlapBuffer hit;
+        const PxQueryFilterData filterData{PxQueryFlag::eSTATIC | PxQueryFlag::eDYNAMIC | PxQueryFlag::ePREFILTER |
+                                           PxQueryFlag::eANY_HIT};
+        const bool blocked = physicsScene->overlap(geometry, pose, hit, filterData, &characterFilter);
+        characterFilter.ignored = nullptr;
+        return !blocked;
+    }
+
+    void stepControllers(Registry& owner, const float deltaTime, const float gravity) {
+        GE_PROFILE_SCOPE("CharacterControllersCPU");
+        using namespace physx;
+        const PxControllerFilters filters{nullptr, &characterFilter, nullptr};
+        for (auto& [entity, record] : controllers) {
+            Transform* transform = owner.tryGet<Transform>(entity);
+            if (transform == nullptr)
+                continue;
+            if (!same(transform->position, record.presentedFoot)) {
+                // Gameplay code (or the editor) moved the character: teleport.
+                record.controller->setFootPosition(toExtended(transform->position));
+                record.previousFoot = record.currentFoot = record.presentedFoot = transform->position;
+                record.verticalSpeed = 0.0F;
+            }
+            CharacterControllerInput input{};
+            if (CharacterControllerInput* request = owner.tryGet<CharacterControllerInput>(entity)) {
+                input = *request;
+                request->jump = false;
+            }
+            const CharacterControllerComponent& config = record.config;
+
+            if (input.crouch && !record.crouched) {
+                record.controller->resize(cylinderHeight(config.crouchHeight, config.radius));
+                record.crouched = true;
+            } else if (!input.crouch && record.crouched && hasStandingRoom(record)) {
+                record.controller->resize(cylinderHeight(config.height, config.radius));
+                record.crouched = false;
+            }
+
+            bool jumped = false;
+            if (input.jump && record.grounded && !record.crouched) {
+                record.verticalSpeed = std::max(input.jumpSpeed, 0.0F);
+                jumped = true;
+            }
+            record.verticalSpeed += gravity * config.gravityScale * deltaTime;
+
+            const PxExtendedVec3 before = record.controller->getFootPosition();
+            const PxVec3 displacement{input.desiredVelocity.x() * deltaTime, record.verticalSpeed * deltaTime,
+                                      input.desiredVelocity.z() * deltaTime};
+            characterHits.beginStep(config.pushForce, deltaTime);
+            const PxControllerCollisionFlags flags = record.controller->move(displacement, 1.0e-4F, deltaTime, filters);
+            bool grounded = flags.isSet(PxControllerCollisionFlag::eCOLLISION_DOWN);
+
+            // Walking down stairs or a slope: stick to the ground instead of
+            // launching off every edge, but keep falling off a real ledge.
+            if (!grounded && record.grounded && !jumped && record.verticalSpeed <= 0.0F) {
+                const PxExtendedVec3 beforeSnap = record.controller->getFootPosition();
+                const PxControllerCollisionFlags snap = record.controller->move(
+                    {0.0F, -(config.stepOffset + config.skinWidth), 0.0F}, 1.0e-4F, deltaTime, filters);
+                if (snap.isSet(PxControllerCollisionFlag::eCOLLISION_DOWN))
+                    grounded = true;
+                else
+                    record.controller->setFootPosition(beforeSnap);
+            }
+
+            const bool landed = grounded && !record.grounded;
+            const float landingSpeed = landed ? std::max(-record.verticalSpeed, 0.0F) : 0.0F;
+            if (grounded && record.verticalSpeed < 0.0F)
+                record.verticalSpeed = 0.0F;
+            if (flags.isSet(PxControllerCollisionFlag::eCOLLISION_UP) && record.verticalSpeed > 0.0F)
+                record.verticalSpeed = 0.0F;
+            record.grounded = grounded;
+            record.airTime = grounded ? 0.0F : record.airTime + deltaTime;
+
+            const Vec3 after = fromExtended(record.controller->getFootPosition());
+            record.previousFoot = record.currentFoot;
+            record.currentFoot = after;
+            // Present the stepped pose; interpolate() refines it between steps.
+            transform->position = after;
+            record.presentedFoot = after;
+            owner.markChanged<Transform>(entity);
+
+            if (CharacterControllerState* state = owner.tryGet<CharacterControllerState>(entity)) {
+                state->velocity = (after - fromExtended(before)) * (1.0F / deltaTime);
+                state->groundNormal = grounded && characterHits.touchedGround ? fromPhysX(characterHits.groundNormal)
+                                                                               : Vec3{0.0F, 1.0F, 0.0F};
+                state->currentHeight = record.crouched ? config.crouchHeight : config.height;
+                state->airTime = record.airTime;
+                state->grounded = grounded;
+                state->crouched = record.crouched;
+                state->hitCeiling = flags.isSet(PxControllerCollisionFlag::eCOLLISION_UP);
+                state->hitSides = flags.isSet(PxControllerCollisionFlag::eCOLLISION_SIDES);
+                state->jumped = jumped;
+                state->landed = landed;
+                if (landed)
+                    state->landingSpeed = landingSpeed;
+            }
+        }
+    }
+
+    void interpolateControllers(Registry& owner, const float alpha) {
+        for (auto& [entity, record] : controllers) {
+            Transform* transform = owner.tryGet<Transform>(entity);
+            if (transform == nullptr || !same(transform->position, record.presentedFoot))
+                continue; // a pending teleport wins over interpolation
+            const Vec3 position = record.previousFoot + (record.currentFoot - record.previousFoot) * alpha;
+            if (position.native() == transform->position.native())
+                continue;
+            transform->position = position;
+            record.presentedFoot = position;
+            owner.markChanged<Transform>(entity);
+        }
+    }
+
+    [[nodiscard]] const physx::PxRigidActor* controllerActor(const Entity entity) const {
+        const auto record = controllers.find(entity);
+        return record == controllers.end() ? nullptr : record->second.controller->getActor();
+    }
+
     void pullPhysXState(Registry& owner) {
         physx::PxU32 activeCount = 0;
         physx::PxActor** activeActors = physicsScene->getActiveActors(activeCount);
         for (physx::PxU32 index = 0; index < activeCount; ++index) {
             const auto entity = entityForActor(static_cast<physx::PxRigidActor*>(activeActors[index]));
-            if (!entity || !owner.valid(*entity) || !owner.has<RigidbodyComponent>(*entity)) {
+            if (!entity || !owner.valid(*entity) || !owner.has<RigidbodyComponent>(*entity) ||
+                owner.has<CharacterControllerComponent>(*entity)) {
                 continue;
             }
             const auto recordIt = actors.find(*entity);
@@ -1227,9 +1632,14 @@ void PhysicsSystem::update(Scene& scene, const float deltaTime) const {
     BroadPhaseCache& runtime = *broadPhaseCache_;
     Registry& registry = scene.registry();
     TransformSystem::updateDirty(registry);
+    runtime.pruneCookedMeshes();
     runtime.ensureWorld(registry);
     runtime.physicsScene->setGravity(toPhysX(gravity_));
     runtime.pushEcsState(registry);
+    // Characters move with scene queries, which need a scene that is not
+    // simulating; their kinematic actors then take part in this step.
+    runtime.ensureControllers(registry);
+    runtime.stepControllers(registry, deltaTime, gravity_.y());
     {
         GE_PROFILE_SCOPE("PhysXSimulationCPU");
         if (pipelined_) {
@@ -1268,6 +1678,7 @@ std::optional<RaycastHit> PhysicsSystem::raycast(Scene& scene, const Vec3 origin
     TransformSystem::updateDirty(registry);
     runtime.ensureWorld(registry);
     runtime.pushEcsState(registry);
+    runtime.ensureControllers(registry);
 
     return raycastPrepared(scene, origin, direction, maxDistance, ignoredActor);
 }
@@ -1291,8 +1702,11 @@ std::optional<RaycastHit> PhysicsSystem::raycastPrepared(Scene& scene, const Vec
             return physx::PxQueryHitType::eBLOCK;
         }
     } filter;
-    if (const auto record = runtime.actors.find(scene.findEntity(ignoredActor)); record != runtime.actors.end())
+    const Entity ignoredEntity = scene.findEntity(ignoredActor);
+    if (const auto record = runtime.actors.find(ignoredEntity); record != runtime.actors.end())
         filter.ignored = record->second.actor;
+    else
+        filter.ignored = runtime.controllerActor(ignoredEntity);
     physx::PxQueryFilterData queryFilter;
     if (filter.ignored)
         queryFilter.flags |= physx::PxQueryFlag::ePREFILTER;
@@ -1322,6 +1736,7 @@ void PhysicsSystem::interpolate(Scene& scene, const float alpha) const {
     if (!broadPhaseCache_)
         return;
     broadPhaseCache_->interpolatePoses(scene.registry(), std::clamp(alpha, 0.0F, 1.0F));
+    broadPhaseCache_->interpolateControllers(scene.registry(), std::clamp(alpha, 0.0F, 1.0F));
 }
 
 void Physics::update(const float deltaTime) const {
@@ -1336,8 +1751,9 @@ void Physics::synchronize() const {
     system_.synchronize(*scene_);
 }
 
-std::optional<RaycastHit> Physics::raycast(const Vec3 origin, const Vec3 direction, const float maxDistance) const {
-    return system_.raycast(*scene_, origin, direction, maxDistance);
+std::optional<RaycastHit> Physics::raycast(const Vec3 origin, const Vec3 direction, const float maxDistance,
+                                           const ObjectId ignoredActor) const {
+    return system_.raycast(*scene_, origin, direction, maxDistance, ignoredActor);
 }
 
 std::optional<RaycastHit> Physics::shootRay(const Vec3 origin, const Vec3 direction, const float maxDistance,

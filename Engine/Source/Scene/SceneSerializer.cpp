@@ -7,6 +7,8 @@
 #include "Engine/ECS/Components/ParticleEmitterComponent.h"
 #include "Engine/ECS/Components/ProceduralCloudComponent.h"
 #include "Engine/ECS/Components/ReflectionProbeComponent.h"
+#include "Engine/ECS/Components/CharacterControllerComponent.h"
+#include "Engine/ECS/Components/DestructibleComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
 #include "Engine/ECS/Components/ScriptComponent.h"
 #include "Engine/ECS/Components/SmokeEmitterComponent.h"
@@ -1139,6 +1141,9 @@ template <typename Visitor> void visitSurfaceFields(SurfaceSettings& settings, V
     visit("ssrMaxRoughness", settings.ssrMaxRoughness);
     visit("ssrThickness", settings.ssrThickness);
     visit("ssrMaxSteps", settings.ssrMaxSteps);
+    visit("rayTracedReflections", settings.rayTracedReflections);
+    visit("rtReflectionMaxRoughness", settings.rtReflectionMaxRoughness);
+    visit("rtReflectionMaxDistance", settings.rtReflectionMaxDistance);
     visit("wetness", settings.wetness);
     visit("puddleCoverage", settings.puddleCoverage);
     visit("puddleScale", settings.puddleScale);
@@ -1762,6 +1767,29 @@ void SceneSerializer::save(const Registry& registry, std::ostream& output, const
             serialized << "RIGIDBODY ";
             writeRigidbody(serialized, registry.get<RigidbodyComponent>(entity));
         }
+        if (registry.has<CharacterControllerComponent>(entity)) {
+            const auto& character = registry.get<CharacterControllerComponent>(entity);
+            serialized << "CHARACTER_CONTROLLER ";
+            for (const float value : {character.radius, character.height, character.crouchHeight, character.stepOffset,
+                                      character.slopeLimit, character.skinWidth, character.pushForce,
+                                      character.gravityScale}) {
+                writeFloat(serialized, value);
+                serialized << ' ';
+            }
+            serialized << '\n';
+        }
+        if (registry.has<DestructibleComponent>(entity)) {
+            const auto& destructible = registry.get<DestructibleComponent>(entity);
+            serialized << "DESTRUCTIBLE " << static_cast<int>(destructible.mode) << ' '
+                       << static_cast<int>(destructible.material) << ' ' << destructible.pieces << ' '
+                       << destructible.seed << ' ';
+            for (const float value : {destructible.density, destructible.toughness, destructible.bondStrength,
+                                      destructible.anchorTolerance, destructible.minDebrisSize}) {
+                writeFloat(serialized, value);
+                serialized << ' ';
+            }
+            serialized << (destructible.anchorToGround ? 1 : 0) << ' ' << (destructible.persistent ? 1 : 0) << '\n';
+        }
         if (registry.has<TerrainComponent>(entity)) {
             if (terrainData) {
                 writeTerrainBinary(serialized, *terrainData, registry.get<TerrainComponent>(entity));
@@ -2111,9 +2139,18 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
                 // Keep the scene loadable when an imported source asset was
                 // removed. The entity remains in the scene without render
                 // geometry and can be repaired by assigning another mesh.
-                meshes.push_back(std::make_shared<Mesh>());
-                assetHandles.emplace_back();
-                assetPaths.emplace_back();
+                // The placeholder keeps the asset path, so saving the scene
+                // writes the MESH_ASSET reference back unchanged instead of
+                // an empty inline mesh, and the editor can name the missing
+                // file. Its (empty) source stays pinned: there is nothing on
+                // disk to stream it back from after a GPU upload.
+                auto placeholder = std::make_shared<Mesh>();
+                placeholder->sourcePath = assetPath;
+                MeshHandle handle{placeholder};
+                handle.setSourceDataRetained(true);
+                meshes.push_back(std::move(placeholder));
+                assetHandles.push_back(std::move(handle));
+                assetPaths.push_back(assetPath);
                 continue;
             }
             MeshHandle handle{mesh};
@@ -2311,6 +2348,50 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
                 }
                 hasRigidbody = true;
                 loaded.add<RigidbodyComponent>(entity, readRigidbody(input, version));
+            } else if (component == "CHARACTER_CONTROLLER") {
+                if (loaded.has<CharacterControllerComponent>(entity))
+                    invalidScene("entity contains more than one CharacterControllerComponent");
+                CharacterControllerComponent character;
+                character.radius = readFloat(input, "character radius");
+                character.height = readFloat(input, "character height");
+                character.crouchHeight = readFloat(input, "character crouch height");
+                character.stepOffset = readFloat(input, "character step offset");
+                character.slopeLimit = readFloat(input, "character slope limit");
+                character.skinWidth = readFloat(input, "character skin width");
+                character.pushForce = readFloat(input, "character push force");
+                character.gravityScale = readFloat(input, "character gravity scale");
+                if (character.radius <= 0.0F || character.height < 2.0F * character.radius ||
+                    character.crouchHeight < 2.0F * character.radius || character.crouchHeight > character.height ||
+                    character.stepOffset < 0.0F || character.slopeLimit < 0.0F || character.slopeLimit >= 90.0F ||
+                    character.skinWidth <= 0.0F || character.pushForce < 0.0F) {
+                    invalidScene("character controller settings are invalid");
+                }
+                loaded.add<CharacterControllerComponent>(entity, character);
+            } else if (component == "DESTRUCTIBLE") {
+                if (loaded.has<DestructibleComponent>(entity))
+                    invalidScene("entity contains more than one DestructibleComponent");
+                DestructibleComponent destructible;
+                const int mode = read<int>(input, "destructible fracture mode");
+                const int material = read<int>(input, "destructible material");
+                if (mode < 0 || mode > static_cast<int>(FractureMode::Children) || material < 0 ||
+                    material > static_cast<int>(DestructibleMaterial::Custom))
+                    invalidScene("destructible mode or material is invalid");
+                destructible.mode = static_cast<FractureMode>(mode);
+                destructible.material = static_cast<DestructibleMaterial>(material);
+                destructible.pieces = read<std::uint32_t>(input, "destructible pieces");
+                destructible.seed = read<std::uint32_t>(input, "destructible seed");
+                destructible.density = readFloat(input, "destructible density");
+                destructible.toughness = readFloat(input, "destructible toughness");
+                destructible.bondStrength = readFloat(input, "destructible bond strength");
+                destructible.anchorTolerance = readFloat(input, "destructible anchor tolerance");
+                destructible.minDebrisSize = readFloat(input, "destructible minimum debris size");
+                destructible.anchorToGround = readBool(input, "destructible anchor flag");
+                destructible.persistent = readBool(input, "destructible persistence flag");
+                if (destructible.pieces == 0 || destructible.pieces > 512 || destructible.density <= 0.0F ||
+                    destructible.toughness <= 0.0F || destructible.bondStrength < 0.0F ||
+                    destructible.anchorTolerance < 0.0F || destructible.minDebrisSize < 0.0F)
+                    invalidScene("destructible settings are invalid");
+                loaded.add<DestructibleComponent>(entity, destructible);
             } else if (component == "TERRAIN" || component == "TERRAIN_V2" || component == "TERRAIN_BIN") {
                 if (hasTerrain) {
                     invalidScene("entity contains more than one TerrainComponent");

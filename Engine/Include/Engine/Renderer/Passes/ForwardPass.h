@@ -115,6 +115,19 @@ class ForwardPass final {
                slot == PbrExtendedProgramSlot || slot == PbrFoliageProgramSlot;
     }
 
+    /**
+     * Depth prepass only, single sample: writes `depth` to the pixels inside
+     * (`inside`) or outside a circle in framebuffer pixels, leaving every
+     * colour target untouched. Recorded with near depth before the geometry
+     * and far depth after it, it removes a never-displayed region from the
+     * view: no geometry is rasterized there and later passes see sky.
+     */
+    void drawViewMask(VkCommandBuffer commandBuffer, float centreX, float centreY, float radius, bool inside,
+                      float depth) const;
+    [[nodiscard]] bool hasViewMask() const noexcept {
+        return viewMaskPipeline_.handle() != VK_NULL_HANDLE;
+    }
+
     /** True for a depth prepass created with an R32_UINT colour target (visibility ids). */
     [[nodiscard]] bool writesVisibilityIds() const noexcept {
         return visibilityIds_;
@@ -158,6 +171,7 @@ class ForwardPass final {
     GraphicsPipeline reducedFoliagePipeline_;
     bool useReduced_ = false;
     GraphicsPipeline grassPipeline_;
+    GraphicsPipeline viewMaskPipeline_;
     ShaderGraphPipelineCache shaderGraphPipelines_;
     GraphicsPipelineOptions shaderGraphPipelineOptions_{};
     bool hasVelocityAttachment_ = false;

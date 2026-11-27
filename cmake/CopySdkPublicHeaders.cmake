@@ -19,8 +19,10 @@ cmake_minimum_required(VERSION 3.25)
 set(GE_SDK_PUBLIC_ENTRY_HEADERS
     Engine/Engine.h
     Engine/ECS/Actor.h
+    Engine/ECS/Components/CharacterControllerComponent.h
     Engine/Input/Input.h
     Engine/Physics/PhysicsSystem.h
+    Engine/Destruction
     Engine/Scene/Scene.h
     Engine/Scripting
     Engine/Plugins

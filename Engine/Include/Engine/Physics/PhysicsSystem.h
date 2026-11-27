@@ -4,6 +4,7 @@
 #include "Engine/ECS/Registry.h"
 #include "Engine/Math/Vec3.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -11,10 +12,13 @@
 
 namespace Engine {
 class Scene;
+class Mesh;
 
 struct PhysicsDiagnostics final {
     double collisionCookingCpuMs{};
     std::uint64_t convexCookCount{}, triangleCookCount{}, actorCreations{};
+    /** Convex shapes loaded from Mesh::cookedConvex (cooked on another thread). */
+    std::uint64_t precookedConvexLoads{};
 };
 struct RaycastHit final {
     Actor actor;
@@ -40,6 +44,13 @@ class PhysicsSystem final {
         : gravity_(gravity) {}
 
     [[nodiscard]] PhysicsDiagnostics diagnostics() const noexcept;
+
+    /**
+     * Cooks the convex hull of `mesh`'s vertices (scale 1) for
+     * Mesh::cookedConvex. Thread-safe: meant for worker threads, so that
+     * creating the body later only loads the result. Null on failure.
+     */
+    [[nodiscard]] static std::shared_ptr<const std::vector<std::uint8_t>> cookConvexHull(const Mesh& mesh);
 
     /** Advances dynamic rigid bodies in a scene by one simulation step. */
     void update(Scene& scene, float deltaTime) const;
@@ -102,6 +113,14 @@ class Physics final {
   public:
     explicit Physics(Scene& scene) noexcept : scene_(&scene) {}
 
+    /** Allows hosts such as the editor to drive the same world used by scene queries. */
+    [[nodiscard]] PhysicsSystem& system() noexcept {
+        return system_;
+    }
+    [[nodiscard]] const PhysicsSystem& system() const noexcept {
+        return system_;
+    }
+
     [[nodiscard]] Vec3 gravity() const noexcept {
         return system_.gravity();
     }
@@ -109,8 +128,9 @@ class Physics final {
         system_.setGravity(gravity);
     }
 
-    [[nodiscard]] std::optional<RaycastHit> raycast(Vec3 origin, Vec3 direction,
-                                                    float maxDistance = 1000.0F) const; // NOLINT
+    /** Scene query; `ignoredActor` (e.g. the asking character) is skipped. Records no impact. */
+    [[nodiscard]] std::optional<RaycastHit> raycast(Vec3 origin, Vec3 direction, float maxDistance = 1000.0F, // NOLINT
+                                                    ObjectId ignoredActor = NullObjectId) const;
 
     /** Fires a hitscan shot and retains the most recent 128 surface impacts. */
     [[nodiscard]] std::optional<RaycastHit> shootRay(Vec3 origin, Vec3 direction, float maxDistance = 1000.0F,

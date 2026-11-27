@@ -20,6 +20,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <map>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -226,6 +227,66 @@ std::vector<std::filesystem::path> gltf_dependencies(const std::filesystem::path
             result.push_back(path);
     }
     return result;
+}
+
+// Names for Megascans IDs (the token that identifies an asset in its file or
+// folder name). Read from asset_names.tsv beside the Assets folder: one
+// "ID<TAB>name" per line; lines starting with '#' are ignored.
+using AssetNameMap = std::map<std::string, std::string>;
+
+AssetNameMap load_asset_names(const std::filesystem::path& assetRoot) {
+    AssetNameMap names;
+    if (assetRoot.empty())
+        return names;
+    std::ifstream file{assetRoot.parent_path() / "asset_names.tsv"};
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.empty() || line.front() == '#')
+            continue;
+        const auto tab = line.find('\t');
+        if (tab == std::string::npos)
+            continue;
+        std::string id = line.substr(0, tab);
+        std::string name = line.substr(tab + 1);
+        while (!name.empty() && (name.back() == '\r' || name.back() == ' '))
+            name.pop_back();
+        if (!id.empty() && !name.empty())
+            names.emplace(std::move(id), std::move(name));
+    }
+    return names;
+}
+
+// The mapped name for an asset whose file stem, one of its "_" tokens, or a
+// parent folder is a known ID. Empty when nothing matches.
+std::string mapped_asset_name(const std::filesystem::path& relative, const AssetNameMap& names) {
+    if (names.empty())
+        return {};
+    const std::string stem = relative.stem().string();
+    std::vector<std::string> candidates{stem};
+    std::string token;
+    for (const char c : stem + "_") {
+        if (c == '_') {
+            if (!token.empty())
+                candidates.push_back(token);
+            token.clear();
+        } else {
+            token += c;
+        }
+    }
+    for (const auto& part : relative.parent_path())
+        candidates.push_back(part.string());
+    for (const auto& candidate : candidates)
+        if (const auto found = names.find(candidate); found != names.end())
+            return found->second;
+    return {};
+}
+
+// Folder label: the mapped name of the folder (its ID or name), else its name.
+std::string mapped_folder_name(const std::filesystem::path& folder, const AssetNameMap& names) {
+    const std::string name = folder.filename().string();
+    if (const auto found = names.find(name); found != names.end())
+        return found->second;
+    return name;
 }
 
 AssetCatalog scan_assets(const std::filesystem::path& root) {
@@ -512,6 +573,7 @@ bool matches_filter(const AssetEntry& asset, const std::string& filter) {
 }
 
 void draw_folder_tree(const std::filesystem::path& parent, const std::vector<std::filesystem::path>& folders,
+                      const AssetNameMap& names,
                       std::filesystem::path& selectedFolder, std::filesystem::path& selectedAsset,
                       const std::function<void(const std::filesystem::path&)>& contextMenu) {
     for (const auto& folder : folders) {
@@ -523,7 +585,7 @@ void draw_folder_tree(const std::filesystem::path& parent, const std::vector<std
         if (selectedFolder == folder)
             flags |= ImGuiTreeNodeFlags_Selected;
         // Leading spaces reserve room for the folder icon drawn after the arrow.
-        const std::string label = "     " + folder.filename().string();
+        const std::string label = "     " + mapped_folder_name(folder, names);
         bool hasChildren = false;
         for (const auto& candidate : folders)
             if (candidate.parent_path() == folder) {
@@ -552,7 +614,7 @@ void draw_folder_tree(const std::filesystem::path& parent, const std::vector<std
             ImGui::EndPopup();
         }
         if (open) {
-            draw_folder_tree(folder, folders, selectedFolder, selectedAsset, contextMenu);
+            draw_folder_tree(folder, folders, names, selectedFolder, selectedAsset, contextMenu);
             ImGui::TreePop();
         }
         ImGui::PopID();
@@ -602,6 +664,7 @@ Engine::Entity AssetManagerPanel::draw(Engine::ScenePreset& scene, Engine::Asset
     static std::string filter;
     static std::string error;
     static AssetCatalog catalog;
+    static AssetNameMap assetNames;
     static float tileSize = 92.0F;
     static bool gridView = true;
     static bool showInspector = true;
@@ -627,6 +690,7 @@ Engine::Entity AssetManagerPanel::draw(Engine::ScenePreset& scene, Engine::Asset
     if (root != scannedRoot) {
         scannedRoot = root;
         catalog = scan_assets(root);
+        assetNames = load_asset_names(root);
         selected.clear();
         selectedFolder.clear();
         error.clear();
@@ -798,7 +862,7 @@ Engine::Entity AssetManagerPanel::draw(Engine::ScenePreset& scene, Engine::Asset
     };
     // Right-click on a folder (tree, grid or list).
     const auto drawFolderMenu = [&](const std::filesystem::path& folder) {
-        ImGui::TextDisabled("%s", folder.filename().string().c_str());
+        ImGui::TextDisabled("%s", mapped_folder_name(folder, assetNames).c_str());
         ImGui::Separator();
         if (ImGui::MenuItem("Open")) {
             selectedFolder = folder;
@@ -1072,7 +1136,7 @@ Engine::Entity AssetManagerPanel::draw(Engine::ScenePreset& scene, Engine::Asset
         drawBackgroundMenu({});
         ImGui::EndPopup();
     }
-    draw_folder_tree({}, catalog.folders, selectedFolder, selected, drawFolderMenu);
+    draw_folder_tree({}, catalog.folders, assetNames, selectedFolder, selected, drawFolderMenu);
     if (projectIsOpen && ImGui::BeginPopupContextWindow("##asset-tree-context", ImGuiPopupFlags_MouseButtonRight |
                                                                                     ImGuiPopupFlags_NoOpenOverItems)) {
         drawBackgroundMenu({});
@@ -1110,7 +1174,7 @@ Engine::Entity AssetManagerPanel::draw(Engine::ScenePreset& scene, Engine::Asset
                     const auto min = ImGui::GetItemRectMin();
                     draw_folder_icon({min.x + (size.x - tileSize * 0.66F) * 0.5F, min.y + 8.0F}, tileSize * 0.66F,
                                      false);
-                    const auto name = clipped_label(folder.filename().string(), size.x - 12.0F);
+                    const auto name = clipped_label(mapped_folder_name(folder, assetNames), size.x - 12.0F);
                     ImGui::GetWindowDrawList()->AddText({min.x + 6.0F, min.y + tileSize + 15.0F},
                                                         ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
                     if (open) {
@@ -1159,7 +1223,8 @@ Engine::Entity AssetManagerPanel::draw(Engine::ScenePreset& scene, Engine::Asset
                 const auto min = ImGui::GetItemRectMin();
                 const float iconSize = tileSize * 0.62F;
                 draw_file_icon({min.x + (size.x - iconSize) * 0.5F, min.y + 8.0F}, iconSize, asset.kind, isSelected);
-                const auto name = clipped_label(asset.relative.stem().string(), size.x - 12.0F);
+                const std::string mapped = mapped_asset_name(asset.relative, assetNames);
+                const auto name = clipped_label(mapped.empty() ? asset.relative.stem().string() : mapped, size.x - 12.0F);
                 const auto ext = lower(asset.relative.extension().string());
                 ImGui::GetWindowDrawList()->AddText({min.x + 6.0F, min.y + tileSize + 8.0F},
                                                     ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
@@ -1210,7 +1275,7 @@ Engine::Entity AssetManagerPanel::draw(Engine::ScenePreset& scene, Engine::Asset
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
                 ImGui::PushID(folder.generic_string().c_str());
-                if (ImGui::Selectable(("      " + folder.filename().string()).c_str(), false,
+                if (ImGui::Selectable(("      " + mapped_folder_name(folder, assetNames)).c_str(), false,
                                       ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick) &&
                     ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                     selectedFolder = folder;
@@ -1238,7 +1303,11 @@ Engine::Entity AssetManagerPanel::draw(Engine::ScenePreset& scene, Engine::Asset
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::PushID(asset.relative.generic_string().c_str());
-            if (ImGui::Selectable(("      " + asset.relative.filename().string()).c_str(), selected == asset.relative,
+            const std::string mappedListName = mapped_asset_name(asset.relative, assetNames);
+            const std::string listLabel = mappedListName.empty()
+                                              ? asset.relative.filename().string()
+                                              : mappedListName + "  (" + asset.relative.filename().string() + ")";
+            if (ImGui::Selectable(("      " + listLabel).c_str(), selected == asset.relative,
                                   ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
                 selected = asset.relative;
                 error.clear();

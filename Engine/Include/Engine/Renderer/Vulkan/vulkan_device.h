@@ -124,6 +124,15 @@ class VulkanDevice final {
     }
 
     /**
+     * Fragment shaders may write storage buffers and run subgroup ballots:
+     * raster forward shading then queues the reflections it hands on to the
+     * ray-traced pass (hybrid reflections).
+     */
+    [[nodiscard]] bool supportsFragmentQueues() const noexcept {
+        return fragmentQueuesSupported_;
+    }
+
+    /**
      * Whether ray tracing pipelines can trace cluster BLASes in a partitioned
      * TLAS with shader execution reordering (VK_KHR_ray_tracing_pipeline,
      * VK_NV_cluster/partitioned_acceleration_structure and
@@ -140,6 +149,11 @@ class VulkanDevice final {
      */
     [[nodiscard]] bool supportsOpacityMicromaps() const noexcept {
         return opacityMicromapSupported_;
+    }
+
+    /** VK_NV_cooperative_vector with FP16 MulAdd in compute (neural scope fast path). */
+    [[nodiscard]] bool supportsCooperativeVectors() const noexcept {
+        return cooperativeVectorSupported_;
     }
 
     [[nodiscard]] const MemoryBudgetManager& memoryBudgetManager() const noexcept {
@@ -164,8 +178,10 @@ class VulkanDevice final {
     bool rayQueryExtensionSupported_ = false;
     bool deferredHostOperationsExtensionSupported_ = false;
     bool rayQuerySupported_ = false;
+    bool fragmentQueuesSupported_ = false;
     bool clusterRayTracingSupported_ = false;
     bool opacityMicromapSupported_ = false;
+    bool cooperativeVectorSupported_ = false;
     MemoryBudgetManager memoryBudgetManager_{};
 
     [[nodiscard]] QueueFamilyIndices findQueueFamilies(VkPhysicalDevice candidate) const;

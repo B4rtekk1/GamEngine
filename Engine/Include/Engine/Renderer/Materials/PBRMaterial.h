@@ -56,6 +56,8 @@ struct PBRMaterial {
     std::int32_t emissiveTexture{-1};
     std::int32_t specularTexture{-1};
     std::int32_t specularColorTexture{-1};
+    // Megascans Fuzz: grey sheen mask. Packed into extensionTextureIndices.w.
+    std::int32_t fuzzTexture{-1};
     // glTF normalTexture.scale; zero explicitly disables normal-map detail.
     float normalScale{1.0F};
     AlphaMode alphaMode{AlphaMode::Opaque};

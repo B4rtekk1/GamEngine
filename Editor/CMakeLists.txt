@@ -26,12 +26,26 @@ gameengine_enable_sanitizers(Editor)
 gameengine_copy_runtime_dependencies(Editor)
 gameengine_copy_default_font(Editor)
 add_dependencies(Editor EngineShaders BrdfLutAsset)
-add_custom_command(TARGET Editor POST_BUILD
+# Sync the compiled engine shaders beside the Editor (and into the game runtime
+# template) on every build, not only when Editor relinks: a shader-only change
+# otherwise left the Editor loading stale SPIR-V. Mirrors PlayerShaders.
+set(GAMEENGINE_EDITOR_SHADER_SYNC
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Editor>/shaders"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${GAMEENGINE_SHADER_OUTPUT_DIR}" "$<TARGET_FILE_DIR:Editor>/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${GAMEENGINE_SHADER_OUTPUT_DIR}" "$<TARGET_FILE_DIR:Editor>/shaders")
+if (TARGET Player)
+    list(APPEND GAMEENGINE_EDITOR_SHADER_SYNC
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Editor>/${GAMEENGINE_RUNTIME_DIRECTORY}/shaders"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${GAMEENGINE_SHADER_OUTPUT_DIR}" "$<TARGET_FILE_DIR:Editor>/${GAMEENGINE_RUNTIME_DIRECTORY}/shaders")
+endif ()
+add_custom_target(EditorShaders ALL
+        ${GAMEENGINE_EDITOR_SHADER_SYNC}
+        COMMENT "Syncing engine shaders for Editor")
+add_dependencies(EditorShaders EngineShaders)
+add_dependencies(Editor EditorShaders)
+add_custom_command(TARGET Editor POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Editor>/Assets/BRDF"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GAMEENGINE_GAME_ROOT}/Assets/BRDF/brdf_lut.bin" "$<TARGET_FILE_DIR:Editor>/Assets/BRDF/brdf_lut.bin"
-        COMMENT "Copying engine shaders for Editor")
+        COMMENT "Copying BRDF LUT for Editor")
 
 # Keep development and portable Editors on the exact same project-script
 # contract. Packaging.cmake installs this layout for a portable package; this
@@ -64,7 +78,6 @@ if (TARGET Player)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:Engine>" "$<TARGET_FILE_DIR:Editor>/${GAMEENGINE_RUNTIME_DIRECTORY}/$<TARGET_FILE_NAME:Engine>"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:SDL3::SDL3-shared>" "$<TARGET_FILE_DIR:Editor>/${GAMEENGINE_RUNTIME_DIRECTORY}/$<TARGET_FILE_NAME:SDL3::SDL3-shared>"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:Player>" "$<TARGET_FILE_DIR:Editor>/${GAMEENGINE_RUNTIME_DIRECTORY}/$<TARGET_FILE_NAME:Player>"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory "${GAMEENGINE_SHADER_OUTPUT_DIR}" "$<TARGET_FILE_DIR:Editor>/${GAMEENGINE_RUNTIME_DIRECTORY}/shaders"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "$<TARGET_FILE_DIR:Player>/Fonts" "$<TARGET_FILE_DIR:Editor>/${GAMEENGINE_RUNTIME_DIRECTORY}/Fonts"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "$<TARGET_FILE_DIR:Player>/Licenses" "$<TARGET_FILE_DIR:Editor>/${GAMEENGINE_RUNTIME_DIRECTORY}/Licenses"
             # Exported games load the BRDF LUT beside their executable.

@@ -71,6 +71,41 @@ TEST(PlayModePhysics, DynamicCommandsStillApplyWithoutWorldTrsDecomposition) {
     EXPECT_NEAR(actor.position().y(), 3.0F, 1.0e-4F);
 }
 
+TEST(PlayModePhysics, GameplayRaycastsUseTheSimulatedDynamicPose) {
+    Engine::Scene scene;
+    const auto actor = scene.createActor("Falling");
+    actor.setPosition({0.0F, 3.0F, 0.0F});
+    actor.addSphereCollider(0.5F);
+    actor.addRigidbody();
+    Engine::PhysicsSystem& physics = scene.physics().system();
+
+    // Prime the query world before the body moves, as picking can do in the editor.
+    EXPECT_FALSE(scene.physics().raycast({10.0F, 10.0F, 0.0F}, {0.0F, -1.0F, 0.0F}, 20.0F));
+    for (int step = 0; step < 30; ++step)
+        physics.update(scene, 1.0F / 60.0F);
+
+    const auto hit = scene.physics().shootRay({0.0F, 10.0F, 0.0F}, {0.0F, -1.0F, 0.0F}, 20.0F);
+    ASSERT_TRUE(hit);
+    EXPECT_EQ(hit->actor.id(), actor.id());
+    EXPECT_NEAR(hit->point.y(), actor.position().y() + 0.5F, 1.0e-3F);
+}
+
+TEST(PlayModePhysics, RaycastDoesNotLoseVelocityCommandBeforeSimulationStep) {
+    Engine::Scene scene;
+    const auto actor = scene.createActor("Moving");
+    actor.addSphereCollider(0.5F);
+    actor.addRigidbody();
+    Engine::PhysicsSystem& physics = scene.physics().system();
+    physics.setGravity({0.0F, 0.0F, 0.0F});
+    physics.update(scene, 1.0F / 60.0F);
+
+    actor.setVelocity({6.0F, 0.0F, 0.0F});
+    ASSERT_TRUE(scene.physics().shootRay({0.0F, 0.0F, 5.0F}, {0.0F, 0.0F, -1.0F}, 10.0F));
+    physics.update(scene, 1.0F / 60.0F);
+
+    EXPECT_NEAR(actor.position().x(), 0.1F, 1.0e-3F);
+}
+
 TEST(PlayModePhysics, InterpolatingRestingBodyDoesNotMarkTransformChanged) {
     Engine::Scene scene;
     const auto actor = scene.createActor("Resting");

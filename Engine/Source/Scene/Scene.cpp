@@ -2,6 +2,7 @@
 
 #include "Engine/Assets/Content.h"
 #include "Engine/Core/SceneCamera.h"
+#include "Engine/Destruction/Destruction.h"
 #include "Engine/Renderer/Geometry/Cube.h"
 #include "Engine/Scene/SceneSerializer.h"
 #include "Platform/DefaultFonts.h"
@@ -56,6 +57,11 @@ void buildDefaultFont(UI::UIFontAtlas& atlas) {
 
 Scene::Scene() : physics_(*this) {
     buildDefaultFont(fontAtlas_);
+}
+
+Scene::~Scene() {
+    // Keyed by address: a later scene at the same address must start clean.
+    Destruction::reset(*this);
 }
 
 std::optional<Camera> Scene::primaryViewCamera(const float aspectOverride) {
@@ -325,7 +331,7 @@ void Scene::rebuildObjectHandles() {
     objectByEntity_.clear();
     entityByObjectId_.clear();
     entityByUuid_.clear();
-    childrenByParent_.clear();
+    invalidateHierarchyIndex();
     registry_.view<>([this](const Entity entity) {
         std::string name = "Entity " + std::to_string(entityIndex(entity));
         if (registry_.has<NameComponent>(entity)) {

@@ -14,6 +14,15 @@ add_executable(GamEngineTests
 target_sources(GamEngineTests PRIVATE ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Lighting/ReflectionProbeCapture.cpp)
 target_sources(GamEngineTests PRIVATE VsmPagePolicyTests.cpp VsmFeedbackCacheTests.cpp)
 
+# CSG carving is dependency-free geometry: test it without the renderer.
+add_executable(MeshCarveTests MeshCarveTests.cpp DestructionTests.cpp FractureMemoryTests.cpp
+    ${PROJECT_SOURCE_DIR}/Engine/Source/Destruction/MeshCarve.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Destruction/Fracture.cpp
+    ${PROJECT_SOURCE_DIR}/Engine/Source/Destruction/StructuralGraph.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Destruction/WorldState.cpp
+    ${PROJECT_SOURCE_DIR}/Engine/Source/Destruction/Deformation.cpp)
+target_link_libraries(MeshCarveTests PRIVATE GTest::gtest_main)
+target_include_directories(MeshCarveTests PRIVATE "${PROJECT_SOURCE_DIR}/Engine/Include" ${GLM_INCLUDE_DIR})
+gameengine_enable_warnings(MeshCarveTests)
+
 add_executable(VsmPageCacheTests VsmPageCacheTests.cpp)
 target_link_libraries(VsmPageCacheTests PRIVATE Engine GTest::gtest_main)
 gameengine_enable_warnings(VsmPageCacheTests)
@@ -41,7 +50,7 @@ target_include_directories(RenderGraphTests PRIVATE "${PROJECT_SOURCE_DIR}/Engin
 gameengine_enable_warnings(RenderGraphTests)
 gameengine_enable_sanitizers(RenderGraphTests)
 
-add_executable(PhysicsMeshTests PhysicsMeshTests.cpp MeshLodTests.cpp PhysXPhysicsTests.cpp TextureCookerTests.cpp ScriptSystemTests.cpp ConsoleTests.cpp GlobalIlluminationBenchmark.cpp BistroBenchmark.cpp CameraControllerTests.cpp)
+add_executable(PhysicsMeshTests PhysicsMeshTests.cpp MeshLodTests.cpp PhysXPhysicsTests.cpp DestructionSceneTests.cpp DestructionMaterialTests.cpp TextureCookerTests.cpp ScriptSystemTests.cpp ConsoleTests.cpp GlobalIlluminationBenchmark.cpp BistroBenchmark.cpp CameraControllerTests.cpp)
 target_link_libraries(PhysicsMeshTests PRIVATE Engine GTest::gtest_main)
 gameengine_enable_warnings(PhysicsMeshTests)
 gameengine_enable_sanitizers(PhysicsMeshTests)
@@ -139,3 +148,34 @@ gameengine_enable_warnings(PluginManagerTests)
 gameengine_enable_sanitizers(PluginManagerTests)
 gameengine_copy_runtime_dependencies(PluginManagerTests)
 gtest_discover_tests(PluginManagerTests DISCOVERY_MODE PRE_TEST)
+
+# Neural scope weight-file reader and budget controller (no GPU needed).
+add_executable(NeuralScopeTests
+    NeuralScopeTests.cpp
+    ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/NeuralScope/NeuralScopeWeights.cpp)
+target_link_libraries(NeuralScopeTests PRIVATE GTest::gtest_main)
+target_include_directories(NeuralScopeTests PRIVATE "${PROJECT_SOURCE_DIR}/Engine/Include")
+gameengine_enable_warnings(NeuralScopeTests)
+gameengine_enable_sanitizers(NeuralScopeTests)
+gtest_discover_tests(NeuralScopeTests)
+
+# Neural scope capture / comparison on a real scene (GE_SCOPE_SCENE, GE_SCOPE_OUT, GE_SCOPE_TASK).
+add_executable(NeuralScopeBenchmark NeuralScopeBenchmark.cpp)
+target_link_libraries(NeuralScopeBenchmark PRIVATE Engine GTest::gtest_main)
+gameengine_enable_warnings(NeuralScopeBenchmark)
+gameengine_copy_runtime_dependencies(NeuralScopeBenchmark)
+add_dependencies(NeuralScopeBenchmark EngineShaders BrdfLutAsset)
+add_custom_command(TARGET NeuralScopeBenchmark POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${GAMEENGINE_SHADER_OUTPUT_DIR}" "$<TARGET_FILE_DIR:NeuralScopeBenchmark>/shaders"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:NeuralScopeBenchmark>/Assets/BRDF"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${GAMEENGINE_GAME_ROOT}/Assets/BRDF/brdf_lut.bin" "$<TARGET_FILE_DIR:NeuralScopeBenchmark>/Assets/BRDF/brdf_lut.bin"
+    COMMENT "Copying renderer assets for the neural scope benchmark")
+
+add_executable(MegascansMetadataTests
+    MegascansMetadataTests.cpp
+    ${PROJECT_SOURCE_DIR}/Engine/Source/Assets/MegascansMetadata.cpp)
+target_link_libraries(MegascansMetadataTests PRIVATE GTest::gtest_main)
+target_include_directories(MegascansMetadataTests PRIVATE "${PROJECT_SOURCE_DIR}/Engine/Include" "${PROJECT_SOURCE_DIR}/Engine/Source/Assets")
+gameengine_enable_warnings(MegascansMetadataTests)
+gameengine_enable_sanitizers(MegascansMetadataTests)
+gtest_discover_tests(MegascansMetadataTests)

@@ -1567,11 +1567,12 @@ void drawBulletImpactDiagnostics(Engine::ScenePreset& scene, const Engine::Rende
     auto* drawList = ImGui::GetWindowDrawList();
     bool shooterEnabled = false;
     scene.view().view<Engine::ScriptComponent>([&](const Engine::Entity, const Engine::ScriptComponent& script) {
-        shooterEnabled |= script.enabled && script.className == "PlayerShooter";
+        shooterEnabled |=
+            script.enabled && (script.className == "PlayerShooter" || script.className == "PlayerWeapon");
     });
     std::string status = "Bullet impacts: " + std::to_string(scene.physics().bulletImpacts().size()) + " / 128";
     if (!shooterEnabled)
-        status += " | Attach PlayerShooter to a GameObject to fire";
+        status += " | Attach PlayerShooter or PlayerWeapon to a GameObject to fire";
     else
         status += " | LMB: fire | yellow: latest | cyan: surface normal";
     drawList->PushClipRect(min, max, true);
@@ -1581,6 +1582,13 @@ void drawBulletImpactDiagnostics(Engine::ScenePreset& scene, const Engine::Rende
     drawList->AddText({min.x + 12.0F, min.y + 12.0F}, IM_COL32_WHITE, status.c_str());
     drawList->PopClipRect();
     Engine::Camera camera = sceneViewCamera(renderer, min, max);
+    // Through an optical sight the lens shows a second, narrow camera: marks
+    // inside the lens are projected through it, as the renderer composites it.
+    const Engine::ScopeOverlay scope = scene.scope();
+    const bool scoped = gameView && scope.enabled;
+    std::optional<Engine::Camera> scopeCamera;
+    ImVec2 lensCentre{};
+    float lensRadius = 0.0F;
     if (gameView) {
         const auto primary = scene.primaryViewCamera(16.0F / 9.0F);
         if (!primary) {
@@ -1590,6 +1598,35 @@ void drawBulletImpactDiagnostics(Engine::ScenePreset& scene, const Engine::Rende
         }
         // The embedded Game View uses 16:9 regardless of the authored camera aspect.
         camera = *primary;
+        const Engine::Entity cameraEntity = scene.findEntity(scene.primaryCamera().id());
+        if (scoped && cameraEntity != Engine::NullEntity) {
+            // Same construction as the renderer's updateScopeCamera() and scopeLensCentre().
+            constexpr float DegreesToRadians = 3.14159265358979F / 180.0F;
+            const auto& settings = scene.view().read<Engine::CameraComponent>(cameraEntity);
+            // View angles back from the main camera's basis (inverse of Camera::forward/right).
+            const Engine::Vec3 forward = primary->forward();
+            const float yaw = std::atan2(forward.z(), forward.x()) / DegreesToRadians;
+            const float pitch = std::asin(std::clamp(forward.y(), -1.0F, 1.0F)) / DegreesToRadians;
+            const Engine::Vec3 unrolledRight = Engine::cross(forward, Engine::Vec3{0.0F, 1.0F, 0.0F}).normalized();
+            const Engine::Vec3 unrolledUp = Engine::cross(unrolledRight, forward).normalized();
+            const float roll = std::atan2(Engine::dot(primary->right(), unrolledUp),
+                                          Engine::dot(primary->right(), unrolledRight)) /
+                               DegreesToRadians;
+            const float tanHalf = std::tan(settings.fieldOfView * 0.5F * DegreesToRadians);
+            const float lensHalfTan =
+                tanHalf * std::clamp(scope.radius * 2.0F, 0.02F, 1.0F) / std::max(scope.magnification, 1.0F);
+            scopeCamera.emplace(Engine::Degrees{2.0F * std::atan(lensHalfTan) / DegreesToRadians}, 1.0F,
+                                settings.nearClip, settings.farClip);
+            scopeCamera->setPosition(primary->position());
+            scopeCamera->setRotation(Engine::Degrees{yaw + scope.aimYaw}, Engine::Degrees{pitch + scope.aimPitch},
+                                     Engine::Degrees{roll});
+            const Engine::Vec3 axis = scopeCamera->forward();
+            const float along = std::max(Engine::dot(axis, primary->forward()), 1.0e-3F);
+            const float height = max.y - min.y;
+            lensCentre = {(min.x + max.x) * 0.5F + Engine::dot(axis, primary->right()) / along / (2.0F * tanHalf) * height,
+                          (min.y + max.y) * 0.5F - Engine::dot(axis, primary->up()) / along / (2.0F * tanHalf) * height};
+            lensRadius = scope.radius * height;
+        }
     }
     const glm::mat4 viewProjection = camera.projectionMatrix().native() * camera.viewMatrix().native();
     const auto project = [&](const Engine::Vec3 point, ImVec2& screen) {
@@ -1600,22 +1637,52 @@ void drawBulletImpactDiagnostics(Engine::ScenePreset& scene, const Engine::Rende
                   min.y + (clip.y / clip.w + 1.0F) * (max.y - min.y) * 0.5F};
         return true;
     };
+    const glm::mat4 scopeViewProjection =
+        scopeCamera ? scopeCamera->projectionMatrix().native() * scopeCamera->viewMatrix().native() : glm::mat4{1.0F};
+    const auto insideLens = [&](const ImVec2 screen) {
+        const float dx = screen.x - lensCentre.x;
+        const float dy = screen.y - lensCentre.y;
+        return dx * dx + dy * dy < lensRadius * lensRadius;
+    };
+    // The eyepiece bends the picture: the tonemap pass samples the scope image
+    // at offset * (1 + 0.045 r^2); invert that to place a mark on the lens.
+    const auto projectThroughLens = [&](const Engine::Vec3 point, ImVec2& screen) {
+        const glm::vec4 clip = scopeViewProjection * glm::vec4{point.native(), 1.0F};
+        if (clip.w <= 0.0F || clip.z < 0.0F || clip.z > clip.w)
+            return false;
+        const glm::vec2 picture{clip.x / clip.w, clip.y / clip.w};
+        glm::vec2 offset = picture;
+        for (int iteration = 0; iteration < 4; ++iteration)
+            offset = picture / (1.0F + 0.045F * glm::dot(offset, offset));
+        if (glm::dot(offset, offset) >= 1.0F)
+            return false;
+        screen = {lensCentre.x + offset.x * lensRadius, lensCentre.y + offset.y * lensRadius};
+        return true;
+    };
+    // A mark is drawn where the composited image shows its surface: inside
+    // the lens through the scope camera, elsewhere through the main view.
+    const auto projectMark = [&](const Engine::Vec3 point, ImVec2& screen) {
+        if (scopeCamera && projectThroughLens(point, screen))
+            return true;
+        return project(point, screen) && !(scopeCamera && insideLens(screen));
+    };
     drawList->PushClipRect(min, max, true);
     const auto impacts = scene.physics().bulletImpacts();
     for (std::size_t index = 0; index < impacts.size(); ++index) {
         const auto& impact = impacts[index];
         ImVec2 point;
-        if (!project(impact.point, point))
+        if (!projectMark(impact.point, point))
             continue;
         const ImU32 color = index + 1 == impacts.size() ? IM_COL32(255, 220, 55, 255) : IM_COL32(255, 80, 65, 230);
         drawList->AddCircle(point, 7.0F, IM_COL32(0, 0, 0, 220), 16, 4.0F);
         drawList->AddCircle(point, 7.0F, color, 16, 2.0F);
         drawList->AddCircleFilled(point, 2.5F, color);
         ImVec2 normalEnd;
-        if (project(impact.point + impact.normal * 0.25F, normalEnd))
+        if (projectMark(impact.point + impact.normal * 0.25F, normalEnd))
             drawList->AddLine(point, normalEnd, IM_COL32(65, 220, 255, 255), 2.0F);
     }
-    if (gameView) {
+    // Hip-fire marker only: the scope draws its own reticle.
+    if (gameView && !scoped) {
         const ImVec2 center{(min.x + max.x) * 0.5F, (min.y + max.y) * 0.5F};
         drawList->AddLine({center.x - 5.0F, center.y}, {center.x + 5.0F, center.y}, IM_COL32_WHITE);
         drawList->AddLine({center.x, center.y - 5.0F}, {center.x, center.y + 5.0F}, IM_COL32_WHITE);

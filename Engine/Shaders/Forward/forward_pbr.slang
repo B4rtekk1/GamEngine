@@ -11,6 +11,7 @@ import Common.HiZTrace;
 import Common.WetSurface;
 import Weather.RainOcclusionCommon;
 import Common.ScreenSpaceReflection;
+import Common.RayTracedReflectionQueue;
 
 // GENERATED_SHADER_GRAPH_DECLARATIONS
 
@@ -777,6 +778,12 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     float3 f0 = lerp(dielectricF0, albedo, metallic);
     float3 fresnel = fresnelSchlick(max(dot(halfway, viewDirection), 0.0), f0);
     float nDotV = max(dot(normal, viewDirection), 0.0);
+    // Megascans Fuzz: a grey sheen mask that brightens grazing angles, tinted
+    // by albedo. It is not part of the BRDF lobe, so it is added on top.
+    const float fuzzMask = material.extensionTextureIndices.w >= 0
+        ? materialTextures[NonUniformResourceIndex(material.extensionTextureIndices.w)].Sample(input.texCoord).r
+        : 0.0;
+    const float sheenLobe = fuzzMask * 0.5 * pow(1.0 - nDotV, 4.0);
     // Thin double-sided cards (leaves, ferns and grass-like glTF meshes) do
     // not have an opaque "back".  Their source winding is often arbitrary,
     // so use the incident-light magnitude on either face instead of letting
@@ -855,6 +862,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     }
     float3 direct = (diffuse + specular) * frame.lightDirectionIntensity.w *
                     frame.lightColor.rgb * nDotL * finalVisibility;
+    direct += sheenLobe * albedo * frame.lightDirectionIntensity.w * frame.lightColor.rgb * nDotL * finalVisibility;
     // A directional-light-only view needs neither the logarithmic cluster
     // lookup nor its dependent SSBO read. Probe-capable variants still load
     // the range when probes are present, even without local lights.
@@ -1079,6 +1087,13 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     prefiltered = resolveReflection(rayTracedReflection, screenSpaceReflection,
                                     localProbeReflection, skyReflection);
     const float3 resolvedReflection = prefiltered;
+#if !FORWARD_DEFERRED_SSR
+    // The probe/sky reflection without SSR: what the ray-traced half of the
+    // hybrid replaces where the inline trace could not.
+    const ReflectionCandidate noScreenSpaceReflection = {0.0, 0.0};
+    const float3 rtFallbackReflection = resolveReflection(rayTracedReflection, noScreenSpaceReflection,
+                                                          localProbeReflection, skyReflection);
+#endif
     float3 specularIbl = prefiltered * singleScatterSpecular;
     // Horizon specular occlusion (Filament-style): if normal mapping turns
     // the reflection vector below the geometric surface, no environment
@@ -1087,6 +1102,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     specularIbl *= horizon * horizon;
     if (disableSpecularIbl)
         specularIbl = 0.0;
+    specularIbl += sheenLobe * albedo * prefiltered;
     // Scene View has an independent render target and no matching GTAO
     // texture yet. Sampling the Game View result there mixes two unrelated
     // screen spaces and produces hard viewport-aligned seams.
@@ -1181,6 +1197,34 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
 #if FORWARD_OUTPUT_VELOCITY
     float2 previousNdc = input.previousClip.xy / input.previousClip.w;
     output.velocity = (input.currentNdc - previousNdc) * 0.5;
+#endif
+#if !FORWARD_DEFERRED_SSR && !FORWARD_VISIBILITY_RESOLVE
+    // Hybrid reflections: queue the share the inline trace left to the
+    // probe/sky for the ray-traced pass (Common/RayTracedReflectionQueue).
+    // `color` holds weight * lerp(fallback, ssr, confidence), so the pass
+    // adds weight * (1 - confidence) * rt * (traced - fallback).
+    {
+        const float residual = 1.0 - saturate(screenSpaceReflection.confidence);
+        bool rtQueued = ssrTraced && (frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_RT_REFLECTIONS) != 0u &&
+                        residual >= RT_REFLECTION_MIN_RESIDUAL && !IsHelperLane() &&
+                        (frame.pbrDebugView < PBR_DEBUG_ALBEDO || frame.pbrDebugView == PBR_DEBUG_REFLECTIONS ||
+                         frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE);
+        const uint2 rtPixel = uint2(input.position.xy);
+        if (rtQueued)
+            rtQueued = claimRtReflectionPixel(rtPixel, uint(frame.clusteredViewportNearFar.x),
+                                              frame.temporalSampleIndex + 1u);
+        RtReflectionRequest rtRequest;
+        rtRequest.pixel = rtPixel;
+        rtRequest.weight = frame.pbrDebugView == PBR_DEBUG_REFLECTIONS ? 1.0
+                           : frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE
+                               ? float3(-0.6, 1.0, 0.0)
+                               : singleScatterSpecular * (horizon * horizon * specularOcclusion);
+        rtRequest.weight *= residual;
+        rtRequest.fallback = rtFallbackReflection;
+        rtRequest.normal = normal;
+        rtRequest.roughness = roughness;
+        queueRtReflection(rtQueued, rtRequest);
+    }
 #endif
 #if FORWARD_DEFERRED_SSR
     // `color` holds specularIbl with the fallback reflection; the trace

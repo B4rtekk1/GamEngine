@@ -4,6 +4,7 @@
 #include "Engine/Core/Time.h"
 #include "Engine/Core/Transform.h"
 #include "Engine/ECS/Components/CameraComponent.h"
+#include "Engine/ECS/Components/CharacterControllerComponent.h"
 #include "Engine/ECS/Registry.h"
 #include "Engine/Input/Input.h"
 
@@ -23,6 +24,21 @@ constexpr float EditorCameraNearClip = 0.1F;
 constexpr float EditorCameraFarClip = 1000.0F;
 constexpr float EditorPanSpeed = 0.03F;
 constexpr float EditorFastMovementMultiplier = 4.0F;
+
+/** A camera on (or under) a character is driven by gameplay code, not the free-fly controls. */
+bool attachedToCharacter(const Registry& registry, Entity entity) {
+    for (std::size_t depth = 0; depth < registry.entityIndexCapacity(); ++depth) {
+        if (registry.has<CharacterControllerComponent>(entity))
+            return true;
+        if (!registry.has<ParentComponent>(entity))
+            return false;
+        const Entity parent = registry.get<ParentComponent>(entity).runtimeParent;
+        if (!registry.valid(parent) || parent == entity)
+            return false;
+        entity = parent;
+    }
+    return false;
+}
 } // namespace
 
 void CameraController::update(Registry& registry) {
@@ -47,6 +63,10 @@ void CameraController::update(Registry& registry) {
 
     if (activeCamera == nullptr) {
         camera_.reset();
+        return;
+    }
+    if (attachedToCharacter(registry, activeCameraEntity)) {
+        camera_ = makeSceneCamera(registry, activeCameraEntity);
         return;
     }
 

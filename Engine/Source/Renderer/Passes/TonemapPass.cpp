@@ -28,8 +28,24 @@ struct TonemapSettings {
     float maxBlurPixels;
     // Weight of the summed bloom mip chain.
     float bloom;
+    // Optical sight: magnification (0 disables), radius as a fraction of the
+    // screen height, 1 to draw the reticle.
+    float scopeMagnification;
+    float scopeRadius;
+    float scopeReticle;
+    // 1 when scopeImage holds this frame's rendered scope view; otherwise the
+    // lens magnifies the main image digitally.
+    float scopePicture;
+    // Eye position against the exit pupil (ScopeOverlay::eyeOffset*,
+    // eyeReliefError): lateral offset in lens radii and relief error 0..1.
+    float scopeEyeOffsetX;
+    float scopeEyeOffsetY;
+    float scopeEyeRelief;
+    // Lens centre from the screen centre, in screen heights (x right, y down).
+    float scopeCentreX;
+    float scopeCentreY;
 };
-static_assert(sizeof(TonemapSettings) == 68);
+static_assert(sizeof(TonemapSettings) == 104);
 
 // Mirrors Settings in auto_exposure.slang.
 struct ExposureSettings {
@@ -48,7 +64,8 @@ struct ExposureSettings {
 // jitter at edges into visible flicker.
 constexpr float TemporalSharpness = 0.5F;
 constexpr std::uint32_t SourceCount = 3;
-constexpr std::uint32_t FragmentBindingCount = 5;
+// Binding 5 is the optical sight's picture-in-picture image (Scene View target).
+constexpr std::uint32_t FragmentBindingCount = 6;
 
 bool isSrgbFormat(const VkFormat format) {
     return format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB ||
@@ -162,6 +179,8 @@ void TonemapPass::create(const VkPhysicalDevice physicalDevice, const VkDevice d
         pipeline_.create(device_, options);
 
         targetViews_ = swapchainViews;
+        fallbackSampler_ = hdrSampler;
+        fallbackView_ = hdrView;
 
         const std::array<VkDescriptorPoolSize, 2> poolSizes{{
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SourceCount * (FragmentBindingCount + 1)},
@@ -212,6 +231,8 @@ void TonemapPass::create(const VkPhysicalDevice physicalDevice, const VkDevice d
                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {hdrSampler, depths[index], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {exposure_.sampler(), exposure_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
+                {scopeSampler_ != VK_NULL_HANDLE ? scopeSampler_ : hdrSampler,
+                 scopeView_ != VK_NULL_HANDLE ? scopeView_ : hdrView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             }};
             std::array<VkWriteDescriptorSet, FragmentBindingCount + 2> writes{};
             for (std::uint32_t bindingIndex = 0; bindingIndex < FragmentBindingCount; ++bindingIndex) {
@@ -244,6 +265,28 @@ void TonemapPass::create(const VkPhysicalDevice physicalDevice, const VkDevice d
         destroy();
         throw;
     }
+}
+
+void TonemapPass::setScopeImage(const VkSampler sampler, const VkImageView view) {
+    const bool reset = view == VK_NULL_HANDLE || sampler == VK_NULL_HANDLE;
+    scopeSampler_ = reset ? VK_NULL_HANDLE : sampler;
+    scopeView_ = reset ? VK_NULL_HANDLE : view;
+    if (device_ == VK_NULL_HANDLE || descriptorSets_[0] == VK_NULL_HANDLE || fallbackView_ == VK_NULL_HANDLE)
+        return;
+    // The caller guarantees no frame in flight uses the sets (device idle).
+    // Without a scope image the binding keeps a valid view: the HDR source.
+    const VkDescriptorImageInfo image{reset ? fallbackSampler_ : sampler, reset ? fallbackView_ : view,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    std::array<VkWriteDescriptorSet, SourceCount> writes{};
+    for (std::uint32_t index = 0; index < SourceCount; ++index) {
+        writes[index] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[index].dstSet = descriptorSets_[index];
+        writes[index].dstBinding = FragmentBindingCount - 1;
+        writes[index].descriptorCount = 1;
+        writes[index].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[index].pImageInfo = &image;
+    }
+    vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
 void TonemapPass::destroy() noexcept {
@@ -286,8 +329,10 @@ void TonemapPass::recordExposure(const VkCommandBuffer commandBuffer, const Post
     if (!exposureInitialized_) {
         initializeExposure(commandBuffer);
     } else {
-        // The previous frame's display transform read the value.
-        imageBarrier(commandBuffer, exposure_.image(), VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        // The previous frame's display transform read the value (and the
+        // neural scope, recorded earlier in this frame, in compute).
+        imageBarrier(commandBuffer, exposure_.image(),
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
@@ -359,7 +404,16 @@ void TonemapPass::draw(const VkCommandBuffer commandBuffer, const VkImageView ta
         .focusDistance = settings.focusDistance,
         .aperture = std::max(settings.aperture, 0.0F),
         .maxBlurPixels = std::max(settings.maxBlurPixels, 0.0F),
-        .bloom = std::max(settings.bloom, 0.0F)};
+        .bloom = std::max(settings.bloom, 0.0F),
+        .scopeMagnification = scope_.enabled ? std::max(scope_.magnification, 1.0F) : 0.0F,
+        .scopeRadius = std::clamp(scope_.radius, 0.01F, 1.0F),
+        .scopeReticle = scope_.reticle ? 1.0F : 0.0F,
+        .scopePicture = scope_.enabled && scopePicture_ ? 1.0F : 0.0F,
+        .scopeEyeOffsetX = std::clamp(scope_.eyeOffsetX, -2.0F, 2.0F),
+        .scopeEyeOffsetY = std::clamp(scope_.eyeOffsetY, -2.0F, 2.0F),
+        .scopeEyeRelief = std::clamp(scope_.eyeReliefError, 0.0F, 1.0F),
+        .scopeCentreX = scopeCentre_[0],
+        .scopeCentreY = scopeCentre_[1]};
     vkCmdPushConstants(commandBuffer, pipeline_.layout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pushConstants),
                        &pushConstants);
     const VkViewport viewport{0.0F, 0.0F, static_cast<float>(extent.width), static_cast<float>(extent.height),

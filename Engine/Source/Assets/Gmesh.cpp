@@ -41,7 +41,7 @@ constexpr std::uint32_t contentVersion = 9;
 constexpr std::uint32_t VertexChunk = 1U << 16U;
 constexpr std::uint64_t maxBlobBytes = 1ULL << 36U;
 // 12: leaf-strewn ground materials are no longer classified as foliage.
-constexpr std::uint32_t FbxImporterVersion = 22; // 13: FBX emission; 14: Bistro glass; 16: Bistro lamp and window glow; 17: brighter string lights; 18: dimmer lamp glass; 19: transmissive Bistro glass; 20: glass reflectivity; 21: Bistro lamp and string-light glow halved; 22: interior facade duplicate dropped
+constexpr std::uint32_t FbxImporterVersion = 26; // 26: sidecar maps also used when the FBX names textures that are not on disk (UEFN exports); 25: Megascans sidecar Fuzz sheen and Specular F0 tint; 24: Megascans sidecar cavity multiplied into AO; 23: Megascans sidecar displacement and metadata scale; 13: FBX emission; 14: Bistro glass; 16: Bistro lamp and window glow; 17: brighter string lights; 18: dimmer lamp glass; 19: transmissive Bistro glass; 20: glass reflectivity; 21: Bistro lamp and string-light glow halved; 22: interior facade duplicate dropped
 constexpr std::uint32_t maxElements = 100'000'000;
 
 struct HeaderV1 {
@@ -497,7 +497,8 @@ std::filesystem::path texture_path(const std::filesystem::path& mesh, const std:
                  material.specularColorTexture == index || material.dirtTexture == index;
         normal |= material.normalTexture == index;
         scalar |=
-            material.aoTexture == index || material.opacityTexture == index || material.displacementTexture == index;
+            material.aoTexture == index || material.opacityTexture == index || material.displacementTexture == index ||
+            material.fuzzTexture == index;
         other |= material.metallicRoughnessTexture == index || material.translucencyTexture == index ||
                  material.specularTexture == index || material.transmissionTexture == index ||
                  material.thicknessTexture == index;
@@ -562,7 +563,8 @@ void separate_normal_images(Mesh& mesh) {
                              material.aoTexture == index || material.opacityTexture == index ||
                              material.displacementTexture == index || material.translucencyTexture == index ||
                              material.specularTexture == index || material.transmissionTexture == index ||
-                             material.thicknessTexture == index || material.dirtTexture == index;
+                             material.thicknessTexture == index || material.dirtTexture == index ||
+                             material.fuzzTexture == index;
         }
         if (!usedAsNormal || !usedElsewhere)
             continue;
@@ -1186,4 +1188,5 @@ bool cook_fbx_mesh(const std::filesystem::path& source, const std::filesystem::p
     return save_gmesh(output, mesh, summary == nullptr ? nullptr : &summary->gltf) &&
            CookCache::write_artifact_key(output, *key);
 }
+
 } // namespace Engine::Assets

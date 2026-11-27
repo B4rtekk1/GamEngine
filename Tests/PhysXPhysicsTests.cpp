@@ -1,5 +1,6 @@
 #include "Engine/Assets/Gmesh.h"
 #include "Engine/Core/SceneCamera.h"
+#include "Engine/ECS/Components/CharacterControllerComponent.h"
 #include "Engine/ECS/Components/MeshRendererComponent.h"
 #include "Engine/ECS/Components/RigidbodyRuntime.h"
 #include "Engine/ECS/Components/TerrainGrassComponent.h"
@@ -136,6 +137,340 @@ TEST(PhysXPhysics, DynamicBoxFallsAndRestsOnStaticGround) {
 
     EXPECT_NEAR(box.position().y(), 1.0F, 0.03F);
     EXPECT_LT(box.velocity().length(), 0.05F);
+}
+
+Engine::Entity addCharacter(Engine::Scene& scene, const Engine::Actor& actor,
+                            const Engine::CharacterControllerComponent& config = {}) {
+    const Engine::Entity entity = scene.findEntity(actor.id());
+    scene.editor().add<Engine::CharacterControllerComponent>(entity, config);
+    // The physics system adds runtime input/state; create input up front so
+    // tests can write it before the first step.
+    scene.editor().add<Engine::CharacterControllerInput>(entity);
+    return entity;
+}
+
+template <typename Func> void editInput(Engine::Scene& scene, const Engine::Entity entity, Func&& func) {
+    scene.editor().patch<Engine::CharacterControllerInput>(entity, std::forward<Func>(func));
+}
+
+const Engine::CharacterControllerState& characterState(Engine::Scene& scene, const Engine::Entity entity) {
+    return scene.editor().read<Engine::CharacterControllerState>(entity);
+}
+
+void stepCharacters(Engine::Scene& scene, Engine::PhysicsSystem& physics, const int steps) {
+    for (int step = 0; step < steps; ++step)
+        physics.update(scene, 1.0F / 60.0F);
+}
+
+TEST(CharacterController, FallsAndStandsOnGroundWithFootAtTransform) {
+    Engine::Scene scene;
+    const Engine::Actor ground = scene.createActor("Ground");
+    ground.setPosition({0.0F, -0.5F, 0.0F});
+    ground.addBoxCollider({20.0F, 0.5F, 20.0F});
+    const Engine::Actor player = scene.createActor("Player");
+    player.setPosition({0.0F, 2.0F, 0.0F});
+    const Engine::Entity entity = addCharacter(scene, player);
+
+    Engine::PhysicsSystem physics;
+    stepCharacters(scene, physics, 120);
+
+    const auto& state = characterState(scene, entity);
+    EXPECT_TRUE(state.grounded);
+    EXPECT_NEAR(player.position().y(), 0.0F, 0.02F);
+    EXPECT_NEAR(state.groundNormal.y(), 1.0F, 0.01F);
+    EXPECT_NEAR(state.currentHeight, 1.8F, 0.001F);
+}
+
+TEST(CharacterController, WalksAtDesiredVelocityAndIsStoppedByWalls) {
+    Engine::Scene scene;
+    const Engine::Actor ground = scene.createActor("Ground");
+    ground.setPosition({0.0F, -0.5F, 0.0F});
+    ground.addBoxCollider({20.0F, 0.5F, 20.0F});
+    const Engine::Actor wall = scene.createActor("Wall");
+    wall.setPosition({3.0F, 1.5F, 0.0F});
+    wall.addBoxCollider({0.25F, 1.5F, 5.0F});
+    const Engine::Actor player = scene.createActor("Player");
+    const Engine::Entity entity = addCharacter(scene, player);
+    Engine::PhysicsSystem physics;
+    stepCharacters(scene, physics, 10);
+
+    editInput(scene, entity, [](auto& input) { input.desiredVelocity = {2.0F, 0.0F, 0.0F}; });
+    stepCharacters(scene, physics, 30);
+    EXPECT_NEAR(player.position().x(), 1.0F, 0.05F);
+    EXPECT_NEAR(characterState(scene, entity).velocity.x(), 2.0F, 0.05F);
+
+    stepCharacters(scene, physics, 180);
+    // Wall face at x = 2.75, capsule radius 0.35 plus skin.
+    EXPECT_NEAR(player.position().x(), 2.75F - 0.35F, 0.06F);
+    EXPECT_TRUE(characterState(scene, entity).hitSides);
+    EXPECT_TRUE(characterState(scene, entity).grounded);
+}
+
+TEST(CharacterController, OpenGroundIsNotASideHitAndRotationDoesNotMove) {
+    Engine::Scene scene;
+    const Engine::Actor ground = scene.createActor("Ground");
+    ground.setPosition({0.0F, -0.5F, 0.0F});
+    ground.addBoxCollider({50.0F, 0.5F, 50.0F});
+    const Engine::Actor player = scene.createActor("Player");
+    const Engine::Entity entity = addCharacter(scene, player);
+    const Engine::Actor camera = scene.createCamera("Camera");
+    camera.setParent(player, Engine::ParentMode::KeepLocal);
+    camera.setPosition({0.0F, 1.65F, 0.0F});
+    Engine::PhysicsSystem physics;
+    stepCharacters(scene, physics, 30);
+    const Engine::Vec3 rest = player.position();
+
+    // Turning on the spot, as mouse look does every frame.
+    for (int step = 0; step < 120; ++step) {
+        player.setRotation({0.0F, static_cast<float>(step) * 3.0F, 0.0F});
+        physics.update(scene, 1.0F / 60.0F);
+        physics.interpolate(scene, 0.5F);
+    }
+    EXPECT_NEAR(player.position().x(), rest.x(), 0.001F);
+    EXPECT_NEAR(player.position().z(), rest.z(), 0.001F);
+
+    editInput(scene, entity, [](auto& input) { input.desiredVelocity = {4.0F, 0.0F, 0.0F}; });
+    for (int step = 0; step < 60; ++step) {
+        physics.update(scene, 1.0F / 60.0F);
+        EXPECT_FALSE(characterState(scene, entity).hitSides) << "step " << step;
+    }
+    EXPECT_NEAR(characterState(scene, entity).velocity.x(), 4.0F, 0.05F);
+}
+
+TEST(CharacterController, JumpsOnceAndReportsLanding) {
+    Engine::Scene scene;
+    const Engine::Actor ground = scene.createActor("Ground");
+    ground.setPosition({0.0F, -0.5F, 0.0F});
+    ground.addBoxCollider({20.0F, 0.5F, 20.0F});
+    const Engine::Actor player = scene.createActor("Player");
+    const Engine::Entity entity = addCharacter(scene, player);
+    Engine::PhysicsSystem physics;
+    stepCharacters(scene, physics, 10);
+
+    editInput(scene, entity, [](auto& input) {
+        input.jump = true;
+        input.jumpSpeed = 4.0F;
+    });
+    stepCharacters(scene, physics, 1);
+    EXPECT_FALSE(scene.editor().read<Engine::CharacterControllerInput>(entity).jump);
+    EXPECT_TRUE(characterState(scene, entity).jumped);
+
+    float apex = 0.0F;
+    bool landed = false;
+    for (int step = 0; step < 120 && !landed; ++step) {
+        stepCharacters(scene, physics, 1);
+        apex = std::max(apex, player.position().y());
+        landed = characterState(scene, entity).landed;
+    }
+    // v^2 / 2g = 0.815 m
+    EXPECT_NEAR(apex, 0.815F, 0.08F);
+    EXPECT_TRUE(landed);
+    EXPECT_GT(characterState(scene, entity).landingSpeed, 3.0F);
+}
+
+TEST(CharacterController, ClimbsStepsButNotWallsAndSticksWhenWalkingDown) {
+    Engine::Scene scene;
+    const Engine::Actor ground = scene.createActor("Ground");
+    ground.setPosition({0.0F, -0.5F, 0.0F});
+    ground.addBoxCollider({20.0F, 0.5F, 20.0F});
+    // A 0.3 m step from x = 1 to x = 3.
+    const Engine::Actor step = scene.createActor("Step");
+    step.setPosition({2.0F, 0.15F, 0.0F});
+    step.addBoxCollider({1.0F, 0.15F, 2.0F});
+    const Engine::Actor player = scene.createActor("Player");
+    const Engine::Entity entity = addCharacter(scene, player);
+    Engine::PhysicsSystem physics;
+    stepCharacters(scene, physics, 10);
+
+    editInput(scene, entity, [](auto& input) { input.desiredVelocity = {2.0F, 0.0F, 0.0F}; });
+    stepCharacters(scene, physics, 60); // x ~ 2: on the step
+    EXPECT_NEAR(player.position().y(), 0.3F, 0.03F);
+    stepCharacters(scene, physics, 45); // x ~ 3.5: stepped down again
+    EXPECT_NEAR(player.position().y(), 0.0F, 0.03F);
+    EXPECT_TRUE(characterState(scene, entity).grounded);
+}
+
+TEST(CharacterController, CrouchesAndOnlyStandsUpWithHeadRoom) {
+    Engine::Scene scene;
+    const Engine::Actor ground = scene.createActor("Ground");
+    ground.setPosition({0.0F, -0.5F, 0.0F});
+    ground.addBoxCollider({20.0F, 0.5F, 20.0F});
+    // A 1.4 m high tunnel ceiling from x = 2 to x = 6.
+    const Engine::Actor ceiling = scene.createActor("Ceiling");
+    ceiling.setPosition({4.0F, 1.6F, 0.0F});
+    ceiling.addBoxCollider({2.0F, 0.2F, 2.0F});
+    const Engine::Actor player = scene.createActor("Player");
+    const Engine::Entity entity = addCharacter(scene, player);
+    Engine::PhysicsSystem physics;
+    stepCharacters(scene, physics, 10);
+
+    editInput(scene, entity, [](auto& input) {
+        input.crouch = true;
+        input.desiredVelocity = {2.0F, 0.0F, 0.0F};
+    });
+    stepCharacters(scene, physics, 60); // x ~ 2: entering the tunnel crouched
+    EXPECT_TRUE(characterState(scene, entity).crouched);
+    EXPECT_NEAR(characterState(scene, entity).currentHeight, 1.2F, 0.001F);
+    stepCharacters(scene, physics, 30); // x ~ 3: inside
+
+    editInput(scene, entity, [](auto& input) {
+        input.crouch = false;
+        input.desiredVelocity = {};
+    });
+    stepCharacters(scene, physics, 10);
+    EXPECT_TRUE(characterState(scene, entity).crouched);
+
+    editInput(scene, entity, [](auto& input) { input.desiredVelocity = {-2.0F, 0.0F, 0.0F}; });
+    stepCharacters(scene, physics, 60); // back out at x ~ 1
+    EXPECT_FALSE(characterState(scene, entity).crouched);
+}
+
+TEST(CharacterController, TeleportsWhenGameplayWritesTransformAndPushesCrates) {
+    Engine::Scene scene;
+    const Engine::Actor ground = scene.createActor("Ground");
+    ground.setPosition({0.0F, -0.5F, 0.0F});
+    ground.addBoxCollider({20.0F, 0.5F, 20.0F});
+    const Engine::Actor crate = scene.createActor("Crate");
+    crate.setPosition({1.5F, 0.4F, 0.0F});
+    crate.addBoxCollider({0.4F, 0.4F, 0.4F});
+    crate.addRigidbody(Engine::RigidbodyComponent{.mass = 10.0F});
+    const Engine::Actor player = scene.createActor("Player");
+    const Engine::Entity entity = addCharacter(scene, player);
+    Engine::PhysicsSystem physics;
+    stepCharacters(scene, physics, 10);
+
+    editInput(scene, entity, [](auto& input) { input.desiredVelocity = {2.0F, 0.0F, 0.0F}; });
+    stepCharacters(scene, physics, 90);
+    EXPECT_GT(crate.position().x(), 1.8F);
+
+    editInput(scene, entity, [](auto& input) { input.desiredVelocity = {}; });
+    player.setPosition({-5.0F, 1.0F, 5.0F});
+    stepCharacters(scene, physics, 60);
+    EXPECT_NEAR(player.position().x(), -5.0F, 0.01F);
+    EXPECT_NEAR(player.position().z(), 5.0F, 0.01F);
+    EXPECT_NEAR(player.position().y(), 0.0F, 0.02F);
+}
+
+/**
+ * Mirrors the GhostSector ramps: rotated, scaled unit box colliders whose low
+ * edge sits flush with the ground. The low end is taken from the rendered
+ * transform (what the player sees), so a collider rotated differently from its
+ * mesh makes the character walk into the ramp's high end. Returns the highest
+ * foot height reached while walking up the visible slope.
+ */
+float walkUpRamp(const float angleDegrees, const float rampLength, const float centreY) {
+    Engine::Scene scene;
+    const Engine::Actor ground = scene.createActor("Ground");
+    ground.setPosition({0.0F, -0.5F, 0.0F});
+    ground.setScale({200.0F, 1.0F, 200.0F});
+    ground.addBoxCollider({0.5F, 0.5F, 0.5F});
+    const Engine::Actor ramp = scene.createActor("Ramp");
+    ramp.setPosition({0.0F, centreY, 0.0F});
+    ramp.setRotation({angleDegrees, 0.0F, 0.0F});
+    ramp.setScale({3.0F, 0.2F, rampLength});
+    ramp.addBoxCollider({0.5F, 0.5F, 0.5F});
+
+    // Rendered top-face edges at local z = +-0.5.
+    const glm::mat4 model = scene.editor().read<Engine::Transform>(scene.findEntity(ramp.id())).matrix().native();
+    const glm::vec4 plusEnd = model * glm::vec4{0.0F, 0.5F, 0.5F, 1.0F};
+    const glm::vec4 minusEnd = model * glm::vec4{0.0F, 0.5F, -0.5F, 1.0F};
+    const glm::vec4 low = plusEnd.y < minusEnd.y ? plusEnd : minusEnd;
+    const glm::vec4 high = plusEnd.y < minusEnd.y ? minusEnd : plusEnd;
+    const float direction = high.z > low.z ? 1.0F : -1.0F;
+
+    // The collider surface must follow the rendered slope.
+    const glm::vec4 middle = (low + high) * 0.5F;
+    const auto surface = scene.physics().raycast({middle.x, 10.0F, middle.z}, {0.0F, -1.0F, 0.0F}, 20.0F);
+    EXPECT_TRUE(surface);
+    if (surface)
+        EXPECT_NEAR(surface->point.y(), middle.y, 0.05F) << angleDegrees << " degree ramp collider is mirrored";
+
+    const Engine::Actor player = scene.createActor("Player");
+    player.setPosition({0.0F, 0.0F, low.z - direction * 2.0F});
+    const Engine::Entity entity = addCharacter(scene, player);
+    Engine::PhysicsSystem physics;
+    stepCharacters(scene, physics, 10);
+    editInput(scene, entity, [&](auto& input) { input.desiredVelocity = {0.0F, 0.0F, direction * 4.0F}; });
+    float highest = player.position().y();
+    // 1/120 s, the editor's fixed physics step.
+    for (int step = 0; step < 360; ++step) {
+        physics.update(scene, 1.0F / 120.0F);
+        highest = std::max(highest, player.position().y());
+    }
+    return highest;
+}
+
+TEST(CharacterController, WalksUpWalkableRampsButNotTooSteepOnes) {
+    // "Ramp 25deg (walkable)" from GhostSector: 6 m long, top ~2.5 m.
+    EXPECT_GT(walkUpRamp(25.0F, 6.0F, 1.1678548F), 2.0F);
+    // A 45 degree ramp (low edge flush with the ground) is still under the 50 degree default slope limit.
+    EXPECT_GT(walkUpRamp(45.0F, 4.0F, 1.3435F), 2.0F);
+    // "Ramp 60deg (too steep)": the character may not climb past the step offset.
+    EXPECT_LT(walkUpRamp(60.0F, 4.0F, 1.6320509F), 0.6F);
+}
+
+TEST(Transform, WorldRotationMatchesTheLocalEulerConvention) {
+    Engine::Scene scene;
+    const Engine::Actor parent = scene.createActor("Parent");
+    parent.setRotation({25.0F, -40.0F, 10.0F});
+    const Engine::Actor child = scene.createActor("Child");
+    child.setParent(parent, Engine::ParentMode::KeepLocal);
+    scene.updateTransforms();
+    const auto& rotation = scene.editor().read<Engine::Transform>(scene.findEntity(parent.id())).worldRotation();
+    EXPECT_NEAR(rotation.x(), 25.0F, 1.0e-3F);
+    EXPECT_NEAR(rotation.y(), -40.0F, 1.0e-3F);
+    EXPECT_NEAR(rotation.z(), 10.0F, 1.0e-3F);
+    // A parented child's world rotation composes as parent * local.
+    child.setRotation({0.0F, 30.0F, 0.0F});
+    scene.updateTransforms();
+    const auto& parentTransform = scene.editor().read<Engine::Transform>(scene.findEntity(parent.id()));
+    const auto& childTransform = scene.editor().read<Engine::Transform>(scene.findEntity(child.id()));
+    const Engine::Transform rebuilt{.rotation = childTransform.worldRotation()};
+    const glm::mat4 expected = parentTransform.matrix().native() *
+                               Engine::Transform{.rotation = {0.0F, 30.0F, 0.0F}}.matrix().native();
+    const glm::mat4 actual = rebuilt.matrix().native();
+    for (int column = 0; column < 3; ++column)
+        for (int row = 0; row < 3; ++row)
+            EXPECT_NEAR(actual[column][row], expected[column][row], 1.0e-4F) << column << "," << row;
+}
+
+TEST(CharacterController, IsHitByRaycastsAndCanBeExcludedAsShooter) {
+    Engine::Scene scene;
+    const Engine::Actor player = scene.createActor("Player");
+    player.setPosition({5.0F, -0.9F, 0.0F});
+    addCharacter(scene, player, Engine::CharacterControllerComponent{.gravityScale = 0.0F});
+    const auto hit = scene.physics().raycast({}, {1.0F, 0.0F, 0.0F}, 10.0F);
+    ASSERT_TRUE(hit);
+    EXPECT_EQ(hit->actor.id(), player.id());
+    // PhysX shrinks the CCT's query proxy to 80 % of the capsule (scaleCoeff).
+    EXPECT_NEAR(hit->point.x(), 5.0F - 0.35F * 0.8F, 0.02F);
+    EXPECT_FALSE(scene.physics().shootRay({5.0F, 0.0F, 0.0F}, {1.0F, 0.0F, 0.0F}, 10.0F, player.id()));
+}
+
+TEST(CharacterController, RoundTripsThroughSceneSerializer) {
+    Engine::Scene scene;
+    const Engine::Actor player = scene.createActor("Player");
+    addCharacter(scene, player,
+                 Engine::CharacterControllerComponent{.radius = 0.4F, .height = 1.85F, .crouchHeight = 1.1F,
+                                                      .stepOffset = 0.35F, .slopeLimit = 45.0F, .skinWidth = 0.03F,
+                                                      .pushForce = 100.0F, .gravityScale = 1.5F});
+    std::ostringstream saved;
+    Engine::SceneSerializer::save(scene, saved);
+    Engine::Scene loaded;
+    std::istringstream input{saved.str()};
+    Engine::SceneSerializer::load(loaded, input);
+    const auto loadedPlayer = loaded.findActor("Player");
+    ASSERT_TRUE(loadedPlayer.valid());
+    const auto& character =
+        loaded.editor().read<Engine::CharacterControllerComponent>(loaded.findEntity(loadedPlayer.id()));
+    EXPECT_FLOAT_EQ(character.radius, 0.4F);
+    EXPECT_FLOAT_EQ(character.height, 1.85F);
+    EXPECT_FLOAT_EQ(character.crouchHeight, 1.1F);
+    EXPECT_FLOAT_EQ(character.stepOffset, 0.35F);
+    EXPECT_FLOAT_EQ(character.slopeLimit, 45.0F);
+    EXPECT_FLOAT_EQ(character.skinWidth, 0.03F);
+    EXPECT_FLOAT_EQ(character.pushForce, 100.0F);
+    EXPECT_FLOAT_EQ(character.gravityScale, 1.5F);
 }
 
 TEST(PhysXPhysics, PipelinedSimulationMatchesSynchronousStepsOneUpdateLater) {
@@ -374,6 +709,25 @@ TEST(Scene, KeepsExactlyOneMainDirectionalLightWithoutDisablingOthers) {
     EXPECT_THROW(scene.setActiveDirectionalLight(Engine::NullEntity), std::invalid_argument);
 }
 
+TEST(Scene, ChildrenSurviveReloadingTheSameSnapshot) {
+    Engine::Scene scene;
+    const auto player = scene.createActor("Player");
+    const auto camera = scene.createCamera("PlayerCamera");
+    camera.setParent(player, Engine::ParentMode::KeepLocal);
+    ASSERT_EQ(player.children().size(), 1U);
+    std::ostringstream snapshot;
+    Engine::SceneSerializer::save(scene, snapshot);
+    // Play mode reloads the same snapshot every time it starts and stops.
+    for (int reload = 0; reload < 3; ++reload) {
+        std::istringstream input{snapshot.str()};
+        Engine::SceneSerializer::load(scene, input);
+        const auto reloadedPlayer = scene.findActor("Player");
+        ASSERT_TRUE(reloadedPlayer.valid());
+        ASSERT_EQ(reloadedPlayer.children().size(), 1U) << "reload " << reload;
+        EXPECT_EQ(reloadedPlayer.children().front().id(), scene.findActor("PlayerCamera").id());
+    }
+}
+
 TEST(Scene, RetainsTheLastPrimaryCameraWhenDestroyed) {
     Engine::Scene scene;
     auto first = scene.createCameraActor("Main camera");
@@ -486,6 +840,58 @@ TEST(SceneSerializer, StoresProjectMeshAssetsRelativeToTheAssetRoot) {
     ASSERT_NE(resource, nullptr);
     EXPECT_EQ(resource->sourcePath, (moved / "Assets" / "Models" / "Cube.gmesh").lexically_normal());
     EXPECT_GT(resource->metadata.vertexCount, 0U);
+    std::filesystem::remove_all(base, error);
+}
+
+// A scene naming a .gmesh that is missing (deleted, or failed to load once)
+// still loads, and saving it must keep the MESH_ASSET reference: writing the
+// placeholder as an empty inline MESH would lose the asset for good.
+TEST(SceneSerializer, KeepsMissingMeshAssetReferenceWhenResaved) {
+    const auto base = std::filesystem::temp_directory_path() / "gameengine-missing-mesh-test";
+    std::error_code error;
+    std::filesystem::remove_all(base, error);
+    std::filesystem::create_directories(base / "Assets" / "Models");
+    std::filesystem::create_directories(base / "Assets" / "Scenes");
+    std::ofstream{base / "GamEngine.project"}
+        << "name = Missing\nasset_root = Assets\nstartup_scene = Assets/Scenes/Main.scene\n";
+
+    Engine::Scene authoring;
+    const auto cube = authoring.createCube("Cube", Engine::PBRMaterial{});
+    const auto source =
+        authoring.editor().read<Engine::MeshRendererComponent>(authoring.findEntity(cube.id())).mesh.source();
+    ASSERT_NE(source, nullptr);
+    const auto meshPath = base / "Assets" / "Models" / "Missing.gmesh";
+    ASSERT_TRUE(Engine::Assets::save_gmesh(meshPath, *source));
+
+    Engine::Scene scene;
+    const auto actor = scene.createCube("Asset cube", Engine::PBRMaterial{});
+    const auto asset = Engine::Assets::load_gmesh(meshPath);
+    ASSERT_NE(asset, nullptr);
+    scene.editor().patch<Engine::MeshRendererComponent>(scene.findEntity(actor.id()),
+                                                        [&](auto& renderer) { renderer.mesh = asset; });
+    const auto scenePath = base / "Assets" / "Scenes" / "Main.scene";
+    ASSERT_NO_THROW(scene.save(scenePath));
+    const std::string assetLine = "MESH_ASSET 0 \"Models/Missing.gmesh\"";
+    const auto readText = [&] {
+        std::ifstream written{scenePath};
+        return std::string{std::istreambuf_iterator<char>{written}, {}};
+    };
+    ASSERT_NE(readText().find(assetLine), std::string::npos);
+
+    // The asset disappears; the scene still loads and keeps the reference.
+    std::filesystem::remove(meshPath);
+    Engine::Scene loaded;
+    ASSERT_NO_THROW(loaded.load(scenePath));
+    const auto restored = loaded.findEntity(loaded.findActor("Asset cube").id());
+    const auto resource = loaded.editor().read<Engine::MeshRendererComponent>(restored).mesh.resource();
+    ASSERT_NE(resource, nullptr);
+    EXPECT_EQ(resource->sourcePath, meshPath.lexically_normal());
+    EXPECT_EQ(resource->metadata.vertexCount, 0U);
+
+    ASSERT_NO_THROW(loaded.save(scenePath));
+    const std::string resaved = readText();
+    EXPECT_NE(resaved.find(assetLine), std::string::npos) << resaved;
+    EXPECT_EQ(resaved.find("MESH 0 0 0"), std::string::npos) << resaved;
     std::filesystem::remove_all(base, error);
 }
 
@@ -1143,3 +1549,4 @@ TEST(Scene, StandardFactoriesReturnActors) {
 }
 
 } // namespace
+

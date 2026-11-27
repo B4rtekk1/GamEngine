@@ -1,6 +1,8 @@
 // Screen-space reflections: Hi-Z traced like GlassPass (Common/HiZTrace),
 // against this frame's depth; the hit is reprojected into the previous
-// frame, whose lit colour is blurred by the roughness cone.
+// frame, whose lit colour is blurred by the roughness cone. They are the
+// first half of the hybrid SSR + ray-traced reflections
+// (Common/RayTracedReflectionQueue.slang).
 //
 // Shared by the raster forward programs, which trace inline, and the
 // visibility-buffer reflection pass (Forward/visibility_ssr.slang), which
@@ -106,3 +108,4 @@ SsrRequest unpackSsrRequest(uint4 packed)
 static const uint SsrDispatchBase = 4u * 4u;
 static const uint SsrDispatchCount = SsrDispatchBase + 3u;
 static const uint SsrThreads = 128u;
+

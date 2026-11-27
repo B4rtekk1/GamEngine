@@ -2,6 +2,8 @@
 
 #include "Engine/ECS/Components/ColliderComponent.h"
 #include "Engine/ECS/Components/ProceduralCloudComponent.h"
+#include "Engine/ECS/Components/CharacterControllerComponent.h"
+#include "Engine/ECS/Components/DestructibleComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
 #include "Engine/ECS/Components/SmokeEmitterComponent.h"
 #include "Engine/ECS/Components/TerrainComponent.h"
@@ -71,6 +73,11 @@ void registerBuiltinComponents() {
 
         registerStandard("Collider", "Physics", "Adds PhysX collision geometry.", Engine::ColliderComponent{});
         registerStandard("Rigidbody", "Physics", "Adds PhysX rigid-body simulation.", Engine::RigidbodyComponent{});
+        registerStandard("Character Controller", "Physics", "Walking capsule for players and NPCs (PhysX CCT).",
+                         Engine::CharacterControllerComponent{});
+        registerStandard("Destructible", "Physics",
+                         "Breaks into chunks that collapse, come to rest and persist with the world state.",
+                         Engine::DestructibleComponent{});
         registerStandard("Smoke Emitter", "Effects", "Emits GPU-simulated smoke particles.",
                          Engine::SmokeEmitterComponent{});
         registerStandard("Light", "Rendering", "Adds a directional, point, or spot light.", Engine::LightComponent{});

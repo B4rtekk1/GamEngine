@@ -225,6 +225,89 @@ VkDeviceAddress AccelerationStructureManager::ensureScratch(Buffer& buffer, VkDe
     const VkDeviceAddress alignment = static_cast<VkDeviceAddress>(scratchAlignment_);
     return (base + alignment - 1) & ~(alignment - 1);
 }
+bool AccelerationStructureManager::addBlases(VkCommandBuffer cmd, std::span<const MeshBuildInput> meshes) {
+    if (!device_ || !cmd)
+        throw std::logic_error("Acceleration structure manager is not initialized");
+    std::vector<BlasKey> order;
+    std::unordered_map<BlasKey, std::vector<const MeshBuildInput*>, BlasKeyHash> groups;
+    for (const auto& m : meshes) {
+        if (!m.key.mesh || !m.vertexAddress || !m.indexAddress || !m.vertexCount || m.indexCount < 3 ||
+            blases_.contains(m.key))
+            continue;
+        auto [it, inserted] = groups.try_emplace(m.key);
+        if (inserted)
+            order.push_back(m.key);
+        it->second.push_back(&m);
+    }
+    if (order.empty())
+        return true;
+    struct Pending {
+        BlasKey key;
+        std::vector<VkAccelerationStructureGeometryKHR> geometries;
+        std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
+        VkAccelerationStructureBuildSizesInfoKHR sizes;
+    };
+    std::vector<Pending> pending;
+    VkDeviceSize maxScratch{};
+    for (const BlasKey& key : order) {
+        Pending entry{key, {}, {}, {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR}};
+        std::vector<uint32_t> primitiveCounts;
+        for (const MeshBuildInput* m : groups.at(key)) {
+            VkAccelerationStructureGeometryTrianglesDataKHR t{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
+            t.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            t.vertexData.deviceAddress = m->vertexAddress;
+            t.vertexStride = sizeof(GpuVertex);
+            t.maxVertex = m->firstVertex + m->vertexCount - 1;
+            t.indexType = VK_INDEX_TYPE_UINT32;
+            t.indexData.deviceAddress = m->indexAddress;
+            VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+            g.geometry.triangles = t;
+            entry.geometries.push_back(g);
+            entry.ranges.push_back({.primitiveCount = m->indexCount / 3});
+            primitiveCounts.push_back(m->indexCount / 3);
+        }
+        VkAccelerationStructureBuildGeometryInfoKHR b{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        b.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        b.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        b.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        b.geometryCount = static_cast<uint32_t>(entry.geometries.size());
+        b.pGeometries = entry.geometries.data();
+        getBuildSizes_(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &b, primitiveCounts.data(),
+                       &entry.sizes);
+        maxScratch = std::max(maxScratch, entry.sizes.buildScratchSize);
+        pending.push_back(std::move(entry));
+    }
+    // Earlier frames may still be building with this scratch: never
+    // reallocate it here.
+    if (blasScratch_.handle() == VK_NULL_HANDLE || blasScratch_.size() < maxScratch + scratchAlignment_)
+        return false;
+    const VkDeviceAddress scratchAddress = ensureScratch(blasScratch_, maxScratch);
+    // Order against any build that used the scratch earlier on this queue.
+    buildBarrier(cmd, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+    for (const auto& p : pending) {
+        auto& s = blases_[p.key];
+        createStructure(s, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, p.sizes.accelerationStructureSize);
+        VkAccelerationStructureBuildGeometryInfoKHR b{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        b.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        b.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        b.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        b.geometryCount = static_cast<uint32_t>(p.geometries.size());
+        b.pGeometries = p.geometries.data();
+        b.dstAccelerationStructure = s.handle;
+        b.scratchData.deviceAddress = scratchAddress;
+        const VkAccelerationStructureBuildRangeInfoKHR* rs[] = {p.ranges.data()};
+        cmdBuild_(cmd, 1, &b, rs);
+        buildBarrier(cmd, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                              VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+    }
+    for (auto& f : frames_)
+        f.tlasBuilt = false;
+    return true;
+}
+
 void AccelerationStructureManager::rebuildBlases(VkCommandBuffer cmd, std::span<const MeshBuildInput> meshes) {
     if (!device_ || !cmd)
         throw std::logic_error("Acceleration structure manager is not initialized");
@@ -354,7 +437,10 @@ void AccelerationStructureManager::updateTlas(VkCommandBuffer cmd, uint32_t inde
             throw std::out_of_range("TLAS instance custom index exceeds 24 bits");
         VkAccelerationStructureInstanceKHR r{};
         std::memcpy(r.transform.matrix, i.transform.data(), sizeof(r.transform.matrix));
+        if (i.sbtOffset >= (1U << 24U))
+            throw std::out_of_range("TLAS instance SBT offset exceeds 24 bits");
         r.instanceCustomIndex = i.customIndex;
+        r.instanceShaderBindingTableRecordOffset = i.sbtOffset;
         r.mask = i.mask;
         r.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         r.accelerationStructureReference = address;

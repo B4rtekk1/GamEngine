@@ -14,6 +14,7 @@ Renderer::Renderer(RenderConfig config)
       configuredSurface_(config.surface), fogSettings_(config.fog), configuredFog_(config.fog),
       state_(std::make_unique<State>()) {
     configuredGlobalIllumination_ = globalIllumination();
+    setScopeRenderSettings(config.scope);
 }
 
 void Renderer::setOptimizationFeatures(RenderOptimizationFeatures features) noexcept {
@@ -95,7 +96,7 @@ LocalShadowBackend Renderer::localShadowBackend() const noexcept {
 }
 
 bool Renderer::nvidiaLocalShadowsSupported() const noexcept {
-    return backend_ && backend_->localLightShadowPass.clusterTracing();
+    return backend_ && backend_->mainView.localLightShadowPass.clusterTracing();
 }
 
 bool Renderer::nvidiaLocalShadowsActive() const noexcept {
@@ -103,7 +104,7 @@ bool Renderer::nvidiaLocalShadowsActive() const noexcept {
 }
 
 bool Renderer::contactShadowsActive() const noexcept {
-    return backend_ && backend_->rtContactActive;
+    return backend_ && backend_->mainView.rtContactActive;
 }
 
 void Renderer::setRtContactShadowSettings(const RtContactShadowSettings& settings) noexcept {
@@ -228,6 +229,32 @@ bool Renderer::takeHdrCapture(std::uint32_t& width, std::uint32_t& height, std::
     backend_->hdrCaptureReady = false;
     return true;
 }
+void Renderer::setScopeRenderSettings(const ScopeRenderSettings& settings) noexcept {
+    ScopeRenderSettings clamped = settings;
+    clamped.inputScale = std::clamp(clamped.inputScale, 0.25F, 1.0F);
+    clamped.detailStrength = std::clamp(clamped.detailStrength, 0.0F, 2.0F);
+    scopeRenderSettings_ = clamped;
+    if (backend_)
+        backend_->scopeRenderSettings = clamped;
+}
+const ScopeRenderSettings& Renderer::scopeRenderSettings() const noexcept {
+    return scopeRenderSettings_;
+}
+std::string Renderer::scopeRenderStatus() const {
+    return backend_ ? backend_->scopeRenderStatus() : std::string{"renderer not initialized"};
+}
+void Renderer::requestScopeCapture() noexcept {
+    if (backend_)
+        backend_->scopeCaptureRequested = true;
+}
+bool Renderer::takeScopeCapture(ScopeCapture& capture) {
+    if (!backend_ || !backend_->scopeCaptureReady)
+        return false;
+    capture = std::move(backend_->scopeCaptureResult);
+    backend_->scopeCaptureResult = {};
+    backend_->scopeCaptureReady = false;
+    return true;
+}
 void Renderer::requestFrameCapture() noexcept {
     if (backend_)
         backend_->frameCaptureRequested = true;
@@ -244,7 +271,7 @@ bool Renderer::takeFrameCapture(std::uint32_t& width, std::uint32_t& height, std
 VsmStatistics Renderer::vsmStatistics() const noexcept {
     if (!backend_)
         return {};
-    const auto& stats = backend_->shadowPass.cacheStatistics();
+    const auto& stats = backend_->mainView.shadowPass.cacheStatistics();
     return {.newPages = stats.newPages,
             .refreshedPages = stats.refreshedPages,
             .dirtyMarkedPages = stats.dirtyMarkedPages,
@@ -352,10 +379,10 @@ void Renderer::initializeCore(Scene& scene, void* nativeWindow) {
         scene, window, optimizationFeatures_, renderPath_, antialiasingLevel_, shadowQuality_, rtContactShadowSettings_,
         gtaoQuality_, gtaoDebugView_, pbrDebugView_, iblQuality_, shadowDebugView_, grassSettings_, ssgiSettings_,
         ddgiSettings_, postProcessSettings_, surfaceSettings_, fogSettings_, state_->projectRoot,
-        state_->assetManager, state_->forwardPass, state_->skyPass, state_->tonemapPass, state_->temporalAaPass,
-        state_->bloomPass, state_->gtaoPass, state_->particlePipeline, state_->canvasRenderer, editorUiBackend_);
+        state_->assetManager, state_->tonemapPass, state_->bloomPass, state_->particlePipeline, state_->canvasRenderer, editorUiBackend_);
     // Before initializeCore(), which loads the cached Auto decision.
     backend_->setLocalShadowBackend(localShadowBackend_);
+    backend_->scopeRenderSettings = scopeRenderSettings_;
     backend_->initializeCore();
 }
 

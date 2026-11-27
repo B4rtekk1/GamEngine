@@ -130,7 +130,7 @@ void computeMeshletBinOffsets() {
 }
 
 void uploadMeshletBinOffsets() {
-    for (Buffer& buffer : meshletIndexedDrawCountBuffers) {
+    for (Buffer& buffer : view->meshletIndexedDrawCountBuffers) {
         if (buffer.handle() == VK_NULL_HANDLE)
             continue;
         buffer.uploadDeviceLocal(meshletBinOffsets.data(), sizeof(meshletBinOffsets),
@@ -177,8 +177,8 @@ void uploadMeshletBinOffsets() {
             shadowRequired.instances[category] > shadowPageInstanceCapacity[category])
             return false;
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
-        if (cullingObjectBuffers[frame].size() < objectBytes || visibleInstanceBuffers[frame].size() < visibleBytes ||
-            indirectBuffers[frame].size() < indirectBytes || foliageIndirectBuffers[frame].size() < indirectBytes)
+        if (cullingObjectBuffers[frame].size() < objectBytes || view->visibleInstanceBuffers[frame].size() < visibleBytes ||
+            view->indirectBuffers[frame].size() < indirectBytes || view->foliageIndirectBuffers[frame].size() < indirectBytes)
             return false;
     }
     return true;
@@ -192,7 +192,7 @@ void uploadMeshletBinOffsets() {
 void initializeHiZLayouts() {
     std::array<VkImageMemoryBarrier2, MAX_FRAMES_IN_FLIGHT> barriers{};
     std::uint32_t barrierCount = 0;
-    for (const auto& hiZBuffer : hiZBuffers) {
+    for (const auto& hiZBuffer : view->hiZBuffers) {
         if (hiZBuffer.image() == VK_NULL_HANDLE)
             continue;
         auto& barrier = barriers[barrierCount++];
@@ -253,14 +253,718 @@ void ensureMeshletDrawLayout() {
         throw std::runtime_error("Could not create mesh-shader meshlet descriptor-set layout");
 }
 
+// Grass culling lists and their uniforms: one set per view.
+void createGrassRenderLists(GrassRenderLists& lists, Buffer& classifyUniform, Buffer& packedCullUniform,
+                            std::array<Buffer, 3>& packedStreamUniforms) {
+    const std::uint32_t zero = 0;
+    const std::size_t grassCapacity = std::max<std::size_t>(1, sceneGpu.grassInstances.size());
+    std::vector<std::uint32_t> emptyVisibleGrass(grassCapacity, 0U);
+    std::vector<VkDrawIndexedIndirectCommand> emptyGrassList(std::max<std::size_t>(1, sceneGpu.grassClusters.size()));
+    lists.visibleInstances.createDeviceLocal(vulkanDevice.physical(), device, emptyVisibleGrass.data(),
+                                             sizeof(std::uint32_t) * grassCapacity,
+                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                             commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    const std::array<std::uint32_t, 3> zeroDispatchCounts{};
+    lists.visibleCount.createDeviceLocal(vulkanDevice.physical(), device, zeroDispatchCounts.data(),
+                                         sizeof(zeroDispatchCounts),
+                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                         commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    const std::size_t clusterCapacity = std::max<std::size_t>(1, sceneGpu.grassClusters.size());
+    std::vector<std::uint32_t> emptyVisibleClusters(clusterCapacity, 0U);
+    lists.visibleClusters.createDeviceLocal(vulkanDevice.physical(), device, emptyVisibleClusters.data(),
+                                            sizeof(std::uint32_t) * clusterCapacity,
+                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    lists.visibleClusterCount.createDeviceLocal(vulkanDevice.physical(), device, &zero, sizeof(zero),
+                                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    const auto maxClusterInstances =
+        std::max_element(sceneGpu.grassClusters.begin(), sceneGpu.grassClusters.end(),
+                         [](const auto& a, const auto& b) { return a.instanceRange.y < b.instanceRange.y; });
+    const GrassBladeDispatchData bladeDispatch{
+        maxClusterInstances == sceneGpu.grassClusters.end() ? 1U : (maxClusterInstances->instanceRange.y + 63U) / 64U,
+        0U, 1U};
+    lists.bladeCullDispatch.createDeviceLocal(vulkanDevice.physical(), device, &bladeDispatch, sizeof(bladeDispatch),
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                              commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    const std::array<GrassBladeDispatchData, 3> emptyDispatches{};
+    lists.dispatchIndirect.createDeviceLocal(
+        vulkanDevice.physical(), device, emptyDispatches.data(), sizeof(emptyDispatches),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    for (Buffer* buffer : {&lists.mainVisibleInstances, &lists.shadowVisibleInstances, &lists.velocityVisibleInstances})
+        buffer->createDeviceLocal(vulkanDevice.physical(), device, emptyVisibleGrass.data(),
+                                  sizeof(std::uint32_t) * grassCapacity,
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
+                                  vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    std::array<std::uint32_t, 3> zeroStreamCounts{};
+    lists.classifyCounts.createDeviceLocal(vulkanDevice.physical(), device, zeroStreamCounts.data(),
+                                           sizeof(zeroStreamCounts),
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                           commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    std::vector<std::uint32_t> zeroBins(clusterCapacity, 0U);
+    for (uint32_t stream = 0; stream < 3; ++stream) {
+        for (Buffer* buffer : {&lists.binCounts[stream], &lists.binOffsets[stream], &lists.binCursors[stream]})
+            buffer->createDeviceLocal(vulkanDevice.physical(), device, zeroBins.data(),
+                                      sizeof(std::uint32_t) * clusterCapacity,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        lists.drawInstances[stream].createDeviceLocal(
+            vulkanDevice.physical(), device, emptyVisibleGrass.data(), sizeof(std::uint32_t) * grassCapacity,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
+            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    }
+    classifyUniform.createHostVisible(vulkanDevice.physical(), device, sizeof(GrassClassifyUniformData),
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
+    packedCullUniform.createHostVisible(vulkanDevice.physical(), device, sizeof(GrassPackedCullUniformData),
+                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
+    for (Buffer& buffer : packedStreamUniforms)
+        buffer.createHostVisible(vulkanDevice.physical(), device, sizeof(GrassPackedStreamUniformData),
+                                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
+    for (Buffer* buffer : {&lists.mainIndirect, &lists.shadowIndirect, &lists.velocityIndirect})
+        buffer->createDeviceLocal(vulkanDevice.physical(), device, emptyGrassList.data(),
+                                  sizeof(VkDrawIndexedIndirectCommand) * emptyGrassList.size(),
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+    for (Buffer* buffer : {&lists.mainDrawCount, &lists.shadowDrawCount, &lists.velocityDrawCount})
+        buffer->createDeviceLocal(vulkanDevice.physical(), device, &zero, sizeof(zero),
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+}
+
+// Storage buffers at bindings 0..n-1, then an optional uniform buffer.
+void writeBufferSet(const VkDescriptorSet set, std::initializer_list<VkBuffer> storageBuffers,
+                    const VkBuffer uniformBuffer) const {
+    std::vector<VkDescriptorBufferInfo> infos;
+    infos.reserve(storageBuffers.size() + (uniformBuffer != VK_NULL_HANDLE ? 1 : 0));
+    for (const VkBuffer buffer : storageBuffers)
+        infos.push_back({buffer, 0, VK_WHOLE_SIZE});
+    if (uniformBuffer != VK_NULL_HANDLE)
+        infos.push_back({uniformBuffer, 0, VK_WHOLE_SIZE});
+    std::vector<VkWriteDescriptorSet> writes(infos.size());
+    for (std::uint32_t binding = 0; binding < writes.size(); ++binding) {
+        writes[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                           .dstSet = set,
+                           .dstBinding = binding,
+                           .descriptorCount = 1,
+                           .descriptorType = uniformBuffer != VK_NULL_HANDLE && binding + 1 == writes.size()
+                                                 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                                 : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           .pBufferInfo = &infos[binding]};
+    }
+    vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+}
+
+void writeClusterSet(const std::uint32_t frame, VkDescriptorSet set, VkBuffer frameUniform, VkBuffer ranges,
+                     VkBuffer indices, VkBuffer clusteredUniform, VkBuffer probes) const {
+    const VkDescriptorBufferInfo infos[] = {{frameUniform, 0, sizeof(UniformBufferObject)},
+                                            {ranges, 0, VK_WHOLE_SIZE},
+                                            {indices, 0, VK_WHOLE_SIZE},
+                                            {clusteredUniform, 0, sizeof(ClusteredLightingUniforms)},
+                                            {probes, 0, VK_WHOLE_SIZE},
+                                            {localLightBuffers[frame].handle(), 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet writes[6]{};
+    for (uint32_t binding = 0; binding < 6; ++binding) {
+        writes[binding] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                           nullptr,
+                           set,
+                           binding,
+                           0,
+                           1,
+                           binding == 0 || binding == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                                        : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           nullptr,
+                           &infos[binding],
+                           nullptr};
+    }
+    vkUpdateDescriptorSets(device, 6, writes, 0, nullptr);
+}
+
+struct CullingSetUpdate {
+    VkDescriptorSet set;
+    const Buffer& indirectBuffer;
+    const Buffer& countBuffer;
+    const Buffer& uniformBuffer;
+    const Buffer& candidateBuffer;
+    const Buffer& candidateCountBuffer;
+    const Buffer& candidateDispatchBuffer;
+    const Buffer& pageWorkBuffer;
+    const Buffer& shadowTransformBuffer;
+    const Buffer& shadowTransformCountBuffer;
+    const Buffer& shadowMaterialBuffer;
+    const Buffer& shadowVisibleInstanceBuffer;
+    const Buffer& meshletObjectBuffer;
+    const Buffer& meshletObjectCountBuffer;
+};
+void writeCullingSet(const std::uint32_t frame, const VkDescriptorImageInfo& hiZInfo,
+                     const CullingSetUpdate& update) const {
+    constexpr std::size_t cullingDescriptorBindingCount = 17;
+    const VkDescriptorBufferInfo objectInfo{cullingObjectBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo indirectInfo{update.indirectBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo countInfo{update.countBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo uniformInfo{update.uniformBuffer.handle(), 0, sizeof(Culling::CullingUniformData)};
+    const VkDescriptorBufferInfo candidateInfo{update.candidateBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo candidateCountInfo{update.candidateCountBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo candidateDispatchInfo{update.candidateDispatchBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo pageWorkInfo{update.pageWorkBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo rendererInstanceInfo{instanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo rendererInstanceIndexInfo{compactGrassInstanceBuffers[frame].handle(), 0,
+                                                           VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo shadowTransformInfo{update.shadowTransformBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo shadowTransformCountInfo{update.shadowTransformCountBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo shadowMaterialInfo{update.shadowMaterialBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo shadowVisibleInstanceInfo{update.shadowVisibleInstanceBuffer.handle(), 0,
+                                                           VK_WHOLE_SIZE};
+    std::array<VkWriteDescriptorSet, cullingDescriptorBindingCount> writes{};
+    for (uint32_t i = 0; i < writes.size(); ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = update.set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+    }
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[0].pBufferInfo = &objectInfo;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[1].pBufferInfo = &indirectInfo;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[2].pBufferInfo = &countInfo;
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[3].pImageInfo = &hiZInfo;
+    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[4].pBufferInfo = &uniformInfo;
+    writes[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[5].pBufferInfo = &candidateInfo;
+    writes[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[6].pBufferInfo = &candidateCountInfo;
+    writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[7].pBufferInfo = &candidateDispatchInfo;
+    writes[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[8].pBufferInfo = &pageWorkInfo;
+    writes[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[9].pBufferInfo = &rendererInstanceInfo;
+    writes[10].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[10].pBufferInfo = &rendererInstanceIndexInfo;
+    writes[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[11].pBufferInfo = &shadowTransformInfo;
+    writes[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[12].pBufferInfo = &shadowTransformCountInfo;
+    writes[13].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[13].pBufferInfo = &shadowMaterialInfo;
+    writes[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[14].pBufferInfo = &shadowVisibleInstanceInfo;
+    // Only the two VSM streams write these, each into its own lists;
+    // the camera sets bind the one-sided lists to keep the layout complete.
+    const VkDescriptorBufferInfo meshletObjectInfo{update.meshletObjectBuffer.handle(), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo meshletObjectCountInfo{update.meshletObjectCountBuffer.handle(), 0, VK_WHOLE_SIZE};
+    writes[15].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[15].pBufferInfo = &meshletObjectInfo;
+    writes[16].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[16].pBufferInfo = &meshletObjectCountInfo;
+    vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+}
+
+// The culling, Hi-Z, clustered-light, meshlet and grass lists of `view`,
+// with the descriptor sets that bind them. Every view owns these: they are
+// built from its camera (createUniformBuffers() made its frame uniforms)
+// and sized from the shared scene tables and its extent. Sets come from the
+// view's own pool, so a secondary view is created and destroyed on its own.
+void createViewCullingResources() {
+    const auto objectCount = static_cast<uint32_t>(instanceBatches.size());
+    const auto genericCapacity = std::max(1u, objectCount + objectCount / 2u + 1u);
+    const auto passCapacity = genericCapacity;
+    const std::uint32_t meshletCapacity = meshletVisibleCapacity;
+    const VkExtent2D extent = viewExtent();
+    const std::uint32_t clusterCount =
+        std::max(1U, ((extent.width + ClusterTileSize - 1U) / ClusterTileSize) *
+                         ((extent.height + ClusterTileSize - 1U) / ClusterTileSize) * ClusterDepthSlices);
+    // Keep the complete R32F hierarchy out of memory unless the
+    // feature can actually consume it. Frustum/GPU culling remains
+    // available without this optional occlusion input.
+    // VSM receiver marking consumes the previous depth hierarchy even
+    // when object occlusion culling itself is disabled.
+    const bool allocateHiZ = canUseHiZOcclusionCulling() || optimizationFeatures.shadows;
+    view->hiZValid.fill(false);
+    if (allocateHiZ) {
+        // The game view builds the pyramid on async compute; graphics reads it.
+        const std::array hiZFamilies{vulkanDevice.graphicsQueueFamily(), vulkanDevice.computeQueueFamily()};
+        const std::span<const std::uint32_t> sharingFamilies =
+            vulkanDevice.hasAsyncComputeQueue() && hiZFamilies[0] != hiZFamilies[1]
+                ? std::span<const std::uint32_t>(hiZFamilies)
+                : std::span<const std::uint32_t>{};
+        for (auto& hiZBuffer : view->hiZBuffers) {
+            hiZBuffer.create(vulkanDevice.physical(), device, viewExtent().width, viewExtent().height,
+                             vulkanDevice.allocator(), sharingFamilies);
+        }
+        initializeHiZLayouts();
+    }
+    const std::uint32_t zero = 0;
+    std::vector<VkDrawIndexedIndirectCommand> emptyCommands(genericCapacity * BinnedIndirectSlack);
+    const std::array<std::uint32_t, MaterialProgramSlotCount> zeroMaterialDrawCounts{};
+    std::vector<ClusterLightRangeGPU> emptyRanges(clusterCount);
+    std::vector<std::uint32_t> emptyIndices(clusterCount * MaxLightsPerCluster);
+    for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+        view->clusteredLightingUniformBuffers[frame].createHostVisibleDeviceLocal(
+            device, sizeof(ClusteredLightingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
+        view->clusteredLightRangeBuffers[frame].createDeviceLocal(
+            vulkanDevice.physical(), device, emptyRanges.data(), sizeof(ClusterLightRangeGPU) * emptyRanges.size(),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
+            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        view->clusteredLightIndexBuffers[frame].createDeviceLocal(
+            vulkanDevice.physical(), device, emptyIndices.data(), sizeof(std::uint32_t) * emptyIndices.size(),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
+            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        for (Buffer* buffer : {&view->cullingUniformBuffers[frame], &view->foliageCullingUniformBuffers[frame]})
+            buffer->createHostVisibleDeviceLocal(device, sizeof(Culling::CullingUniformData),
+                                                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
+        view->meshletCullingUniformBuffers[frame].createHostVisibleDeviceLocal(
+            device, sizeof(Culling::MeshletCullUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
+        // Headroom for instances added by incremental topology syncs.
+        const std::size_t visibleInstanceCount = sceneGpu.database.instances().size();
+        std::vector<std::uint32_t> emptyVisibleInstances(visibleInstanceCount + visibleInstanceCount / 4U + 1024U);
+        view->visibleInstanceBuffers[frame].createDeviceLocal(
+            vulkanDevice.physical(), device, emptyVisibleInstances.data(),
+            sizeof(std::uint32_t) * emptyVisibleInstances.size(),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
+            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        view->visibleInstanceCountBuffers[frame].createDeviceLocal(
+            vulkanDevice.physical(), device, &zero, sizeof(zero),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
+            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        const VkDispatchIndirectCommand emptyMeshletCullDispatch{};
+        view->meshletCullDispatchBuffers[frame].createDeviceLocal(
+            vulkanDevice.physical(), device, &emptyMeshletCullDispatch, sizeof(emptyMeshletCullDispatch),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        view->visibleMeshletBuffers[frame].createDeviceLocalEmpty(
+            device, sizeof(Culling::VisibleMeshlet) * meshletCapacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            vulkanDevice.allocator());
+        view->visibleMeshletCountBuffers[frame].createDeviceLocal(
+            vulkanDevice.physical(), device, &zero, sizeof(zero),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
+            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        view->meshletIndexedIndirectBuffers[frame].createDeviceLocalEmpty(
+            device,
+            sizeof(VkDrawIndexedIndirectCommand) *
+                (static_cast<VkDeviceSize>(meshletBinBudget) + static_cast<VkDeviceSize>(meshletCapacity)),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, vulkanDevice.allocator());
+        // 32 per-slot draw counts (cleared every frame), the packed slot
+        // offsets, then the 32 two-sided mesh-shader entry counts (cleared
+        // every frame; MeshletDrawTwoSidedCountBase in MeshletDraw.slang).
+        std::array<std::uint32_t, MaterialProgramSlotCount * 2 + Culling::DrawBinOffsetCount> emptyMeshletCounts{};
+        std::ranges::copy(meshletBinOffsets, emptyMeshletCounts.begin() + MaterialProgramSlotCount);
+        view->meshletIndexedDrawCountBuffers[frame].createDeviceLocal(
+            vulkanDevice.physical(), device, emptyMeshletCounts.data(), sizeof(emptyMeshletCounts),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        view->meshletIndexedIndirectDraws[frame].create(view->meshletIndexedIndirectBuffers[frame].handle(),
+                                                        view->meshletIndexedDrawCountBuffers[frame].handle(),
+                                                        meshletCapacity);
+        if (meshletDrawDescriptorSetLayout != VK_NULL_HANDLE) {
+            view->meshletDrawListBuffers[frame].createDeviceLocalEmpty(
+                device, sizeof(std::uint32_t) * 2U * std::max<VkDeviceSize>(1, meshletBinBudget),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vulkanDevice.allocator());
+            // All, one-sided and two-sided entries per slot (meshlet_build_mesh_commands).
+            const std::array<VkDrawMeshTasksIndirectCommandEXT, MaterialProgramSlotCount * 3> emptyMeshTasks{};
+            view->meshletDrawCommandBuffers[frame].createDeviceLocal(
+                vulkanDevice.physical(), device, emptyMeshTasks.data(), sizeof(emptyMeshTasks),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        }
+        for (Buffer* buffer : {&view->indirectBuffers[frame], &view->foliageIndirectBuffers[frame]})
+            buffer->createDeviceLocal(vulkanDevice.physical(), device, emptyCommands.data(),
+                                      sizeof(VkDrawIndexedIndirectCommand) * genericCapacity * BinnedIndirectSlack,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        for (Buffer* buffer : {&view->drawCountBuffers[frame], &view->foliageDrawCountBuffers[frame]})
+            buffer->createDeviceLocal(vulkanDevice.physical(), device, zeroMaterialDrawCounts.data(),
+                                      sizeof(zeroMaterialDrawCounts),
+                                      // Transfer source: GlassPass copies its slot's count out.
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                      commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        createGrassRenderLists(view->grassRenderLists[frame], view->grassClassifyUniformBuffers[frame],
+                               view->grassPackedCullUniformBuffers[frame],
+                               view->grassPackedStreamUniformBuffers[frame]);
+        view->vsmPageMarkingUniformBuffers[frame].createHostVisible(
+            vulkanDevice.physical(), device, sizeof(VsmPageMarkingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            vulkanDevice.allocator());
+    }
+
+    // Per frame: camera and foliage culling (2), VSM marking, instance and
+    // meshlet culling (4), mesh-shader draw lists (3), clustered lights, and
+    // grass (5 + 3 x 4); plus one Hi-Z set per pyramid level.
+    constexpr std::uint32_t setsPerFrame = 2 + 1 + 4 + 3 + 1 + 5 + 12;
+    const std::uint32_t hiZSetCount = allocateHiZ ? view->hiZBuffers[0].mipCount() * MAX_FRAMES_IN_FLIGHT : 0U;
+    const std::uint32_t setCount = setsPerFrame * MAX_FRAMES_IN_FLIGHT + hiZSetCount;
+    const VkDescriptorPoolSize poolSizes[] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, setCount},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, setCount * 20},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, setCount * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(1U, hiZSetCount)},
+    };
+    const VkDescriptorPoolCreateInfo poolInfo{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                              .maxSets = setCount,
+                                              .poolSizeCount = static_cast<std::uint32_t>(std::size(poolSizes)),
+                                              .pPoolSizes = poolSizes};
+    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &view->descriptorPool) != VK_SUCCESS)
+        throw std::runtime_error("Could not create the view culling descriptor pool");
+    if (allocateHiZ) {
+        for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+            view->hiZPasses[frame].create(
+                device, view->descriptorPool, hiZCopyPipeline, hiZCopyPipelineLayout, hiZCopyDescriptorSetLayout,
+                hiZReducePipeline, hiZReducePipelineLayout, hiZReduceDescriptorSetLayout, view->hiZBuffers[frame],
+                msaa.enabled() ? view->hiZDepthBuffer.imageView() : view->depthBuffer.imageView(),
+                msaa.enabled() ? view->hiZDepthBuffer.sampler() : view->depthBuffer.sampler());
+        }
+    }
+    VkDescriptorSetAllocateInfo allocateInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocateInfo.descriptorPool = view->descriptorPool;
+    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT * 2> cullLayouts{};
+    cullLayouts.fill(cullingDescriptorSetLayout);
+    std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT * 2> cullSets{};
+    allocateInfo.descriptorSetCount = static_cast<uint32_t>(cullSets.size());
+    allocateInfo.pSetLayouts = cullLayouts.data();
+    if (vkAllocateDescriptorSets(device, &allocateInfo, cullSets.data()) != VK_SUCCESS)
+        throw std::runtime_error("Could not allocate culling descriptor sets");
+    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> vsmMarkingLayouts{};
+    vsmMarkingLayouts.fill(vsmPageMarkingDescriptorSetLayout);
+    allocateInfo.descriptorSetCount = MAX_FRAMES_IN_FLIGHT;
+    allocateInfo.pSetLayouts = vsmMarkingLayouts.data();
+    if (vkAllocateDescriptorSets(device, &allocateInfo, view->vsmPageMarkingSets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("Could not allocate VSM page-marking descriptor sets");
+    }
+    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> instanceCullLayouts{};
+    instanceCullLayouts.fill(instanceCullingDescriptorSetLayout);
+    allocateInfo.descriptorSetCount = MAX_FRAMES_IN_FLIGHT;
+    allocateInfo.pSetLayouts = instanceCullLayouts.data();
+    if (vkAllocateDescriptorSets(device, &allocateInfo, view->instanceCullSets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("Could not allocate instance-culling descriptor sets");
+    }
+    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> meshletCullLayouts{};
+    meshletCullLayouts.fill(meshletCullingDescriptorSetLayout);
+    allocateInfo.descriptorSetCount = MAX_FRAMES_IN_FLIGHT;
+    allocateInfo.pSetLayouts = meshletCullLayouts.data();
+    if (vkAllocateDescriptorSets(device, &allocateInfo, view->meshletCullSets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("Could not allocate meshlet-culling descriptor sets");
+    }
+    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> meshletDispatchLayouts{};
+    meshletDispatchLayouts.fill(meshletDispatchDescriptorSetLayout);
+    allocateInfo.pSetLayouts = meshletDispatchLayouts.data();
+    if (vkAllocateDescriptorSets(device, &allocateInfo, view->meshletDispatchSets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("Could not allocate meshlet-dispatch descriptor sets");
+    }
+    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> meshletIndirectLayouts{};
+    meshletIndirectLayouts.fill(meshletIndirectDescriptorSetLayout);
+    allocateInfo.pSetLayouts = meshletIndirectLayouts.data();
+    if (vkAllocateDescriptorSets(device, &allocateInfo, view->meshletIndirectSets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("Could not allocate meshlet-indirect descriptor sets");
+    }
+    if (meshletDrawDescriptorSetLayout != VK_NULL_HANDLE) {
+        std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> meshletDrawLayouts{};
+        meshletDrawLayouts.fill(meshletDrawDescriptorSetLayout);
+        const auto allocateMeshletDrawSets = [&](const auto& layouts, auto& sets) {
+            allocateInfo.pSetLayouts = layouts.data();
+            if (vkAllocateDescriptorSets(device, &allocateInfo, sets.data()) != VK_SUCCESS)
+                throw std::runtime_error("Could not allocate mesh-shader meshlet descriptor sets");
+        };
+        allocateMeshletDrawSets(meshletIndirectLayouts, view->meshletDrawBinSets);
+        allocateMeshletDrawSets(meshletDispatchLayouts, view->meshletDrawCommandSets);
+        allocateMeshletDrawSets(meshletDrawLayouts, view->meshletDrawSets);
+    }
+    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> singleLayouts{};
+    const auto allocateSets = [&](VkDescriptorSetLayout layout,
+                                  std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT>& sets) {
+        singleLayouts.fill(layout);
+        allocateInfo.descriptorSetCount = MAX_FRAMES_IN_FLIGHT;
+        allocateInfo.pSetLayouts = singleLayouts.data();
+        if (vkAllocateDescriptorSets(device, &allocateInfo, sets.data()) != VK_SUCCESS)
+            throw std::runtime_error("Could not allocate view descriptor sets");
+    };
+    allocateSets(clusteredLightingDescriptorSetLayout, view->clusteredLightingSets);
+    allocateSets(grassDispatchBuildDescriptorSetLayout, view->grassVisibleDispatchBuildSets);
+    allocateSets(grassDispatchBuildDescriptorSetLayout, view->grassStreamDispatchBuildSets);
+    allocateSets(grassPackedCullDescriptorSetLayout, view->grassPackedCullSets);
+    allocateSets(grassBladeCullDescriptorSetLayout, view->grassBladeCullSets);
+    allocateSets(grassClassifyDescriptorSetLayout, view->grassClassifySets);
+    for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+        for (uint32_t stream = 0; stream < 3; ++stream) {
+            const auto allocateOne = [&](VkDescriptorSetLayout layout, VkDescriptorSet& set) {
+                allocateInfo.descriptorSetCount = 1;
+                allocateInfo.pSetLayouts = &layout;
+                if (vkAllocateDescriptorSets(device, &allocateInfo, &set) != VK_SUCCESS)
+                    throw std::runtime_error("Could not allocate packed grass descriptor set");
+            };
+            allocateOne(grassPackedBinDescriptorSetLayout, view->grassPackedBinSets[frame][stream]);
+            allocateOne(grassPrefixDescriptorSetLayout, view->grassPackedPrefixSets[frame][stream]);
+            allocateOne(grassPackedScatterDescriptorSetLayout, view->grassPackedScatterSets[frame][stream]);
+            allocateOne(grassPackedFinalizeDescriptorSetLayout, view->grassPackedFinalizeSets[frame][stream]);
+        }
+    }
+    for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+        writeClusterSet(frame, view->clusteredLightingSets[frame], view->uniformBuffers[frame].handle(),
+                        view->clusteredLightRangeBuffers[frame].handle(),
+                        view->clusteredLightIndexBuffers[frame].handle(),
+                        view->clusteredLightingUniformBuffers[frame].handle(), reflectionProbeBuffers[frame].handle());
+        const VkDescriptorBufferInfo sceneInstanceInfo{gpuVisibilityInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
+        const VkDescriptorBufferInfo visibleInfo{view->visibleInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
+        const VkDescriptorBufferInfo visibleCountInfo{view->visibleInstanceCountBuffers[frame].handle(), 0,
+                                                      VK_WHOLE_SIZE};
+        const VkDescriptorBufferInfo instanceUniformInfo{view->cullingUniformBuffers[frame].handle(), 0,
+                                                         sizeof(Culling::CullingUniformData)};
+        std::array<VkWriteDescriptorSet, 4> instanceWrites{};
+        const std::array<const VkDescriptorBufferInfo*, 4> instanceInfos{&sceneInstanceInfo, &visibleInfo,
+                                                                         &visibleCountInfo, &instanceUniformInfo};
+        for (std::uint32_t binding = 0; binding < instanceWrites.size(); ++binding) {
+            instanceWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                       .dstSet = view->instanceCullSets[frame],
+                                       .dstBinding = binding,
+                                       .descriptorCount = 1,
+                                       .descriptorType = binding == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                                                      : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                       .pBufferInfo = instanceInfos[binding]};
+        }
+        vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(instanceWrites.size()), instanceWrites.data(), 0,
+                               nullptr);
+        auto& packedLists = view->grassRenderLists[frame];
+        writeBufferSet(view->grassVisibleDispatchBuildSets[frame],
+                       {packedLists.visibleCount.handle(), packedLists.dispatchIndirect.handle()}, VK_NULL_HANDLE);
+        writeBufferSet(view->grassStreamDispatchBuildSets[frame],
+                       {packedLists.classifyCounts.handle(), packedLists.dispatchIndirect.handle()}, VK_NULL_HANDLE);
+        writeBufferSet(view->grassPackedCullSets[frame],
+                       {grassClusterBuffers[frame].handle(), packedLists.visibleClusters.handle(),
+                        packedLists.visibleClusterCount.handle(), packedLists.bladeCullDispatch.handle()},
+                       view->grassPackedCullUniformBuffers[frame].handle());
+        writeBufferSet(view->grassBladeCullSets[frame],
+                       {generatedGrassInstanceBuffers[frame].handle(), grassClusterBuffers[frame].handle(),
+                        packedLists.visibleClusters.handle(), packedLists.visibleClusterCount.handle(),
+                        packedLists.visibleInstances.handle(), packedLists.visibleCount.handle()},
+                       view->grassPackedCullUniformBuffers[frame].handle());
+        writeBufferSet(view->grassClassifySets[frame],
+                       {generatedGrassInstanceBuffers[frame].handle(), grassClusterBuffers[frame].handle(),
+                        packedLists.visibleInstances.handle(), packedLists.mainVisibleInstances.handle(),
+                        packedLists.shadowVisibleInstances.handle(), packedLists.velocityVisibleInstances.handle(),
+                        packedLists.classifyCounts.handle(), packedLists.visibleCount.handle()},
+                       view->grassClassifyUniformBuffers[frame].handle());
+        const std::array<VkBuffer, 3> classified{packedLists.mainVisibleInstances.handle(),
+                                                 packedLists.shadowVisibleInstances.handle(),
+                                                 packedLists.velocityVisibleInstances.handle()};
+        const std::array<VkBuffer, 3> indirect{packedLists.mainIndirect.handle(), packedLists.shadowIndirect.handle(),
+                                               packedLists.velocityIndirect.handle()};
+        const std::array<VkBuffer, 3> drawCounts{packedLists.mainDrawCount.handle(),
+                                                 packedLists.shadowDrawCount.handle(),
+                                                 packedLists.velocityDrawCount.handle()};
+        for (uint32_t stream = 0; stream < 3; ++stream) {
+            const VkBuffer uniform = view->grassPackedStreamUniformBuffers[frame][stream].handle();
+            writeBufferSet(view->grassPackedBinSets[frame][stream],
+                           {generatedGrassInstanceBuffers[frame].handle(), classified[stream],
+                            packedLists.classifyCounts.handle(), packedLists.binCounts[stream].handle()},
+                           uniform);
+            writeBufferSet(view->grassPackedPrefixSets[frame][stream],
+                           {packedLists.binCounts[stream].handle(), packedLists.binOffsets[stream].handle()}, uniform);
+            writeBufferSet(view->grassPackedScatterSets[frame][stream],
+                           {generatedGrassInstanceBuffers[frame].handle(), classified[stream],
+                            packedLists.classifyCounts.handle(), packedLists.binOffsets[stream].handle(),
+                            packedLists.binCursors[stream].handle(), packedLists.drawInstances[stream].handle()},
+                           uniform);
+            writeBufferSet(view->grassPackedFinalizeSets[frame][stream],
+                           {grassClusterBuffers[frame].handle(), packedLists.binCounts[stream].handle(),
+                            packedLists.binOffsets[stream].handle(), indirect[stream], drawCounts[stream]},
+                           uniform);
+        }
+        // Binding 3 is retained by the shared culling pipeline.  When
+        // Hi-Z is disabled the shader's feature flag prevents a read,
+        // so HDR is a small, already-allocated valid fallback.
+        const auto previousHiZFrame = (frame + MAX_FRAMES_IN_FLIGHT - 1U) % MAX_FRAMES_IN_FLIGHT;
+        const auto& hiZBuffer = view->hiZBuffers[previousHiZFrame];
+        const VkDescriptorImageInfo hiZInfo =
+            hiZBuffer.image() != VK_NULL_HANDLE
+                ? VkDescriptorImageInfo{hiZBuffer.sampler(), hiZBuffer.fullView(),
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+                : VkDescriptorImageInfo{view->hdrBuffer.sampler(), view->hdrBuffer.imageView(),
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorBufferInfo vsmRequestInfo{vsmRequestedPageBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
+        const VkDescriptorBufferInfo vsmUniformInfo{view->vsmPageMarkingUniformBuffers[frame].handle(), 0,
+                                                    sizeof(VsmPageMarkingUniforms)};
+        const VkWriteDescriptorSet vsmWrites[] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+             .dstSet = view->vsmPageMarkingSets[frame],
+             .dstBinding = 0,
+             .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+             .pImageInfo = &hiZInfo},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+             .dstSet = view->vsmPageMarkingSets[frame],
+             .dstBinding = 1,
+             .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+             .pBufferInfo = &vsmRequestInfo},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+             .dstSet = view->vsmPageMarkingSets[frame],
+             .dstBinding = 2,
+             .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+             .pBufferInfo = &vsmUniformInfo},
+        };
+        vkUpdateDescriptorSets(device, std::size(vsmWrites), vsmWrites, 0, nullptr);
+        VkDescriptorSet cameraCullSet = cullSets[frame];
+        VkDescriptorSet foliageCullSet = cullSets[MAX_FRAMES_IN_FLIGHT + frame];
+        const auto& candidates = shadowCandidateBuffers[frame];
+        const auto& candidateCounts = shadowCandidateCountBuffers[frame];
+        const auto& candidateDispatches = shadowCandidateDispatchBuffers[frame];
+        const auto& pageWork = shadowPageWorkBuffers[frame];
+        const auto& shadowTransforms = shadowInstanceTransformBuffers[frame];
+        const auto& shadowTransformCounts = shadowInstanceTransformCountBuffers[frame];
+        const auto& shadowMaterials = shadowInstanceMaterialBuffers[frame];
+        writeCullingSet(frame, hiZInfo,
+                        {cameraCullSet, view->indirectBuffers[frame], view->drawCountBuffers[frame],
+                         view->cullingUniformBuffers[frame], candidates, candidateCounts, candidateDispatches, pageWork,
+                         shadowTransforms, shadowTransformCounts, shadowMaterials, shadowVisibleInstanceBuffers[frame],
+                         shadowMeshletObjectBuffers[frame], shadowMeshletObjectCountBuffers[frame]});
+        writeCullingSet(frame, hiZInfo,
+                        {foliageCullSet, view->foliageIndirectBuffers[frame], view->foliageDrawCountBuffers[frame],
+                         view->foliageCullingUniformBuffers[frame], candidates, candidateCounts, candidateDispatches,
+                         pageWork, shadowTransforms, shadowTransformCounts, shadowMaterials,
+                         shadowVisibleInstanceBuffers[frame], shadowMeshletObjectBuffers[frame],
+                         shadowMeshletObjectCountBuffers[frame]});
+        const std::array<VkDescriptorBufferInfo, 10> meshletInfos{{
+            {meshletBuffer.handle(), 0, VK_WHOLE_SIZE},
+            {gpuSceneInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {gpuSceneMeshBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {view->visibleInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {view->visibleInstanceCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
+            {view->visibleMeshletBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
+            {view->visibleMeshletCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
+            {view->meshletCullingUniformBuffers[frame].handle(), 0, sizeof(Culling::MeshletCullUniforms)},
+            {}, // binding 8 is meshletHiZInfo below
+            {meshletClusterBuffer.handle(), 0, VK_WHOLE_SIZE},
+        }};
+        // Meshlet culling keeps binding 8 populated even when the
+        // optional Hi-Z pyramid was not allocated for this renderer
+        // configuration.  A valid depth fallback is required because
+        // nullDescriptor is not enabled on the device.
+        const auto& meshletDepthFallback = msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer;
+        const VkDescriptorImageInfo meshletHiZInfo =
+            hiZBuffer.image() != VK_NULL_HANDLE
+                ? VkDescriptorImageInfo{hiZBuffer.sampler(), hiZBuffer.fullView(),
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+                : VkDescriptorImageInfo{meshletDepthFallback.sampler(), meshletDepthFallback.imageView(),
+                                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet meshletWrites[10]{};
+        for (std::uint32_t binding = 0; binding < std::size(meshletWrites); ++binding) {
+            meshletWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                      .dstSet = view->meshletCullSets[frame],
+                                      .dstBinding = binding,
+                                      .descriptorCount = 1,
+                                      .descriptorType = binding == 8
+                                                            ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                            : (binding == 7 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                                                            : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                                      .pImageInfo = binding == 8 ? &meshletHiZInfo : nullptr,
+                                      .pBufferInfo = binding == 8 ? nullptr : &meshletInfos[binding]};
+        }
+        vkUpdateDescriptorSets(device, std::size(meshletWrites), meshletWrites, 0, nullptr);
+        const VkDescriptorBufferInfo meshletDispatchInfos[] = {
+            {view->visibleInstanceCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
+            {view->meshletCullDispatchBuffers[frame].handle(), 0, sizeof(VkDispatchIndirectCommand)},
+        };
+        VkWriteDescriptorSet meshletDispatchWrites[2]{};
+        for (std::uint32_t binding = 0; binding < std::size(meshletDispatchWrites); ++binding) {
+            meshletDispatchWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                              .dstSet = view->meshletDispatchSets[frame],
+                                              .dstBinding = binding,
+                                              .descriptorCount = 1,
+                                              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                              .pBufferInfo = &meshletDispatchInfos[binding]};
+        }
+        vkUpdateDescriptorSets(device, std::size(meshletDispatchWrites), meshletDispatchWrites, 0, nullptr);
+        view->instanceCullingPasses[frame].create(
+            instanceCullingPipeline, instanceCullingPipelineLayout, view->instanceCullSets[frame],
+            view->visibleInstanceCountBuffers[frame].handle(), view->visibleInstanceBuffers[frame].handle());
+        view->gpuCullingPasses[frame].create(device, cullingPipeline, cullingPipelineLayout, cullSets[frame],
+                                             view->indirectBuffers[frame].handle(),
+                                             view->drawCountBuffers[frame].handle(), passCapacity);
+        view->indirectDraws[frame].create(view->indirectBuffers[frame].handle(), view->drawCountBuffers[frame].handle(),
+                                          passCapacity);
+        view->foliageGpuCullingPasses[frame].create(device, cullingPipeline, cullingPipelineLayout, foliageCullSet,
+                                                    view->foliageIndirectBuffers[frame].handle(),
+                                                    view->foliageDrawCountBuffers[frame].handle(), passCapacity);
+        view->foliageIndirectDraws[frame].create(view->foliageIndirectBuffers[frame].handle(),
+                                                 view->foliageDrawCountBuffers[frame].handle(), passCapacity);
+    }
+}
+
+// Releases what createViewCullingResources() made.
+void destroyViewCullingResources() noexcept {
+    for (auto& hiZPass : view->hiZPasses)
+        hiZPass.destroy();
+    for (auto& hiZBuffer : view->hiZBuffers)
+        hiZBuffer.destroy();
+    view->hiZValid.fill(false);
+    for (auto* draws : {&view->indirectDraws, &view->foliageIndirectDraws, &view->meshletIndexedIndirectDraws})
+        for (auto& draw : *draws)
+            draw.destroy();
+    for (auto* buffers : {&view->cullingUniformBuffers,
+                          &view->foliageCullingUniformBuffers,
+                          &view->indirectBuffers,
+                          &view->foliageIndirectBuffers,
+                          &view->drawCountBuffers,
+                          &view->foliageDrawCountBuffers,
+                          &view->vsmPageMarkingUniformBuffers,
+                          &view->clusteredLightRangeBuffers,
+                          &view->clusteredLightIndexBuffers,
+                          &view->clusteredLightingUniformBuffers,
+                          &view->visibleInstanceBuffers,
+                          &view->visibleInstanceCountBuffers,
+                          &view->meshletCullDispatchBuffers,
+                          &view->visibleMeshletBuffers,
+                          &view->visibleMeshletCountBuffers,
+                          &view->meshletIndexedIndirectBuffers,
+                          &view->meshletIndexedDrawCountBuffers,
+                          &view->meshletDrawListBuffers,
+                          &view->meshletDrawCommandBuffers,
+                          &view->meshletCullingUniformBuffers,
+                          &view->grassClassifyUniformBuffers,
+                          &view->grassPackedCullUniformBuffers})
+        for (Buffer& buffer : *buffers)
+            buffer.destroy();
+    for (auto& streamUniforms : view->grassPackedStreamUniformBuffers)
+        for (Buffer& buffer : streamUniforms)
+            buffer.destroy();
+    for (GrassRenderLists& lists : view->grassRenderLists)
+        destroyGrassRenderLists(lists);
+    if (view->descriptorPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(device, view->descriptorPool, nullptr);
+    view->descriptorPool = VK_NULL_HANDLE;
+    for (auto* sets : {&view->instanceCullSets, &view->meshletCullSets, &view->meshletDispatchSets,
+                       &view->meshletIndirectSets, &view->meshletDrawBinSets, &view->meshletDrawCommandSets,
+                       &view->meshletDrawSets, &view->clusteredLightingSets, &view->vsmPageMarkingSets})
+        sets->fill(VK_NULL_HANDLE);
+}
+
+static void destroyGrassRenderLists(GrassRenderLists& lists) noexcept {
+    for (Buffer* buffer :
+         {&lists.visibleInstances, &lists.visibleCount, &lists.visibleClusters, &lists.visibleClusterCount,
+          &lists.bladeCullDispatch, &lists.dispatchIndirect, &lists.mainVisibleInstances, &lists.shadowVisibleInstances,
+          &lists.velocityVisibleInstances, &lists.classifyCounts, &lists.mainIndirect, &lists.mainDrawCount,
+          &lists.shadowIndirect, &lists.shadowDrawCount, &lists.velocityIndirect, &lists.velocityDrawCount})
+        buffer->destroy();
+    for (auto* buffers : {&lists.binCounts, &lists.binOffsets, &lists.binCursors, &lists.drawInstances})
+        for (Buffer& buffer : *buffers)
+            buffer.destroy();
+}
+
 void createCullingResources() {
     ensureMeshletDrawLayout();
     auto uploadBatch = uploadContext.beginBatch();
-    constexpr std::size_t cullingDescriptorBindingCount = 17;
     const std::uint32_t grassBinCount =
         std::max(1u, static_cast<std::uint32_t>(sceneGpu.database.meshes().size() * 3u));
 
-    hiZValid.fill(false);
+    view->hiZValid.fill(false);
     const auto objectCount = static_cast<uint32_t>(instanceBatches.size());
     std::uint64_t requiredVisibleMeshlets = 0;
     if (meshletForwardPathActive && vulkanDevice.supportsMeshShaders()) {
@@ -307,28 +1011,8 @@ void createCullingResources() {
         const std::uint32_t tilesY = (extent.height + ClusterTileSize - 1U) / ClusterTileSize;
         return std::max(1U, tilesX * tilesY * ClusterDepthSlices);
     };
-    const std::uint32_t gameClusterCount = clusterCountFor(swapchain.extent());
     const std::uint32_t sceneClusterCount = clusterCountFor(sceneViewportTarget.extent());
 
-    // Keep the complete R32F hierarchy out of memory unless the
-    // feature can actually consume it. Frustum/GPU culling remains
-    // available without this optional occlusion input.
-    // VSM receiver marking consumes the previous depth hierarchy even
-    // when object occlusion culling itself is disabled.
-    const bool allocateHiZ = canUseHiZOcclusionCulling() || optimizationFeatures.shadows;
-    if (allocateHiZ) {
-        // The game view builds the pyramid on async compute; graphics reads it.
-        const std::array hiZFamilies{vulkanDevice.graphicsQueueFamily(), vulkanDevice.computeQueueFamily()};
-        const std::span<const std::uint32_t> sharingFamilies =
-            vulkanDevice.hasAsyncComputeQueue() && hiZFamilies[0] != hiZFamilies[1]
-                ? std::span<const std::uint32_t>(hiZFamilies)
-                : std::span<const std::uint32_t>{};
-        for (auto& hiZBuffer : hiZBuffers) {
-            hiZBuffer.create(vulkanDevice.physical(), device, swapchain.extent().width, swapchain.extent().height,
-                             vulkanDevice.allocator(), sharingFamilies);
-        }
-        initializeHiZLayouts();
-    }
 
     constexpr VkDescriptorSetLayoutBinding copyBindings[] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -696,8 +1380,6 @@ void createCullingResources() {
             device, sizeof(GpuReflectionProbe) * ReflectionProbeManager::MaxProbes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             vulkanDevice.allocator());
         reflectionProbeBuffers[frame].update(&emptyProbe, sizeof(emptyProbe));
-        clusteredLightingUniformBuffers[frame].createHostVisibleDeviceLocal(
-            device, sizeof(ClusteredLightingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
         // Every light pass reads it (clusters, tiles, deferred lights, glass,
         // fog, rain): keep it out of PCIe-only host memory.
         localLightBuffers[frame].createHostVisibleDeviceLocal(device, sizeof(LocalLightGPU) * MaxClusteredLocalLights,
@@ -705,19 +1387,8 @@ void createCullingResources() {
                                                               vulkanDevice.allocator());
         sceneClusteredLightingUniformBuffers[frame].createHostVisibleDeviceLocal(
             device, sizeof(ClusteredLightingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
-        std::vector<ClusterLightRangeGPU> emptyGameRanges(gameClusterCount);
         std::vector<ClusterLightRangeGPU> emptySceneRanges(sceneClusterCount);
-        std::vector<std::uint32_t> emptyGameIndices(gameClusterCount * MaxLightsPerCluster);
         std::vector<std::uint32_t> emptySceneIndices(sceneClusterCount * MaxLightsPerCluster);
-        clusteredLightRangeBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, emptyGameRanges.data(),
-            sizeof(ClusterLightRangeGPU) * emptyGameRanges.size(),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
-            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        clusteredLightIndexBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, emptyGameIndices.data(), sizeof(std::uint32_t) * emptyGameIndices.size(),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
-            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
         sceneClusteredLightRangeBuffers[frame].createDeviceLocal(
             vulkanDevice.physical(), device, emptySceneRanges.data(),
             sizeof(ClusterLightRangeGPU) * emptySceneRanges.size(),
@@ -727,70 +1398,15 @@ void createCullingResources() {
             vulkanDevice.physical(), device, emptySceneIndices.data(), sizeof(std::uint32_t) * emptySceneIndices.size(),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
             vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        cullingUniformBuffers[frame].createHostVisibleDeviceLocal(
-            device, sizeof(Culling::CullingUniformData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
         sceneCullingUniformBuffers[frame].createHostVisibleDeviceLocal(
             device, sizeof(Culling::CullingUniformData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
-        meshletCullingUniformBuffers[frame].createHostVisibleDeviceLocal(
-            device, sizeof(Culling::MeshletCullUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
-        foliageCullingUniformBuffers[frame].createHostVisibleDeviceLocal(
+        sceneFoliageCullingUniformBuffers[frame].createHostVisibleDeviceLocal(
             device, sizeof(Culling::CullingUniformData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
         shadowCullingUniformBuffers[frame].createHostVisibleDeviceLocal(
             device, sizeof(Culling::CullingUniformData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
         shadowTwoSidedCullingUniformBuffers[frame].createHostVisibleDeviceLocal(
             device, sizeof(Culling::CullingUniformData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
         const std::uint32_t zero = 0;
-        std::vector<std::uint32_t> emptyVisibleInstances(
-            std::max<std::size_t>(1, sceneGpu.database.instances().size()));
-        visibleInstanceBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, emptyVisibleInstances.data(),
-            sizeof(std::uint32_t) * emptyVisibleInstances.size(),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
-            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        visibleInstanceCountBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, &zero, sizeof(zero),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
-            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        const VkDispatchIndirectCommand emptyMeshletCullDispatch{};
-        meshletCullDispatchBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, &emptyMeshletCullDispatch, sizeof(emptyMeshletCullDispatch),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        visibleMeshletBuffers[frame].createDeviceLocalEmpty(device, sizeof(Culling::VisibleMeshlet) * meshletCapacity,
-                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                                            vulkanDevice.allocator());
-        visibleMeshletCountBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, &zero, sizeof(zero),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
-            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        meshletIndexedIndirectBuffers[frame].createDeviceLocalEmpty(
-            device,
-            sizeof(VkDrawIndexedIndirectCommand) *
-                (static_cast<VkDeviceSize>(meshletBinBudget) + static_cast<VkDeviceSize>(meshletCapacity)),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, vulkanDevice.allocator());
-        // 32 per-slot draw counts (cleared every frame), the packed slot
-        // offsets, then the 32 two-sided mesh-shader entry counts (cleared
-        // every frame; MeshletDrawTwoSidedCountBase in MeshletDraw.slang).
-        std::array<std::uint32_t, MaterialProgramSlotCount * 2 + Culling::DrawBinOffsetCount> emptyMeshletCounts{};
-        std::ranges::copy(meshletBinOffsets, emptyMeshletCounts.begin() + MaterialProgramSlotCount);
-        meshletIndexedDrawCountBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, emptyMeshletCounts.data(), sizeof(emptyMeshletCounts),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        meshletIndexedIndirectDraws[frame].create(meshletIndexedIndirectBuffers[frame].handle(),
-                                                  meshletIndexedDrawCountBuffers[frame].handle(), meshletCapacity);
-        if (meshletDrawDescriptorSetLayout != VK_NULL_HANDLE) {
-            meshletDrawListBuffers[frame].createDeviceLocalEmpty(
-                device, sizeof(std::uint32_t) * 2U * std::max<VkDeviceSize>(1, meshletBinBudget),
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vulkanDevice.allocator());
-            // All, one-sided and two-sided entries per slot (meshlet_build_mesh_commands).
-            const std::array<VkDrawMeshTasksIndirectCommandEXT, MaterialProgramSlotCount * 3> emptyMeshTasks{};
-            meshletDrawCommandBuffers[frame].createDeviceLocal(
-                vulkanDevice.physical(), device, emptyMeshTasks.data(), sizeof(emptyMeshTasks),
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        }
         std::vector<std::uint32_t> emptyGrassBins(grassBinCount, 0U);
         grassBinCountBuffers[frame].createDeviceLocal(
             vulkanDevice.physical(), device, emptyGrassBins.data(), sizeof(std::uint32_t) * emptyGrassBins.size(),
@@ -873,101 +1489,16 @@ void createCullingResources() {
         // requires. Reserving a full object range per slot (x32) made these
         // the largest buffers on dense scenes.
         std::vector<VkDrawIndexedIndirectCommand> emptyCommands(genericCapacity * BinnedIndirectSlack);
-        indirectBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, emptyCommands.data(),
-            sizeof(VkDrawIndexedIndirectCommand) * genericCapacity * BinnedIndirectSlack,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        auto& lists = grassRenderLists[frame];
-        const std::size_t grassCapacity = std::max<std::size_t>(1, sceneGpu.grassInstances.size());
-        std::vector<std::uint32_t> emptyVisibleGrass(grassCapacity, 0U);
-        std::vector<VkDrawIndexedIndirectCommand> emptyGrassList(
-            std::max<std::size_t>(1, sceneGpu.grassClusters.size()));
-        lists.visibleInstances.createDeviceLocal(vulkanDevice.physical(), device, emptyVisibleGrass.data(),
-                                                 sizeof(std::uint32_t) * grassCapacity,
-                                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                                 commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        const std::array<std::uint32_t, 3> zeroDispatchCounts{};
-        lists.visibleCount.createDeviceLocal(vulkanDevice.physical(), device, zeroDispatchCounts.data(),
-                                             sizeof(zeroDispatchCounts),
-                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                             commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        const std::size_t clusterCapacity = std::max<std::size_t>(1, sceneGpu.grassClusters.size());
-        std::vector<std::uint32_t> emptyVisibleClusters(clusterCapacity, 0U);
-        lists.visibleClusters.createDeviceLocal(vulkanDevice.physical(), device, emptyVisibleClusters.data(),
-                                                sizeof(std::uint32_t) * clusterCapacity,
-                                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                                commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        lists.visibleClusterCount.createDeviceLocal(
-            vulkanDevice.physical(), device, &zero, sizeof(zero),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
-            vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        const auto maxClusterInstances =
-            std::max_element(sceneGpu.grassClusters.begin(), sceneGpu.grassClusters.end(),
-                             [](const auto& a, const auto& b) { return a.instanceRange.y < b.instanceRange.y; });
-        const GrassBladeDispatchData bladeDispatch{maxClusterInstances == sceneGpu.grassClusters.end()
-                                                       ? 1U
-                                                       : (maxClusterInstances->instanceRange.y + 63U) / 64U,
-                                                   0U, 1U};
-        lists.bladeCullDispatch.createDeviceLocal(
-            vulkanDevice.physical(), device, &bladeDispatch, sizeof(bladeDispatch),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        const std::array<GrassBladeDispatchData, 3> emptyDispatches{};
-        lists.dispatchIndirect.createDeviceLocal(
-            vulkanDevice.physical(), device, emptyDispatches.data(), sizeof(emptyDispatches),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        for (Buffer* buffer :
-             {&lists.mainVisibleInstances, &lists.shadowVisibleInstances, &lists.velocityVisibleInstances})
-            buffer->createDeviceLocal(vulkanDevice.physical(), device, emptyVisibleGrass.data(),
-                                      sizeof(std::uint32_t) * grassCapacity,
-                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                      commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        std::array<std::uint32_t, 3> zeroStreamCounts{};
-        lists.classifyCounts.createDeviceLocal(vulkanDevice.physical(), device, zeroStreamCounts.data(),
-                                               sizeof(zeroStreamCounts),
-                                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                               commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        std::vector<std::uint32_t> zeroBins(clusterCapacity, 0U);
-        for (uint32_t stream = 0; stream < 3; ++stream) {
-            for (Buffer* buffer : {&lists.binCounts[stream], &lists.binOffsets[stream], &lists.binCursors[stream]})
-                buffer->createDeviceLocal(vulkanDevice.physical(), device, zeroBins.data(),
-                                          sizeof(std::uint32_t) * clusterCapacity,
-                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                          commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-            lists.drawInstances[stream].createDeviceLocal(
-                vulkanDevice.physical(), device, emptyVisibleGrass.data(), sizeof(std::uint32_t) * grassCapacity,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, commandPool,
-                vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        }
-        grassClassifyUniformBuffers[frame].createHostVisible(
-            vulkanDevice.physical(), device, sizeof(GrassClassifyUniformData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            vulkanDevice.allocator());
-        grassPackedCullUniformBuffers[frame].createHostVisible(
-            vulkanDevice.physical(), device, sizeof(GrassPackedCullUniformData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            vulkanDevice.allocator());
-        for (Buffer& buffer : grassPackedStreamUniformBuffers[frame])
-            buffer.createHostVisible(vulkanDevice.physical(), device, sizeof(GrassPackedStreamUniformData),
-                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
-        for (Buffer* buffer : {&lists.mainIndirect, &lists.shadowIndirect, &lists.velocityIndirect})
-            buffer->createDeviceLocal(vulkanDevice.physical(), device, emptyGrassList.data(),
-                                      sizeof(VkDrawIndexedIndirectCommand) * emptyGrassList.size(),
-                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                      commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        for (Buffer* buffer : {&lists.mainDrawCount, &lists.shadowDrawCount, &lists.velocityDrawCount})
-            buffer->createDeviceLocal(vulkanDevice.physical(), device, &zero, sizeof(zero),
-                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                      commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        // Scene descriptors share the grass scratch buffers created
-        // above for Game View; only descriptor-set identities differ.
-        foliageIndirectBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, emptyCommands.data(),
-            sizeof(VkDrawIndexedIndirectCommand) * genericCapacity * BinnedIndirectSlack,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        createGrassRenderLists(sceneGrassRenderLists[frame], sceneGrassClassifyUniformBuffers[frame],
+                         sceneGrassPackedCullUniformBuffers[frame], sceneGrassPackedStreamUniformBuffers[frame]);
+        // Main draw lists for both views (Game View and secondary view).
+        for (Buffer* buffer : {&sceneIndirectBuffers[frame], &sceneFoliageIndirectBuffers[frame]})
+            buffer->createDeviceLocal(
+                vulkanDevice.physical(), device, emptyCommands.data(),
+                sizeof(VkDrawIndexedIndirectCommand) * genericCapacity * BinnedIndirectSlack,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
         // Candidates are strided by each pass's maxDrawCount (its category capacity).
         std::vector<std::uint32_t> emptyShadowCandidates(
             std::max(shadowPassCapacity, shadowTwoSidedPassCapacity) * ShadowMap::ClipLevelCount);
@@ -1052,9 +1583,6 @@ void createCullingResources() {
         vsmCompactedPageCountBuffers[frame].createHostVisible(
             vulkanDevice.physical(), device, sizeof(emptyVsmPageCount),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, vulkanDevice.allocator());
-        vsmPageMarkingUniformBuffers[frame].createHostVisible(
-            vulkanDevice.physical(), device, sizeof(VsmPageMarkingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            vulkanDevice.allocator());
         shadowTwoSidedIndirectBuffers[frame].createDeviceLocalEmpty(
             device,
             sizeof(VkDrawIndexedIndirectCommand) * shadowTwoSidedPassCapacity * ShadowMap::MaxPageUpdatesPerFrame,
@@ -1092,18 +1620,13 @@ void createCullingResources() {
             device, sizeof(std::uint32_t) * shadowTransformCounts[1], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             vulkanDevice.allocator());
         const std::array<std::uint32_t, MaterialProgramSlotCount> zeroMaterialDrawCounts{};
-        drawCountBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, zeroMaterialDrawCounts.data(), sizeof(zeroMaterialDrawCounts),
-            // Transfer source: GlassPass copies its slot's count out.
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
-        foliageDrawCountBuffers[frame].createDeviceLocal(
-            vulkanDevice.physical(), device, zeroMaterialDrawCounts.data(), sizeof(zeroMaterialDrawCounts),
-            // Transfer source: GlassPass copies its slot's count out.
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
+        for (Buffer* buffer : {&sceneDrawCountBuffers[frame], &sceneFoliageDrawCountBuffers[frame]})
+            buffer->createDeviceLocal(
+                vulkanDevice.physical(), device, zeroMaterialDrawCounts.data(), sizeof(zeroMaterialDrawCounts),
+                // Transfer source: GlassPass copies its slot's count out.
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                commandPool, vulkanDevice.graphicsQueue(), vulkanDevice.allocator());
         shadowDrawCountBuffers[frame].createDeviceLocal(
             vulkanDevice.physical(), device, zeroShadowCounts.data(), sizeof(zeroShadowCounts),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -1121,7 +1644,7 @@ void createCullingResources() {
     // plus 24 stream-builder sets and one VSM page-cull set.
     // Keep this in lockstep with allocateGrassSets below.
     constexpr uint32_t grassSetCount = MAX_FRAMES_IN_FLIGHT * 39;
-    const uint32_t hiZDescriptorSetCount = hiZBuffers[0].mipCount() * MAX_FRAMES_IN_FLIGHT;
+    const uint32_t hiZDescriptorSetCount = view->hiZBuffers[0].mipCount() * MAX_FRAMES_IN_FLIGHT;
     const uint32_t imageDescriptors = hiZDescriptorSetCount + cullingSetCount;
     const VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, imageDescriptors + MAX_FRAMES_IN_FLIGHT},
@@ -1136,21 +1659,15 @@ void createCullingResources() {
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets =
         hiZDescriptorSetCount + cullingSetCount + instanceCullSetCount + grassSetCount + MAX_FRAMES_IN_FLIGHT * 14;
-    poolInfo.poolSizeCount = allocateHiZ ? std::size(poolSizes) : std::size(poolSizes) - 1;
+    // Hi-Z sets belong to each view's pool (createViewCullingResources).
+    poolInfo.poolSizeCount = std::size(poolSizes) - 1;
     poolInfo.pPoolSizes = poolSizes;
     if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &cullingDescriptorPool) != VK_SUCCESS) {
         throw std::runtime_error("Could not create Hi-Z descriptor pool");
     }
-    if (allocateHiZ) {
-        for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
-            hiZPasses[frame].create(device, cullingDescriptorPool, hiZCopyPipeline, hiZCopyPipelineLayout,
-                                    hiZCopyDescriptorSetLayout, hiZReducePipeline, hiZReducePipelineLayout,
-                                    hiZReduceDescriptorSetLayout, hiZBuffers[frame],
-                                    msaa.enabled() ? hiZDepthBuffer.imageView() : depthBuffer.imageView(),
-                                    msaa.enabled() ? hiZDepthBuffer.sampler() : depthBuffer.sampler());
-        }
-    }
 
+    // The Game View's own lists and sets; the shared sets below read them.
+    createViewCullingResources();
     std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT * 6> cullLayouts{};
     cullLayouts.fill(cullingDescriptorSetLayout);
     std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT * 6> cullSets{};
@@ -1161,13 +1678,7 @@ void createCullingResources() {
     if (vkAllocateDescriptorSets(device, &allocateInfo, cullSets.data()) != VK_SUCCESS) {
         throw std::runtime_error("Could not allocate culling descriptor sets");
     }
-    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> vsmMarkingLayouts{};
-    vsmMarkingLayouts.fill(vsmPageMarkingDescriptorSetLayout);
     allocateInfo.descriptorSetCount = MAX_FRAMES_IN_FLIGHT;
-    allocateInfo.pSetLayouts = vsmMarkingLayouts.data();
-    if (vkAllocateDescriptorSets(device, &allocateInfo, vsmPageMarkingSets.data()) != VK_SUCCESS) {
-        throw std::runtime_error("Could not allocate VSM page-marking descriptor sets");
-    }
     std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> vsmCompactLayouts{};
     vsmCompactLayouts.fill(vsmPageCompactDescriptorSetLayout);
     allocateInfo.pSetLayouts = vsmCompactLayouts.data();
@@ -1183,32 +1694,6 @@ void createCullingResources() {
         throw std::runtime_error("Could not allocate VSM meshlet-refine descriptor sets");
     shadowMeshletPassCapacity = shadowPassCapacity;
     shadowTwoSidedMeshletPassCapacity = shadowTwoSidedPassCapacity;
-    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> instanceCullLayouts{};
-    instanceCullLayouts.fill(instanceCullingDescriptorSetLayout);
-    allocateInfo.descriptorSetCount = MAX_FRAMES_IN_FLIGHT;
-    allocateInfo.pSetLayouts = instanceCullLayouts.data();
-    if (vkAllocateDescriptorSets(device, &allocateInfo, instanceCullSets.data()) != VK_SUCCESS) {
-        throw std::runtime_error("Could not allocate instance-culling descriptor sets");
-    }
-    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> meshletCullLayouts{};
-    meshletCullLayouts.fill(meshletCullingDescriptorSetLayout);
-    allocateInfo.descriptorSetCount = MAX_FRAMES_IN_FLIGHT;
-    allocateInfo.pSetLayouts = meshletCullLayouts.data();
-    if (vkAllocateDescriptorSets(device, &allocateInfo, meshletCullSets.data()) != VK_SUCCESS) {
-        throw std::runtime_error("Could not allocate meshlet-culling descriptor sets");
-    }
-    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> meshletDispatchLayouts{};
-    meshletDispatchLayouts.fill(meshletDispatchDescriptorSetLayout);
-    allocateInfo.pSetLayouts = meshletDispatchLayouts.data();
-    if (vkAllocateDescriptorSets(device, &allocateInfo, meshletDispatchSets.data()) != VK_SUCCESS) {
-        throw std::runtime_error("Could not allocate meshlet-dispatch descriptor sets");
-    }
-    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> meshletIndirectLayouts{};
-    meshletIndirectLayouts.fill(meshletIndirectDescriptorSetLayout);
-    allocateInfo.pSetLayouts = meshletIndirectLayouts.data();
-    if (vkAllocateDescriptorSets(device, &allocateInfo, meshletIndirectSets.data()) != VK_SUCCESS) {
-        throw std::runtime_error("Could not allocate meshlet-indirect descriptor sets");
-    }
     if (meshletDrawDescriptorSetLayout != VK_NULL_HANDLE) {
         std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> meshletDrawLayouts{};
         meshletDrawLayouts.fill(meshletDrawDescriptorSetLayout);
@@ -1217,50 +1702,19 @@ void createCullingResources() {
             if (vkAllocateDescriptorSets(device, &allocateInfo, sets.data()) != VK_SUCCESS)
                 throw std::runtime_error("Could not allocate mesh-shader meshlet descriptor sets");
         };
-        allocateMeshletDrawSets(meshletIndirectLayouts, meshletDrawBinSets);
-        allocateMeshletDrawSets(meshletDispatchLayouts, meshletDrawCommandSets);
-        allocateMeshletDrawSets(meshletDrawLayouts, meshletDrawSets);
         allocateMeshletDrawSets(meshletDrawLayouts, shadowMeshletDrawSets);
         allocateMeshletDrawSets(meshletDrawLayouts, shadowTwoSidedMeshletDrawSets);
     }
-    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT * 2> clusteredLayouts{};
+    std::array<VkDescriptorSetLayout, MAX_FRAMES_IN_FLIGHT> clusteredLayouts{};
     clusteredLayouts.fill(clusteredLightingDescriptorSetLayout);
-    std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT * 2> clusteredSets{};
+    std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT> clusteredSets{};
     allocateInfo.descriptorSetCount = static_cast<uint32_t>(clusteredSets.size());
     allocateInfo.pSetLayouts = clusteredLayouts.data();
     if (vkAllocateDescriptorSets(device, &allocateInfo, clusteredSets.data()) != VK_SUCCESS)
         throw std::runtime_error("Could not allocate clustered-light descriptor sets");
-    std::copy_n(clusteredSets.begin(), MAX_FRAMES_IN_FLIGHT, clusteredLightingSets.begin());
-    std::copy_n(clusteredSets.begin() + MAX_FRAMES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, sceneClusteredLightingSets.begin());
+    std::copy_n(clusteredSets.begin(), MAX_FRAMES_IN_FLIGHT, sceneClusteredLightingSets.begin());
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
-        const auto updateClusterSet = [&](VkDescriptorSet set, VkBuffer frameUniform, VkBuffer ranges, VkBuffer indices,
-                                          VkBuffer clusteredUniform, VkBuffer probes) {
-            const VkDescriptorBufferInfo infos[] = {{frameUniform, 0, sizeof(UniformBufferObject)},
-                                                    {ranges, 0, VK_WHOLE_SIZE},
-                                                    {indices, 0, VK_WHOLE_SIZE},
-                                                    {clusteredUniform, 0, sizeof(ClusteredLightingUniforms)},
-                                                    {probes, 0, VK_WHOLE_SIZE},
-                                                    {localLightBuffers[frame].handle(), 0, VK_WHOLE_SIZE}};
-            VkWriteDescriptorSet writes[6]{};
-            for (uint32_t binding = 0; binding < 6; ++binding) {
-                writes[binding] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                   nullptr,
-                                   set,
-                                   binding,
-                                   0,
-                                   1,
-                                   binding == 0 || binding == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                                                : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                   nullptr,
-                                   &infos[binding],
-                                   nullptr};
-            }
-            vkUpdateDescriptorSets(device, 6, writes, 0, nullptr);
-        };
-        updateClusterSet(clusteredLightingSets[frame], uniformBuffers[frame].handle(),
-                         clusteredLightRangeBuffers[frame].handle(), clusteredLightIndexBuffers[frame].handle(),
-                         clusteredLightingUniformBuffers[frame].handle(), reflectionProbeBuffers[frame].handle());
-        updateClusterSet(sceneClusteredLightingSets[frame], sceneUniformBuffers[frame].handle(),
+        writeClusterSet(frame, sceneClusteredLightingSets[frame], sceneUniformBuffers[frame].handle(),
                          sceneClusteredLightRangeBuffers[frame].handle(),
                          sceneClusteredLightIndexBuffers[frame].handle(),
                          sceneClusteredLightingUniformBuffers[frame].handle(), reflectionProbeBuffers[frame].handle());
@@ -1276,17 +1730,12 @@ void createCullingResources() {
         }
     };
     allocateGrassSets(grassBuildDescriptorSetLayout, grassBuildSets);
-    allocateGrassSets(grassDispatchBuildDescriptorSetLayout, grassVisibleDispatchBuildSets);
-    allocateGrassSets(grassDispatchBuildDescriptorSetLayout, grassStreamDispatchBuildSets);
     allocateGrassSets(grassDispatchBuildDescriptorSetLayout, sceneGrassVisibleDispatchBuildSets);
     allocateGrassSets(grassDispatchBuildDescriptorSetLayout, sceneGrassStreamDispatchBuildSets);
     allocateGrassSets(grassPrefixDescriptorSetLayout, grassPrefixSets);
     allocateGrassSets(grassScatterDescriptorSetLayout, grassScatterSets);
     allocateGrassSets(grassFinalizeDescriptorSetLayout, grassFinalizeSets);
-    allocateGrassSets(grassPackedCullDescriptorSetLayout, grassPackedCullSets);
     allocateGrassSets(grassShadowPageCullDescriptorSetLayout, grassShadowPageCullSets);
-    allocateGrassSets(grassBladeCullDescriptorSetLayout, grassBladeCullSets);
-    allocateGrassSets(grassClassifyDescriptorSetLayout, grassClassifySets);
     allocateGrassSets(grassPackedCullDescriptorSetLayout, sceneGrassPackedCullSets);
     allocateGrassSets(grassBladeCullDescriptorSetLayout, sceneGrassBladeCullSets);
     allocateGrassSets(grassClassifyDescriptorSetLayout, sceneGrassClassifySets);
@@ -1298,10 +1747,6 @@ void createCullingResources() {
                 if (vkAllocateDescriptorSets(device, &allocateInfo, &set) != VK_SUCCESS)
                     throw std::runtime_error("Could not allocate packed grass descriptor set");
             };
-            allocateOne(grassPackedBinDescriptorSetLayout, grassPackedBinSets[frame][stream]);
-            allocateOne(grassPrefixDescriptorSetLayout, grassPackedPrefixSets[frame][stream]);
-            allocateOne(grassPackedScatterDescriptorSetLayout, grassPackedScatterSets[frame][stream]);
-            allocateOne(grassPackedFinalizeDescriptorSetLayout, grassPackedFinalizeSets[frame][stream]);
             allocateOne(grassPackedBinDescriptorSetLayout, sceneGrassPackedBinSets[frame][stream]);
             allocateOne(grassPrefixDescriptorSetLayout, sceneGrassPackedPrefixSets[frame][stream]);
             allocateOne(grassPackedScatterDescriptorSetLayout, sceneGrassPackedScatterSets[frame][stream]);
@@ -1309,150 +1754,64 @@ void createCullingResources() {
         }
     }
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
-        const VkDescriptorBufferInfo sceneInstanceInfo{gpuVisibilityInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-        const VkDescriptorBufferInfo visibleInfo{visibleInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-        const VkDescriptorBufferInfo visibleCountInfo{visibleInstanceCountBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-        const VkDescriptorBufferInfo instanceUniformInfo{cullingUniformBuffers[frame].handle(), 0,
-                                                         sizeof(Culling::CullingUniformData)};
-        std::array<VkWriteDescriptorSet, 4> instanceWrites{};
-        const std::array<const VkDescriptorBufferInfo*, 4> instanceInfos{&sceneInstanceInfo, &visibleInfo,
-                                                                         &visibleCountInfo, &instanceUniformInfo};
-        for (std::uint32_t binding = 0; binding < instanceWrites.size(); ++binding) {
-            instanceWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                       .dstSet = instanceCullSets[frame],
-                                       .dstBinding = binding,
-                                       .descriptorCount = 1,
-                                       .descriptorType = binding == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                                                      : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                       .pBufferInfo = instanceInfos[binding]};
-        }
-        vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(instanceWrites.size()), instanceWrites.data(), 0,
-                               nullptr);
-        const auto updateGrassSet = [&](const VkDescriptorSet set, std::initializer_list<VkBuffer> storageBuffers,
-                                        const VkBuffer uniformBuffer) {
-            std::vector<VkDescriptorBufferInfo> infos;
-            infos.reserve(storageBuffers.size() + (uniformBuffer != VK_NULL_HANDLE ? 1 : 0));
-            for (const VkBuffer buffer : storageBuffers)
-                infos.push_back({buffer, 0, VK_WHOLE_SIZE});
-            if (uniformBuffer != VK_NULL_HANDLE)
-                infos.push_back({uniformBuffer, 0, VK_WHOLE_SIZE});
-            std::vector<VkWriteDescriptorSet> writes(infos.size());
-            for (std::uint32_t binding = 0; binding < writes.size(); ++binding) {
-                writes[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                   .dstSet = set,
-                                   .dstBinding = binding,
-                                   .descriptorCount = 1,
-                                   .descriptorType = uniformBuffer != VK_NULL_HANDLE && binding + 1 == writes.size()
-                                                         ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                                         : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                   .pBufferInfo = &infos[binding]};
-            }
-            vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-        };
-        auto& packedLists = grassRenderLists[frame];
-        updateGrassSet(grassVisibleDispatchBuildSets[frame],
-                       {packedLists.visibleCount.handle(), packedLists.dispatchIndirect.handle()}, VK_NULL_HANDLE);
-        updateGrassSet(grassStreamDispatchBuildSets[frame],
-                       {packedLists.classifyCounts.handle(), packedLists.dispatchIndirect.handle()}, VK_NULL_HANDLE);
-        updateGrassSet(grassPackedCullSets[frame],
-                       {grassClusterBuffers[frame].handle(), packedLists.visibleClusters.handle(),
-                        packedLists.visibleClusterCount.handle(), packedLists.bladeCullDispatch.handle()},
-                       grassPackedCullUniformBuffers[frame].handle());
-        updateGrassSet(grassShadowPageCullSets[frame],
-                       {grassClusterBuffers[frame].handle(), packedLists.shadowIndirect.handle(),
+        writeBufferSet(grassShadowPageCullSets[frame],
+                       {grassClusterBuffers[frame].handle(), mainView.grassRenderLists[frame].shadowIndirect.handle(),
                         grassShadowPageMatricesBuffers[frame].handle(), grassShadowPageIndirectBuffers[frame].handle(),
                         grassShadowPageDrawCountBuffers[frame].handle()},
                        grassShadowPageCullUniformBuffers[frame].handle());
-        updateGrassSet(grassBladeCullSets[frame],
-                       {generatedGrassInstanceBuffers[frame].handle(), grassClusterBuffers[frame].handle(),
-                        packedLists.visibleClusters.handle(), packedLists.visibleClusterCount.handle(),
-                        packedLists.visibleInstances.handle(), packedLists.visibleCount.handle()},
-                       grassPackedCullUniformBuffers[frame].handle());
-        updateGrassSet(grassClassifySets[frame],
-                       {generatedGrassInstanceBuffers[frame].handle(), grassClusterBuffers[frame].handle(),
-                        packedLists.visibleInstances.handle(), packedLists.mainVisibleInstances.handle(),
-                        packedLists.shadowVisibleInstances.handle(), packedLists.velocityVisibleInstances.handle(),
-                        packedLists.classifyCounts.handle(), packedLists.visibleCount.handle()},
-                       grassClassifyUniformBuffers[frame].handle());
-        const std::array<VkBuffer, 3> classified{packedLists.mainVisibleInstances.handle(),
-                                                 packedLists.shadowVisibleInstances.handle(),
-                                                 packedLists.velocityVisibleInstances.handle()};
-        const std::array<VkBuffer, 3> indirect{packedLists.mainIndirect.handle(), packedLists.shadowIndirect.handle(),
-                                               packedLists.velocityIndirect.handle()};
-        const std::array<VkBuffer, 3> drawCounts{packedLists.mainDrawCount.handle(),
-                                                 packedLists.shadowDrawCount.handle(),
-                                                 packedLists.velocityDrawCount.handle()};
-        for (uint32_t stream = 0; stream < 3; ++stream) {
-            const VkBuffer uniform = grassPackedStreamUniformBuffers[frame][stream].handle();
-            updateGrassSet(grassPackedBinSets[frame][stream],
-                           {generatedGrassInstanceBuffers[frame].handle(), classified[stream],
-                            packedLists.classifyCounts.handle(), packedLists.binCounts[stream].handle()},
-                           uniform);
-            updateGrassSet(grassPackedPrefixSets[frame][stream],
-                           {packedLists.binCounts[stream].handle(), packedLists.binOffsets[stream].handle()}, uniform);
-            updateGrassSet(grassPackedScatterSets[frame][stream],
-                           {generatedGrassInstanceBuffers[frame].handle(), classified[stream],
-                            packedLists.classifyCounts.handle(), packedLists.binOffsets[stream].handle(),
-                            packedLists.binCursors[stream].handle(), packedLists.drawInstances[stream].handle()},
-                           uniform);
-            updateGrassSet(grassPackedFinalizeSets[frame][stream],
-                           {grassClusterBuffers[frame].handle(), packedLists.binCounts[stream].handle(),
-                            packedLists.binOffsets[stream].handle(), indirect[stream], drawCounts[stream]},
-                           uniform);
-        }
         auto& scenePackedLists = sceneGrassRenderLists[frame];
-        updateGrassSet(sceneGrassVisibleDispatchBuildSets[frame],
+        writeBufferSet(sceneGrassVisibleDispatchBuildSets[frame],
                        {scenePackedLists.visibleCount.handle(), scenePackedLists.dispatchIndirect.handle()},
                        VK_NULL_HANDLE);
-        updateGrassSet(sceneGrassStreamDispatchBuildSets[frame],
+        writeBufferSet(sceneGrassStreamDispatchBuildSets[frame],
                        {scenePackedLists.classifyCounts.handle(), scenePackedLists.dispatchIndirect.handle()},
                        VK_NULL_HANDLE);
-        updateGrassSet(sceneGrassPackedCullSets[frame],
+        writeBufferSet(sceneGrassPackedCullSets[frame],
                        {grassClusterBuffers[frame].handle(), scenePackedLists.visibleClusters.handle(),
                         scenePackedLists.visibleClusterCount.handle(), scenePackedLists.bladeCullDispatch.handle()},
                        sceneGrassPackedCullUniformBuffers[frame].handle());
-        updateGrassSet(sceneGrassBladeCullSets[frame],
+        writeBufferSet(sceneGrassBladeCullSets[frame],
                        {generatedGrassInstanceBuffers[frame].handle(), grassClusterBuffers[frame].handle(),
                         scenePackedLists.visibleClusters.handle(), scenePackedLists.visibleClusterCount.handle(),
                         scenePackedLists.visibleInstances.handle(), scenePackedLists.visibleCount.handle()},
                        sceneGrassPackedCullUniformBuffers[frame].handle());
         const VkBuffer sceneUniform = sceneGrassPackedStreamUniformBuffers[frame][0].handle();
-        updateGrassSet(sceneGrassClassifySets[frame],
+        writeBufferSet(sceneGrassClassifySets[frame],
                        {generatedGrassInstanceBuffers[frame].handle(), grassClusterBuffers[frame].handle(),
                         scenePackedLists.visibleInstances.handle(), scenePackedLists.mainVisibleInstances.handle(),
                         scenePackedLists.mainVisibleInstances.handle(), scenePackedLists.mainVisibleInstances.handle(),
                         scenePackedLists.classifyCounts.handle(), scenePackedLists.visibleCount.handle()},
                        sceneGrassClassifyUniformBuffers[frame].handle());
-        updateGrassSet(sceneGrassPackedBinSets[frame][0],
+        writeBufferSet(sceneGrassPackedBinSets[frame][0],
                        {generatedGrassInstanceBuffers[frame].handle(), scenePackedLists.mainVisibleInstances.handle(),
                         scenePackedLists.classifyCounts.handle(), scenePackedLists.binCounts[0].handle()},
                        sceneUniform);
-        updateGrassSet(sceneGrassPackedPrefixSets[frame][0],
+        writeBufferSet(sceneGrassPackedPrefixSets[frame][0],
                        {scenePackedLists.binCounts[0].handle(), scenePackedLists.binOffsets[0].handle()}, sceneUniform);
-        updateGrassSet(sceneGrassPackedScatterSets[frame][0],
+        writeBufferSet(sceneGrassPackedScatterSets[frame][0],
                        {generatedGrassInstanceBuffers[frame].handle(), scenePackedLists.mainVisibleInstances.handle(),
                         scenePackedLists.classifyCounts.handle(), scenePackedLists.binOffsets[0].handle(),
                         scenePackedLists.binCursors[0].handle(), scenePackedLists.drawInstances[0].handle()},
                        sceneUniform);
-        updateGrassSet(sceneGrassPackedFinalizeSets[frame][0],
+        writeBufferSet(sceneGrassPackedFinalizeSets[frame][0],
                        {grassClusterBuffers[frame].handle(), scenePackedLists.binCounts[0].handle(),
                         scenePackedLists.binOffsets[0].handle(), scenePackedLists.mainIndirect.handle(),
                         scenePackedLists.mainDrawCount.handle()},
                        sceneUniform);
-        updateGrassSet(grassBuildSets[frame],
-                       {gpuSceneInstanceBuffers[frame].handle(), visibleInstanceBuffers[frame].handle(),
-                        visibleInstanceCountBuffers[frame].handle(), gpuSceneMeshBuffers[frame].handle(),
+        writeBufferSet(grassBuildSets[frame],
+                       {gpuSceneInstanceBuffers[frame].handle(), mainView.visibleInstanceBuffers[frame].handle(),
+                        mainView.visibleInstanceCountBuffers[frame].handle(), gpuSceneMeshBuffers[frame].handle(),
                         grassBinCountBuffers[frame].handle()},
                        grassIndirectUniformBuffers[frame].handle());
-        updateGrassSet(grassPrefixSets[frame],
+        writeBufferSet(grassPrefixSets[frame],
                        {grassBinCountBuffers[frame].handle(), grassBinOffsetBuffers[frame].handle()},
                        grassPrefixUniformBuffers[frame].handle());
-        updateGrassSet(grassScatterSets[frame],
-                       {gpuSceneInstanceBuffers[frame].handle(), visibleInstanceBuffers[frame].handle(),
-                        visibleInstanceCountBuffers[frame].handle(), grassBinOffsetBuffers[frame].handle(),
+        writeBufferSet(grassScatterSets[frame],
+                       {gpuSceneInstanceBuffers[frame].handle(), mainView.visibleInstanceBuffers[frame].handle(),
+                        mainView.visibleInstanceCountBuffers[frame].handle(), grassBinOffsetBuffers[frame].handle(),
                         grassBinCursorBuffers[frame].handle(), compactGrassInstanceBuffers[frame].handle()},
                        grassIndirectUniformBuffers[frame].handle());
-        updateGrassSet(grassFinalizeSets[frame],
+        writeBufferSet(grassFinalizeSets[frame],
                        {gpuSceneMeshBuffers[frame].handle(), grassBinCountBuffers[frame].handle(),
                         grassBinOffsetBuffers[frame].handle(), grassIndirectBuffers[frame].handle(),
                         grassDrawCountBuffers[frame].handle()},
@@ -1461,36 +1820,12 @@ void createCullingResources() {
         // Hi-Z is disabled the shader's feature flag prevents a read,
         // so HDR is a small, already-allocated valid fallback.
         const auto previousHiZFrame = (frame + MAX_FRAMES_IN_FLIGHT - 1U) % MAX_FRAMES_IN_FLIGHT;
-        const auto& hiZBuffer = hiZBuffers[previousHiZFrame];
+        const auto& hiZBuffer = mainView.hiZBuffers[previousHiZFrame];
         const VkDescriptorImageInfo hiZInfo = hiZBuffer.image() != VK_NULL_HANDLE
                                                   ? VkDescriptorImageInfo{hiZBuffer.sampler(), hiZBuffer.fullView(),
                                                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
-                                                  : VkDescriptorImageInfo{hdrBuffer.sampler(), hdrBuffer.imageView(),
+                                                  : VkDescriptorImageInfo{mainView.hdrBuffer.sampler(), mainView.hdrBuffer.imageView(),
                                                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        const VkDescriptorBufferInfo vsmRequestInfo{vsmRequestedPageBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-        const VkDescriptorBufferInfo vsmUniformInfo{vsmPageMarkingUniformBuffers[frame].handle(), 0,
-                                                    sizeof(VsmPageMarkingUniforms)};
-        const VkWriteDescriptorSet vsmWrites[] = {
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-             .dstSet = vsmPageMarkingSets[frame],
-             .dstBinding = 0,
-             .descriptorCount = 1,
-             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-             .pImageInfo = &hiZInfo},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-             .dstSet = vsmPageMarkingSets[frame],
-             .dstBinding = 1,
-             .descriptorCount = 1,
-             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-             .pBufferInfo = &vsmRequestInfo},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-             .dstSet = vsmPageMarkingSets[frame],
-             .dstBinding = 2,
-             .descriptorCount = 1,
-             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-             .pBufferInfo = &vsmUniformInfo},
-        };
-        vkUpdateDescriptorSets(device, std::size(vsmWrites), vsmWrites, 0, nullptr);
         const VkDescriptorBufferInfo vsmCompactInfos[] = {
             {vsmRequestedPageBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
             {vsmCompactedPageBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
@@ -1506,92 +1841,6 @@ void createCullingResources() {
                                          .pBufferInfo = &vsmCompactInfos[binding]};
         }
         vkUpdateDescriptorSets(device, std::size(vsmCompactWrites), vsmCompactWrites, 0, nullptr);
-        struct CullingSetUpdate {
-            VkDescriptorSet set;
-            const Buffer& indirectBuffer;
-            const Buffer& countBuffer;
-            const Buffer& uniformBuffer;
-            const Buffer& candidateBuffer;
-            const Buffer& candidateCountBuffer;
-            const Buffer& candidateDispatchBuffer;
-            const Buffer& pageWorkBuffer;
-            const Buffer& shadowTransformBuffer;
-            const Buffer& shadowTransformCountBuffer;
-            const Buffer& shadowMaterialBuffer;
-            const Buffer& shadowVisibleInstanceBuffer;
-            const Buffer& meshletObjectBuffer;
-            const Buffer& meshletObjectCountBuffer;
-        };
-        const auto updateCullingSet = [&](const CullingSetUpdate& update) {
-            const VkDescriptorBufferInfo objectInfo{cullingObjectBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo indirectInfo{update.indirectBuffer.handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo countInfo{update.countBuffer.handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo uniformInfo{update.uniformBuffer.handle(), 0,
-                                                     sizeof(Culling::CullingUniformData)};
-            const VkDescriptorBufferInfo candidateInfo{update.candidateBuffer.handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo candidateCountInfo{update.candidateCountBuffer.handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo candidateDispatchInfo{update.candidateDispatchBuffer.handle(), 0,
-                                                               VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo pageWorkInfo{update.pageWorkBuffer.handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo rendererInstanceInfo{instanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo rendererInstanceIndexInfo{compactGrassInstanceBuffers[frame].handle(), 0,
-                                                                   VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo shadowTransformInfo{update.shadowTransformBuffer.handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo shadowTransformCountInfo{update.shadowTransformCountBuffer.handle(), 0,
-                                                                  VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo shadowMaterialInfo{update.shadowMaterialBuffer.handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo shadowVisibleInstanceInfo{update.shadowVisibleInstanceBuffer.handle(), 0,
-                                                                   VK_WHOLE_SIZE};
-            std::array<VkWriteDescriptorSet, cullingDescriptorBindingCount> writes{};
-            for (uint32_t i = 0; i < writes.size(); ++i) {
-                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[i].dstSet = update.set;
-                writes[i].dstBinding = i;
-                writes[i].descriptorCount = 1;
-            }
-            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[0].pBufferInfo = &objectInfo;
-            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[1].pBufferInfo = &indirectInfo;
-            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[2].pBufferInfo = &countInfo;
-            writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[3].pImageInfo = &hiZInfo;
-            writes[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            writes[4].pBufferInfo = &uniformInfo;
-            writes[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[5].pBufferInfo = &candidateInfo;
-            writes[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[6].pBufferInfo = &candidateCountInfo;
-            writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[7].pBufferInfo = &candidateDispatchInfo;
-            writes[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[8].pBufferInfo = &pageWorkInfo;
-            writes[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[9].pBufferInfo = &rendererInstanceInfo;
-            writes[10].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[10].pBufferInfo = &rendererInstanceIndexInfo;
-            writes[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[11].pBufferInfo = &shadowTransformInfo;
-            writes[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[12].pBufferInfo = &shadowTransformCountInfo;
-            writes[13].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[13].pBufferInfo = &shadowMaterialInfo;
-            writes[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[14].pBufferInfo = &shadowVisibleInstanceInfo;
-            // Only the two VSM streams write these, each into its own lists;
-            // the camera sets bind the one-sided lists to keep the layout complete.
-            const VkDescriptorBufferInfo meshletObjectInfo{update.meshletObjectBuffer.handle(), 0, VK_WHOLE_SIZE};
-            const VkDescriptorBufferInfo meshletObjectCountInfo{update.meshletObjectCountBuffer.handle(), 0,
-                                                                VK_WHOLE_SIZE};
-            writes[15].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[15].pBufferInfo = &meshletObjectInfo;
-            writes[16].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[16].pBufferInfo = &meshletObjectCountInfo;
-            vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-        };
-        VkDescriptorSet cameraCullSet = cullSets[frame];
-        VkDescriptorSet foliageCullSet = cullSets[MAX_FRAMES_IN_FLIGHT + frame];
         VkDescriptorSet sceneCullSet = cullSets[MAX_FRAMES_IN_FLIGHT * 2 + frame];
         VkDescriptorSet sceneFoliageCullSet = cullSets[MAX_FRAMES_IN_FLIGHT * 3 + frame];
         VkDescriptorSet shadowCullSet = cullSets[MAX_FRAMES_IN_FLIGHT * 4 + frame];
@@ -1606,102 +1855,24 @@ void createCullingResources() {
         const auto& shadowTwoSidedTransformCounts = shadowTwoSidedInstanceTransformCountBuffers[frame];
         const auto& shadowMaterials = shadowInstanceMaterialBuffers[frame];
         const auto& shadowTwoSidedMaterials = shadowTwoSidedInstanceMaterialBuffers[frame];
-        updateCullingSet({cameraCullSet, indirectBuffers[frame], drawCountBuffers[frame], cullingUniformBuffers[frame],
-                          candidates, candidateCounts, candidateDispatches, pageWork, shadowTransforms,
-                          shadowTransformCounts, shadowMaterials, shadowVisibleInstanceBuffers[frame], shadowMeshletObjectBuffers[frame], shadowMeshletObjectCountBuffers[frame]});
-        updateCullingSet({foliageCullSet, foliageIndirectBuffers[frame], foliageDrawCountBuffers[frame],
-                          foliageCullingUniformBuffers[frame], candidates, candidateCounts, candidateDispatches,
-                          pageWork, shadowTransforms, shadowTransformCounts, shadowMaterials,
-                          shadowVisibleInstanceBuffers[frame], shadowMeshletObjectBuffers[frame], shadowMeshletObjectCountBuffers[frame]});
-        updateCullingSet({shadowCullSet, shadowIndirectBuffers[frame], shadowDrawCountBuffers[frame],
+        writeCullingSet(frame, hiZInfo, {shadowCullSet, shadowIndirectBuffers[frame], shadowDrawCountBuffers[frame],
                           shadowCullingUniformBuffers[frame], candidates, candidateCounts, candidateDispatches,
                           pageWork, shadowTransforms, shadowTransformCounts, shadowMaterials,
                           shadowVisibleInstanceBuffers[frame], shadowMeshletObjectBuffers[frame], shadowMeshletObjectCountBuffers[frame]});
-        updateCullingSet({shadowTwoSidedCullSet, shadowTwoSidedIndirectBuffers[frame],
+        writeCullingSet(frame, hiZInfo, {shadowTwoSidedCullSet, shadowTwoSidedIndirectBuffers[frame],
                           shadowTwoSidedDrawCountBuffers[frame], shadowTwoSidedCullingUniformBuffers[frame],
                           shadowTwoSidedCandidateBuffers[frame], shadowTwoSidedCandidateCountBuffers[frame],
                           shadowTwoSidedCandidateDispatchBuffers[frame], pageWork, shadowTwoSidedTransforms,
                           shadowTwoSidedTransformCounts, shadowTwoSidedMaterials,
                           shadowTwoSidedVisibleInstanceBuffers[frame], shadowTwoSidedMeshletObjectBuffers[frame], shadowTwoSidedMeshletObjectCountBuffers[frame]});
-        updateCullingSet({sceneCullSet, sceneIndirectBuffers[frame], sceneDrawCountBuffers[frame],
+        writeCullingSet(frame, hiZInfo, {sceneCullSet, sceneIndirectBuffers[frame], sceneDrawCountBuffers[frame],
                           sceneCullingUniformBuffers[frame], candidates, candidateCounts, candidateDispatches, pageWork,
                           shadowTransforms, shadowTransformCounts, shadowMaterials,
                           shadowVisibleInstanceBuffers[frame], shadowMeshletObjectBuffers[frame], shadowMeshletObjectCountBuffers[frame]});
-        updateCullingSet({sceneFoliageCullSet, sceneFoliageIndirectBuffers[frame], sceneFoliageDrawCountBuffers[frame],
+        writeCullingSet(frame, hiZInfo, {sceneFoliageCullSet, sceneFoliageIndirectBuffers[frame], sceneFoliageDrawCountBuffers[frame],
                           sceneFoliageCullingUniformBuffers[frame], candidates, candidateCounts, candidateDispatches,
                           pageWork, shadowTransforms, shadowTransformCounts, shadowMaterials,
                           shadowVisibleInstanceBuffers[frame], shadowMeshletObjectBuffers[frame], shadowMeshletObjectCountBuffers[frame]});
-        // Keep this indexed by descriptor binding. Binding 8 is the
-        // Hi-Z image, while binding 9 is the cluster hierarchy; the
-        // previous compact initializer put the hierarchy at index 8
-        // and made vkUpdateDescriptorSets read past the array.
-        const std::array<VkDescriptorBufferInfo, 10> meshletInfos{{
-            {meshletBuffer.handle(), 0, VK_WHOLE_SIZE},
-            {gpuSceneInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {gpuSceneMeshBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {visibleInstanceBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {visibleInstanceCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
-            {visibleMeshletBuffers[frame].handle(), 0, VK_WHOLE_SIZE},
-            {visibleMeshletCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
-            {meshletCullingUniformBuffers[frame].handle(), 0, sizeof(Culling::MeshletCullUniforms)},
-            {}, // binding 8 is meshletHiZInfo below
-            {meshletClusterBuffer.handle(), 0, VK_WHOLE_SIZE},
-        }};
-        // Meshlet culling keeps binding 8 populated even when the
-        // optional Hi-Z pyramid was not allocated for this renderer
-        // configuration.  A valid depth fallback is required because
-        // nullDescriptor is not enabled on the device.
-        const auto& meshletDepthFallback = msaa.enabled() ? hiZDepthBuffer : depthBuffer;
-        const VkDescriptorImageInfo meshletHiZInfo =
-            hiZBuffer.image() != VK_NULL_HANDLE
-                ? VkDescriptorImageInfo{hiZBuffer.sampler(), hiZBuffer.fullView(),
-                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
-                : VkDescriptorImageInfo{meshletDepthFallback.sampler(), meshletDepthFallback.imageView(),
-                                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet meshletWrites[10]{};
-        for (std::uint32_t binding = 0; binding < std::size(meshletWrites); ++binding) {
-            meshletWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                      .dstSet = meshletCullSets[frame],
-                                      .dstBinding = binding,
-                                      .descriptorCount = 1,
-                                      .descriptorType = binding == 8
-                                                            ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                                                            : (binding == 7 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                                                            : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                                      .pImageInfo = binding == 8 ? &meshletHiZInfo : nullptr,
-                                      .pBufferInfo = binding == 8 ? nullptr : &meshletInfos[binding]};
-        }
-        vkUpdateDescriptorSets(device, std::size(meshletWrites), meshletWrites, 0, nullptr);
-        const VkDescriptorBufferInfo meshletDispatchInfos[] = {
-            {visibleInstanceCountBuffers[frame].handle(), 0, sizeof(std::uint32_t)},
-            {meshletCullDispatchBuffers[frame].handle(), 0, sizeof(VkDispatchIndirectCommand)},
-        };
-        VkWriteDescriptorSet meshletDispatchWrites[2]{};
-        for (std::uint32_t binding = 0; binding < std::size(meshletDispatchWrites); ++binding) {
-            meshletDispatchWrites[binding] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                              .dstSet = meshletDispatchSets[frame],
-                                              .dstBinding = binding,
-                                              .descriptorCount = 1,
-                                              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                              .pBufferInfo = &meshletDispatchInfos[binding]};
-        }
-        vkUpdateDescriptorSets(device, std::size(meshletDispatchWrites), meshletDispatchWrites, 0, nullptr);
-        instanceCullingPasses[frame].create(instanceCullingPipeline, instanceCullingPipelineLayout,
-                                            instanceCullSets[frame], visibleInstanceCountBuffers[frame].handle(),
-                                            visibleInstanceBuffers[frame].handle());
-        gpuCullingPasses[frame].create(device, cullingPipeline, cullingPipelineLayout, cullSets[frame],
-                                       indirectBuffers[frame].handle(), drawCountBuffers[frame].handle(), passCapacity);
-        indirectDraws[frame].create(indirectBuffers[frame].handle(), drawCountBuffers[frame].handle(), passCapacity);
-        foliageGpuCullingPasses[frame].create(device, cullingPipeline, cullingPipelineLayout, foliageCullSet,
-                                              foliageIndirectBuffers[frame].handle(),
-                                              foliageDrawCountBuffers[frame].handle(), passCapacity);
-        // Grass is culled as terrain chunks in the production draw
-        // path.  The experimental GPU-scene per-instance list remains
-        // available for the compaction passes, but must not replace a
-        // valid chunk command list until its bounds source is shared
-        // with terrain extraction.
-        foliageIndirectDraws[frame].create(foliageIndirectBuffers[frame].handle(),
-                                           foliageDrawCountBuffers[frame].handle(), passCapacity);
         sceneGpuCullingPasses[frame].create(device, cullingPipeline, cullingPipelineLayout, sceneCullSet,
                                             sceneIndirectBuffers[frame].handle(), sceneDrawCountBuffers[frame].handle(),
                                             passCapacity);
@@ -1730,17 +1901,14 @@ void createCullingResources() {
     }
     for (std::uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame)
         refreshGPUSceneDescriptors(frame);
-    hiZValid.fill(false);
+    view->hiZValid.fill(false);
     [[maybe_unused]] const UploadTicket ticket = uploadBatch.submit();
 }
 
 void destroyCullingResources() noexcept {
-    for (auto& hiZPass : hiZPasses)
-        hiZPass.destroy();
-    for (auto& draw : indirectDraws)
-        draw.destroy();
-    for (auto& draw : foliageIndirectDraws)
-        draw.destroy();
+    // The scope view's sets name the shared tables; it is rebuilt on next use.
+    destroyScopeView();
+    destroyViewCullingResources();
     for (auto& draw : sceneIndirectDraws)
         draw.destroy();
     for (auto& draw : sceneFoliageIndirectDraws)
@@ -1749,21 +1917,17 @@ void destroyCullingResources() noexcept {
         draw.destroy();
     for (auto& draw : shadowTwoSidedIndirectDraws)
         draw.destroy();
-    for (auto& draw : meshletIndexedIndirectDraws)
-        draw.destroy();
-    for (Buffer& buffer : cullingUniformBuffers)
-        buffer.destroy();
     for (Buffer& buffer : sceneCullingUniformBuffers)
         buffer.destroy();
-    for (Buffer& buffer : foliageCullingUniformBuffers)
+    for (Buffer& buffer : sceneFoliageCullingUniformBuffers)
         buffer.destroy();
     for (Buffer& buffer : shadowCullingUniformBuffers)
         buffer.destroy();
     for (Buffer& buffer : shadowTwoSidedCullingUniformBuffers)
         buffer.destroy();
-    for (Buffer& buffer : indirectBuffers)
+    for (Buffer& buffer : sceneIndirectBuffers)
         buffer.destroy();
-    for (Buffer& buffer : foliageIndirectBuffers)
+    for (Buffer& buffer : sceneFoliageIndirectBuffers)
         buffer.destroy();
     for (Buffer& buffer : shadowIndirectBuffers)
         buffer.destroy();
@@ -1818,59 +1982,29 @@ void destroyCullingResources() noexcept {
         buffer.destroy();
     for (Buffer& buffer : vsmCompactedPageCountBuffers)
         buffer.destroy();
-    for (Buffer& buffer : vsmPageMarkingUniformBuffers)
-        buffer.destroy();
     vsmRequestsReady.fill(false);
     vsmRequestsFromScene.fill(false);
     sceneVsmFeedbackPending.fill(false);
     sceneVsmFeedbackCache = {};
     sceneVsmReceiverFeedbackValid = false;
     sceneVsmReceiverRequests.clear();
-    for (Buffer& buffer : clusteredLightRangeBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : clusteredLightIndexBuffers)
-        buffer.destroy();
     for (Buffer& buffer : sceneClusteredLightRangeBuffers)
         buffer.destroy();
     for (Buffer& buffer : sceneClusteredLightIndexBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : clusteredLightingUniformBuffers)
         buffer.destroy();
     for (Buffer& buffer : localLightBuffers)
         buffer.destroy();
     for (Buffer& buffer : sceneClusteredLightingUniformBuffers)
         buffer.destroy();
-    for (Buffer& buffer : drawCountBuffers)
+    for (Buffer& buffer : sceneDrawCountBuffers)
         buffer.destroy();
-    for (Buffer& buffer : foliageDrawCountBuffers)
+    for (Buffer& buffer : sceneFoliageDrawCountBuffers)
         buffer.destroy();
     for (Buffer& buffer : shadowDrawCountBuffers)
         buffer.destroy();
     for (Buffer& buffer : shadowTwoSidedDrawCountBuffers)
         buffer.destroy();
     for (Buffer& buffer : cullingObjectBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : visibleInstanceBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : visibleInstanceCountBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : meshletCullDispatchBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : visibleMeshletBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : visibleMeshletCountBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : meshletIndexedIndirectBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : meshletIndexedDrawCountBuffers)
-        buffer.destroy();
-    for (auto* buffers : {&meshletDrawListBuffers, &meshletDrawCommandBuffers})
-        for (Buffer& buffer : *buffers)
-            buffer.destroy();
-    meshletDrawBinSets.fill(VK_NULL_HANDLE);
-    meshletDrawCommandSets.fill(VK_NULL_HANDLE);
-    meshletDrawSets.fill(VK_NULL_HANDLE);
-    for (Buffer& buffer : meshletCullingUniformBuffers)
         buffer.destroy();
     for (Buffer& buffer : grassBinCountBuffers)
         buffer.destroy();
@@ -1898,40 +2032,46 @@ void destroyCullingResources() noexcept {
         buffer.destroy();
     for (Buffer& buffer : grassPrefixUniformBuffers)
         buffer.destroy();
-    for (Buffer& buffer : grassClassifyUniformBuffers)
-        buffer.destroy();
-    for (Buffer& buffer : grassPackedCullUniformBuffers)
-        buffer.destroy();
-    for (auto& streamUniforms : grassPackedStreamUniformBuffers) {
-        for (Buffer& buffer : streamUniforms)
+    const auto destroyGrassLists = [](auto& classifyUniforms, auto& packedCullUniforms, auto& packedStreamUniforms,
+                                      auto& renderLists) {
+        for (Buffer& buffer : classifyUniforms)
             buffer.destroy();
-    }
-    for (GrassRenderLists& lists : grassRenderLists) {
-        lists.visibleInstances.destroy();
-        lists.visibleCount.destroy();
-        lists.visibleClusters.destroy();
-        lists.visibleClusterCount.destroy();
-        lists.bladeCullDispatch.destroy();
-        lists.dispatchIndirect.destroy();
-        lists.mainVisibleInstances.destroy();
-        lists.shadowVisibleInstances.destroy();
-        lists.velocityVisibleInstances.destroy();
-        lists.classifyCounts.destroy();
-        for (Buffer& buffer : lists.binCounts)
+        for (Buffer& buffer : packedCullUniforms)
             buffer.destroy();
-        for (Buffer& buffer : lists.binOffsets)
-            buffer.destroy();
-        for (Buffer& buffer : lists.binCursors)
-            buffer.destroy();
-        for (Buffer& buffer : lists.drawInstances)
-            buffer.destroy();
-        lists.mainIndirect.destroy();
-        lists.mainDrawCount.destroy();
-        lists.shadowIndirect.destroy();
-        lists.shadowDrawCount.destroy();
-        lists.velocityIndirect.destroy();
-        lists.velocityDrawCount.destroy();
-    }
+        for (auto& streamUniforms : packedStreamUniforms) {
+            for (Buffer& buffer : streamUniforms)
+                buffer.destroy();
+        }
+        for (GrassRenderLists& lists : renderLists) {
+            lists.visibleInstances.destroy();
+            lists.visibleCount.destroy();
+            lists.visibleClusters.destroy();
+            lists.visibleClusterCount.destroy();
+            lists.bladeCullDispatch.destroy();
+            lists.dispatchIndirect.destroy();
+            lists.mainVisibleInstances.destroy();
+            lists.shadowVisibleInstances.destroy();
+            lists.velocityVisibleInstances.destroy();
+            lists.classifyCounts.destroy();
+            for (Buffer& buffer : lists.binCounts)
+                buffer.destroy();
+            for (Buffer& buffer : lists.binOffsets)
+                buffer.destroy();
+            for (Buffer& buffer : lists.binCursors)
+                buffer.destroy();
+            for (Buffer& buffer : lists.drawInstances)
+                buffer.destroy();
+            lists.mainIndirect.destroy();
+            lists.mainDrawCount.destroy();
+            lists.shadowIndirect.destroy();
+            lists.shadowDrawCount.destroy();
+            lists.velocityIndirect.destroy();
+            lists.velocityDrawCount.destroy();
+        }
+    };
+    destroyGrassLists(secondaryViewScratch.grassClassifyUniformBuffers,
+                      secondaryViewScratch.grassPackedCullUniformBuffers,
+                      secondaryViewScratch.grassPackedStreamUniformBuffers, secondaryViewScratch.grassRenderLists);
     if (cullingDescriptorPool != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(device, cullingDescriptorPool, nullptr);
     }
@@ -2139,14 +2279,12 @@ void destroyCullingResources() noexcept {
     grassShadowPageCullDescriptorSetLayout = VK_NULL_HANDLE;
     grassPackedBinDescriptorSetLayout = grassPackedScatterDescriptorSetLayout = grassPackedFinalizeDescriptorSetLayout =
         VK_NULL_HANDLE;
-    for (auto& hiZBuffer : hiZBuffers)
-        hiZBuffer.destroy();
     gpuObjects.clear();
-    hiZValid.fill(false);
+    view->hiZValid.fill(false);
 }
 
 void createFramebuffers() {
-    const VkExtent2D extent = swapchain.extent();
+    const VkExtent2D extent = viewExtent();
     // The prepass writes velocity and view-normal MRTs at single sample.
     // Velocity is retained even without TAA to keep attachment locations
     // stable: view normals are fragment output location 2.
@@ -2156,9 +2294,9 @@ void createFramebuffers() {
             vulkanDevice.hasAsyncComputeQueue() && normalFamilies[0] != normalFamilies[1]
                 ? std::span<const std::uint32_t>(normalFamilies)
                 : std::span<const std::uint32_t>{};
-        velocityBuffer.create(vulkanDevice.physical(), device, extent, vulkanDevice.allocator(), VK_FILTER_NEAREST,
+        view->velocityBuffer.create(vulkanDevice.physical(), device, extent, vulkanDevice.allocator(), VK_FILTER_NEAREST,
                               VK_FORMAT_R16G16_SFLOAT);
-        gtaoViewNormalBuffer.create(vulkanDevice.physical(), device, extent, vulkanDevice.allocator(),
+        view->gtaoViewNormalBuffer.create(vulkanDevice.physical(), device, extent, vulkanDevice.allocator(),
                                     VK_FILTER_NEAREST, VK_FORMAT_R16G16_SNORM, false, sharingFamilies);
     }
     createVirtualWaterResources();
@@ -2169,15 +2307,15 @@ void createVirtualWaterResources() {
     std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> culling{};
     for (std::size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         instances[i] = instanceBuffers[i].handle();
-        culling[i] = cullingUniformBuffers[i].handle();
+        culling[i] = view->cullingUniformBuffers[i].handle();
     }
-    const DepthBuffer& sampledDepth = msaa.enabled() ? hiZDepthBuffer : depthBuffer;
+    const DepthBuffer& sampledDepth = msaa.enabled() ? view->hiZDepthBuffer : view->depthBuffer;
     const VkDescriptorImageInfo depthInfo{sampledDepth.sampler(), sampledDepth.imageView(),
                                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     std::array<VkDescriptorImageInfo, MAX_FRAMES_IN_FLIGHT> hiZInfos{};
     for (std::size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         const auto previousHiZFrame = (i + MAX_FRAMES_IN_FLIGHT - 1U) % MAX_FRAMES_IN_FLIGHT;
-        hiZInfos[i] = {hiZBuffers[previousHiZFrame].sampler(), hiZBuffers[previousHiZFrame].fullView(),
+        hiZInfos[i] = {view->hiZBuffers[previousHiZFrame].sampler(), view->hiZBuffers[previousHiZFrame].fullView(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         if (hiZInfos[i].imageView == VK_NULL_HANDLE)
             hiZInfos[i] = depthInfo;
@@ -2185,27 +2323,27 @@ void createVirtualWaterResources() {
     // Without water bodies the renderer never records; its screen-space
     // targets (~76 MiB at 1080p) stay 1x1 until water appears.
     const Water::WaterRenderWorld waterWorld = Water::WaterRenderWorld::capture(registry, sceneGpu);
-    virtualWaterRenderer.create(
+    view->virtualWaterRenderer.create(
         vulkanDevice.physical(), device, vulkanDevice.allocator(), assetManager,
-        waterWorld.empty() ? VkExtent2D{1U, 1U} : swapchain.extent(),
-        sampledDepth.format(), sampledDepth.imageView(), shadowPass.descriptorSetLayout(), hdrBuffer.imageView(),
-        {opaqueSceneColor.sampler(), opaqueSceneColor.imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, depthInfo,
+        waterWorld.empty() ? VkExtent2D{1U, 1U} : viewExtent(),
+        sampledDepth.format(), sampledDepth.imageView(), view->shadowPass.descriptorSetLayout(), view->hdrBuffer.imageView(),
+        {view->opaqueSceneColor.sampler(), view->opaqueSceneColor.imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, depthInfo,
         hiZInfos, instances, culling);
-    virtualWaterRenderer.rebuild(waterWorld);
+    view->virtualWaterRenderer.rebuild(waterWorld);
 }
 
 void destroyVelocityResources() noexcept {
-    velocityBuffer.destroy();
-    gtaoViewNormalBuffer.destroy();
+    view->velocityBuffer.destroy();
+    view->gtaoViewNormalBuffer.destroy();
 }
 
 void createSceneViewportResources() {
     // Start with the drawable extent. The editor will later supply its
     // panel extent through the renderer viewport API; creating it here
     // also makes the off-screen lifecycle valid for non-editor users.
-    sceneViewportTarget.create(vulkanDevice.physical(), device, swapchain.extent(), vulkanDevice.allocator());
+    sceneViewportTarget.create(vulkanDevice.physical(), device, viewExtent(), vulkanDevice.allocator());
     sceneViewportDepthBuffer.create(sceneViewportTarget.extent(), VK_SAMPLE_COUNT_1_BIT,
-                                    msaa.enabled() ? hiZDepthBuffer.format() : depthBuffer.format());
+                                    msaa.enabled() ? view->hiZDepthBuffer.format() : view->depthBuffer.format());
     sceneViewportDepthInitialized = false;
     createSceneViewportPrepassTargets();
     createSceneViewportForwardPass();
@@ -2275,7 +2413,7 @@ void applyPendingSceneViewportResize() {
     waitIdle();
     sceneViewportTarget.resize(requested);
     sceneViewportDepthBuffer.create(requested, VK_SAMPLE_COUNT_1_BIT,
-                                    msaa.enabled() ? hiZDepthBuffer.format() : depthBuffer.format());
+                                    msaa.enabled() ? view->hiZDepthBuffer.format() : view->depthBuffer.format());
     sceneViewportDepthInitialized = false;
     createSceneViewportPrepassTargets();
     createSceneDirectionalVisibilityPass();
@@ -2341,7 +2479,7 @@ void createCommandPool() {
 
 void createCommandBuffers() {
     commandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
-    postViewportGraphicsCommandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
+    view->postViewportGraphicsCommandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
 
     VkCommandBufferAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -2352,7 +2490,7 @@ void createCommandBuffers() {
     if (vkAllocateCommandBuffers(device, &allocInfo, commandBuffers.data()) != VK_SUCCESS) {
         throw std::runtime_error("Could not allocate command buffers");
     }
-    if (vkAllocateCommandBuffers(device, &allocInfo, postViewportGraphicsCommandBuffers.data()) != VK_SUCCESS) {
+    if (vkAllocateCommandBuffers(device, &allocInfo, view->postViewportGraphicsCommandBuffers.data()) != VK_SUCCESS) {
         throw std::runtime_error("Could not allocate post-viewport graphics command buffers");
     }
 }

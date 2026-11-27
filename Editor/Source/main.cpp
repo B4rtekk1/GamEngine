@@ -24,6 +24,7 @@
 #include "Elements/NumericControl.h"
 #include "Elements/TransformFields.h"
 #include "Engine/Assets/AssetTypes.h"
+#include "Engine/Destruction/Destruction.h"
 #include "Engine/Assets/Content.h"
 #include "Engine/Core/Camera.h"
 #include "Engine/Core/Diagnostics.h"
@@ -454,6 +455,7 @@ int main(int argc, char** argv) {
         // Scene components can call into GameScripts.dll while being destroyed.
         // Destroy the scene before unloading the module during exception unwinding.
         Engine::ScenePreset scene;
+        Engine::PhysicsSystem& physicsSystem = scene.physics().system();
         // Project plugins with a Source/ folder are compiled in the
         // background like the game's scripts, then reloaded (after Play Mode).
         std::future<Editor::PluginBuilder::Result> pluginBuild;
@@ -579,7 +581,6 @@ int main(int argc, char** argv) {
             EditorSceneSession::clearSavedScene();
         }
         Engine::ScriptSystem scriptSystem{Engine::ScriptRegistry::instance()};
-        Engine::PhysicsSystem physicsSystem{};
         // The editor is the visual authoring path, so shadows must be active
         // by default. Antialiasing defaults to TAA and is overridden by the
         // startup scene when that scene stores a different mode. Occlusion
@@ -1397,10 +1398,13 @@ int main(int argc, char** argv) {
                     // Keeping whole pending steps overloads subsequent frames.
                     physicsAccumulator = std::fmod(physicsAccumulator, EditorConstants::physicsStep);
                 }
+                physicsSystem.interpolate(scene, static_cast<float>(physicsAccumulator / EditorConstants::physicsStep));
                 if (playing) {
                     GE_PROFILE_SCOPE("Scripts");
                     scriptSystem.update(scene, static_cast<float>(Engine::Time::deltaTime()));
                     plugins.update(scene, static_cast<float>(Engine::Time::deltaTime()));
+                    GE_PROFILE_SCOPE("Destruction");
+                    Engine::Destruction::update(scene, static_cast<float>(Engine::Time::deltaTime()));
                 }
             }
             if (scriptProjectRoot != project.rootPath()) {

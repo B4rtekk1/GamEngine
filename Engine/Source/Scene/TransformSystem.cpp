@@ -5,6 +5,7 @@
 
 #define GLM_ENABLE_EXPERIMENTAL
 #include <algorithm>
+#include <cmath>
 #include <glm/gtx/matrix_decompose.hpp>
 #include <glm/gtx/quaternion.hpp>
 #include <unordered_map>
@@ -84,12 +85,30 @@ void rebuildHierarchy(Registry& registry, HierarchyCache& cache) {
     cache.parentRevision = registry.componentRevision<ParentComponent>();
 }
 
+/**
+ * Euler angles (degrees) in the engine convention R = Rx * Ry * Rz, i.e. the
+ * exact inverse of TransformComponent::matrix(). glm::eulerAngles() uses the
+ * opposite order (Rz * Ry * Rx); conjugating first fixes the order but also
+ * negates every angle, which mirrored rotated colliders against their meshes.
+ */
+Vec3 engineEulerDegrees(const glm::quat& rotation) noexcept {
+    const glm::mat3 basis = glm::mat3_cast(glm::normalize(rotation));
+    const glm::vec3& axisX = basis[0];
+    const glm::vec3& axisY = basis[1];
+    const glm::vec3& axisZ = basis[2];
+    const float y = std::asin(std::clamp(axisZ.x, -1.0F, 1.0F));
+    const bool gimbalLock = std::abs(std::cos(y)) <= 1.0e-5F;
+    const float x = gimbalLock ? std::atan2(axisY.z, axisY.y) : std::atan2(-axisZ.y, axisZ.z);
+    const float z = gimbalLock ? 0.0F : std::atan2(-axisY.x, axisX.x);
+    return Vec3{glm::degrees(glm::vec3{x, y, z})};
+}
+
 void decomposeWorldTrs(const Transform& transform) noexcept {
     glm::vec3 scale{};
     glm::vec3 translation{};
     glm::quat rotation{};
     if (decomposeAffineTrs(transform.cachedWorldMatrix.native(), scale, rotation, translation)) {
-        transform.cachedWorldRotation = Vec3{glm::degrees(glm::eulerAngles(glm::conjugate(rotation)))};
+        transform.cachedWorldRotation = engineEulerDegrees(rotation);
         transform.cachedWorldScale = Vec3{scale};
     } else {
         transform.cachedWorldRotation = transform.rotation;

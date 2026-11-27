@@ -1055,6 +1055,47 @@ drawEditorMenuBar(Engine::ScenePreset& scene, Engine::Renderer& renderer, Engine
                                                                         : "Tracing: generic triangle TLAS");
             ImGui::EndMenu();
         }
+        if (beginSubMenu("Optical Sight (Scope)", EditorUI::Icon::Camera)) {
+            auto scope = renderer.scopeRenderSettings();
+            bool scopeChanged = false;
+            constexpr std::array<std::pair<const char*, Engine::ScopeRenderMode>, 6> scopeModes{{
+                {"Full render (second camera)", Engine::ScopeRenderMode::Full},
+                {"Neural: upsample only", Engine::ScopeRenderMode::NeuralUpsample},
+                {"Neural: Low (h16)", Engine::ScopeRenderMode::NeuralLow},
+                {"Neural: Medium (h32)", Engine::ScopeRenderMode::NeuralMedium},
+                {"Neural: High (h64)", Engine::ScopeRenderMode::NeuralHigh},
+                {"Neural: Ultra (h64 x3)", Engine::ScopeRenderMode::NeuralUltra},
+            }};
+            for (const auto& [label, mode] : scopeModes) {
+                if (menuItem(label, nullptr, std::nullopt, scope.mode == mode)) {
+                    scope.mode = mode;
+                    scopeChanged = true;
+                }
+            }
+            if (scope.mode != Engine::ScopeRenderMode::Full) {
+                ImGui::Separator();
+                ImGui::PushItemWidth(180.0F);
+                static float inputScaleDraft = -1.0F;
+                if (inputScaleDraft < 0.0F)
+                    inputScaleDraft = scope.inputScale;
+                ImGui::SliderFloat("Input scale", &inputScaleDraft, 0.25F, 1.0F, "%.2fx");
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    scope.inputScale = inputScaleDraft;
+                    scopeChanged = true;
+                } else if (!ImGui::IsItemActive()) {
+                    inputScaleDraft = scope.inputScale;
+                }
+                scopeChanged |= ImGui::SliderFloat("Detail", &scope.detailStrength, 0.0F, 1.5F, "%.2f");
+                scopeChanged |= ImGui::Checkbox("Input sun shadows (resident pages)", &scope.inputShadows);
+                scopeChanged |= ImGui::Checkbox("Input sub-pixel jitter", &scope.inputJitter);
+                ImGui::PopItemWidth();
+            }
+            scopeChanged |= ImGui::Checkbox("Render both (capture / compare)", &scope.trainingCapture);
+            if (scopeChanged)
+                renderer.setScopeRenderSettings(scope);
+            ImGui::TextDisabled("%s", renderer.scopeRenderStatus().c_str());
+            ImGui::EndMenu();
+        }
         menuSection("Global illumination");
         {
             auto gi = renderer.globalIllumination();
@@ -1242,6 +1283,16 @@ drawEditorMenuBar(Engine::ScenePreset& scene, Engine::Renderer& renderer, Engine
                 if (ImGui::SliderInt("Hi-Z steps", &steps, 8, 128)) {
                     surface.ssrMaxSteps = static_cast<std::uint32_t>(steps);
                     surfaceChanged = true;
+                }
+                surfaceChanged |= ImGui::Checkbox("Ray-traced fallback (hybrid)", &surface.rayTracedReflections);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                    ImGui::SetTooltip("Traces what SSR cannot resolve (off-screen, hidden or camera-facing reflections)\n"
+                                      "against the scene TLAS. Needs ray queries and the visibility-buffer Game View.");
+                if (surface.rayTracedReflections) {
+                    surfaceChanged |= ImGui::SliderFloat("RT max roughness", &surface.rtReflectionMaxRoughness, 0.05F,
+                                                         1.0F, "%.2f");
+                    surfaceChanged |= ImGui::SliderFloat("RT ray length", &surface.rtReflectionMaxDistance, 5.0F,
+                                                         2000.0F, "%.0f m", ImGuiSliderFlags_Logarithmic);
                 }
             }
             ImGui::Separator();

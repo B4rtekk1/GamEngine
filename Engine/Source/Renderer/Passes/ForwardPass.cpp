@@ -315,6 +315,23 @@ void ForwardPass::create(VkDevice device, const VkFormat colorFormat, const VkFo
 
     // Wait for every task before reporting a failure: they reference the
     // options and pipelines above.
+    if (depthOnly && samples == VK_SAMPLE_COUNT_1_BIT) {
+        GraphicsPipelineOptions maskOptions = options;
+        maskOptions.shader = "shaders/view_mask.spv";
+        maskOptions.vertexBindings.clear();
+        maskOptions.vertexAttributes.clear();
+        maskOptions.descriptorSetLayouts.clear();
+        maskOptions.pushConstantSize = sizeof(float) * 5;
+        maskOptions.pushConstantStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        maskOptions.colorWriteMask = 0;
+        maskOptions.additionalColorWriteMask = 0;
+        maskOptions.thirdColorWriteMask = 0;
+        maskOptions.depthTestEnable = VK_TRUE;
+        maskOptions.depthWriteEnable = VK_TRUE;
+        maskOptions.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        maskOptions.cullMode = VK_CULL_MODE_NONE;
+        queuePipeline(viewMaskPipeline_, std::move(maskOptions));
+    }
     auto tasks = TaskScheduler::global().parallelFor(pendingPipelines.size(), [&](const std::size_t index) {
         pendingPipelines[index].pipeline->create(device, pendingPipelines[index].options);
     });
@@ -341,6 +358,7 @@ void ForwardPass::destroy() noexcept {
     foliagePipeline_.destroy();
     reducedFoliagePipeline_.destroy();
     grassPipeline_.destroy();
+    viewMaskPipeline_.destroy();
     useReduced_ = false;
     useFlatMeshShaders_ = false;
     useDeferredLocal_ = false;
@@ -421,6 +439,18 @@ void ForwardPass::drawGrass(VkCommandBuffer commandBuffer, VkDescriptorSet descr
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, grassPipeline_.layout(), 0, 1,
                             &descriptorSet, 0, nullptr);
     indirectDraw.record(commandBuffer);
+}
+
+void ForwardPass::drawViewMask(const VkCommandBuffer commandBuffer, const float centreX, const float centreY,
+                               const float radius, const bool inside, const float depth) const {
+    if (viewMaskPipeline_.handle() == VK_NULL_HANDLE)
+        return;
+    const std::array<float, 5> constants{centreX, centreY, radius * radius, inside ? 1.0F : 0.0F, depth};
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, viewMaskPipeline_.handle());
+    vkCmdPushConstants(commandBuffer, viewMaskPipeline_.layout(),
+                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants),
+                       constants.data());
+    vkCmdDraw(commandBuffer, 3, 1, 0, 0);
 }
 
 void ForwardPass::begin(VkCommandBuffer commandBuffer, const VkImageView colorView, const VkImageView depthView,

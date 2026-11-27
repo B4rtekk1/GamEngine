@@ -18,6 +18,8 @@
 #include "Engine/Core/Camera.h"
 #include "Engine/Core/Transform.h"
 #include "Engine/ECS/Components/CameraComponent.h"
+#include "Engine/ECS/Components/CharacterControllerComponent.h"
+#include "Engine/ECS/Components/DestructibleComponent.h"
 #include "Engine/ECS/Components/ColliderComponent.h"
 #include "Engine/ECS/Components/ProceduralCloudComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
@@ -1172,6 +1174,104 @@ bool ComponentsPanel::draw(Engine::ScenePreset& scene, Engine::Assets::Content& 
             value.angularDamping = std::max(0.0F, value.angularDamping);
             if (changed) {
                 scene.editor().patch<Engine::RigidbodyComponent>(selected, [&](auto& component) { component = value; });
+            }
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::CharacterControllerComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("Character Controller", "character", remove);
+        if (remove) {
+            scene.editor().remove<Engine::CharacterControllerComponent>(selected);
+        } else if (open) {
+            auto value = scene.editor().read<Engine::CharacterControllerComponent>(selected);
+            ImGui::TextDisabled("Kinematic capsule; Transform position is the foot.");
+            ImGui::Separator();
+            ImGui::TextDisabled("Capsule");
+            bool changed = ImGui::DragFloat("Radius##character", &value.radius, 0.01F, 0.05F, 2.0F, "%.2f m");
+            changed |= ImGui::DragFloat("Height##character", &value.height, 0.01F, 0.2F, 5.0F, "%.2f m");
+            changed |= ImGui::DragFloat("Crouch Height##character", &value.crouchHeight, 0.01F, 0.2F, 5.0F, "%.2f m");
+            changed |= ImGui::DragFloat("Skin Width##character", &value.skinWidth, 0.001F, 0.001F, 0.5F, "%.3f m");
+            ImGui::Separator();
+            ImGui::TextDisabled("Movement");
+            changed |= ImGui::DragFloat("Step Offset##character", &value.stepOffset, 0.01F, 0.0F, 2.0F, "%.2f m");
+            changed |= ImGui::SliderFloat("Slope Limit##character", &value.slopeLimit, 0.0F, 89.0F, "%.0f deg");
+            changed |= ImGui::DragFloat("Gravity Scale##character", &value.gravityScale, 0.01F, 0.0F, 10.0F, "%.2f");
+            changed |= ImGui::DragFloat("Push Force##character", &value.pushForce, 1.0F, 0.0F, 10000.0F, "%.0f N");
+            value.radius = std::max(0.05F, value.radius);
+            value.height = std::max(value.height, 2.0F * value.radius + 0.01F);
+            value.crouchHeight = std::clamp(value.crouchHeight, 2.0F * value.radius + 0.01F, value.height);
+            value.skinWidth = std::max(0.001F, value.skinWidth);
+            value.stepOffset = std::max(0.0F, value.stepOffset);
+            value.pushForce = std::max(0.0F, value.pushForce);
+            if (scene.editor().has<Engine::ColliderComponent>(selected) ||
+                scene.editor().has<Engine::RigidbodyComponent>(selected))
+                ImGui::TextColored({1.0F, 0.7F, 0.3F, 1.0F}, "Collider/Rigidbody are ignored on characters.");
+            if (changed) {
+                scene.editor().patch<Engine::CharacterControllerComponent>(selected,
+                                                                           [&](auto& component) { component = value; });
+            }
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::DestructibleComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("Destructible", "destructible", remove);
+        if (remove) {
+            scene.editor().remove<Engine::DestructibleComponent>(selected);
+        } else if (open) {
+            auto value = scene.editor().read<Engine::DestructibleComponent>(selected);
+            ImGui::TextDisabled("Splits into chunks in Play; damage and debris persist.");
+            ImGui::Separator();
+            bool changed = false;
+            int mode = static_cast<int>(value.mode);
+            constexpr const char* modes[] = {"Voronoi (this mesh)", "Children (authored blocks)"};
+            if (ImGui::Combo("Chunks##destructible", &mode, modes, 2)) {
+                value.mode = static_cast<Engine::FractureMode>(mode);
+                changed = true;
+            }
+            if (value.mode == Engine::FractureMode::Voronoi) {
+                int pieces = static_cast<int>(value.pieces);
+                if (ImGui::SliderInt("Pieces##destructible", &pieces, 2, 256)) {
+                    value.pieces = static_cast<std::uint32_t>(pieces);
+                    changed = true;
+                }
+                int seed = static_cast<int>(value.seed);
+                if (ImGui::DragInt("Seed##destructible", &seed, 1.0F, 0, 1 << 30)) {
+                    value.seed = static_cast<std::uint32_t>(std::max(seed, 0));
+                    changed = true;
+                }
+            }
+            int material = static_cast<int>(value.material);
+            constexpr const char* materials[] = {"Concrete", "Brick", "Wood", "Metal", "Glass", "Custom"};
+            if (ImGui::Combo("Material##destructible", &material, materials, 6)) {
+                value.material = static_cast<Engine::DestructibleMaterial>(material);
+                changed = true;
+            }
+            if (value.material == Engine::DestructibleMaterial::Custom) {
+                changed |= ImGui::DragFloat("Density##destructible", &value.density, 10.0F, 1.0F, 20000.0F,
+                                            "%.0f kg/m3");
+                changed |= ImGui::DragFloat("Toughness##destructible", &value.toughness, 10.0F, 1.0F, 100000.0F,
+                                            "%.0f HP/m3");
+                changed |= ImGui::DragFloat("Bond Strength##destructible", &value.bondStrength, 1000.0F, 0.0F,
+                                            1.0e7F, "%.0f Pa");
+            }
+            ImGui::Separator();
+            changed |= ImGui::Checkbox("Anchored to Ground##destructible", &value.anchorToGround);
+            if (value.anchorToGround)
+                changed |= ImGui::DragFloat("Anchor Tolerance##destructible", &value.anchorTolerance, 0.005F, 0.0F,
+                                            2.0F, "%.3f m");
+            changed |= ImGui::DragFloat("Min Debris Size##destructible", &value.minDebrisSize, 0.005F, 0.0F, 2.0F,
+                                        "%.3f m");
+            changed |= ImGui::Checkbox("Persistent##destructible", &value.persistent);
+            if (value.mode == Engine::FractureMode::Voronoi &&
+                !scene.editor().has<Engine::MeshRenderer>(selected))
+                ImGui::TextColored({1.0F, 0.7F, 0.3F, 1.0F}, "Voronoi mode needs a Mesh Renderer.");
+            if (changed) {
+                value.pieces = std::clamp<std::uint32_t>(value.pieces, 1U, 512U);
+                value.density = std::max(value.density, 1.0F);
+                value.toughness = std::max(value.toughness, 1.0F);
+                value.bondStrength = std::max(value.bondStrength, 0.0F);
+                scene.editor().patch<Engine::DestructibleComponent>(selected,
+                                                                    [&](auto& component) { component = value; });
             }
         }
     }

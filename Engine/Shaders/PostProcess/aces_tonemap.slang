@@ -31,6 +31,11 @@ Sampler2D depthImage;
 [[vk::binding(4, 0)]]
 Sampler2D exposureImage;
 
+// Optical sight picture-in-picture: the narrow scope camera's HDR image,
+// square, covering the lens diameter (valid when scopePicture is 1).
+[[vk::binding(5, 0)]]
+Sampler2D scopeImage;
+
 struct TonemapSettings
 {
     // Exposure compensation in stops, added to the metered exposure.
@@ -58,6 +63,22 @@ struct TonemapSettings
     float maxBlurPixels;
     // Weight of the summed bloom mip chain (BloomPass).
     float bloom;
+    // Optical sight: magnification inside the lens (0 disables), lens radius
+    // as a fraction of the screen height, 1 to draw the reticle.
+    float scopeMagnification;
+    float scopeRadius;
+    float scopeReticle;
+    // 1 when scopeImage holds this frame's scope view.
+    float scopePicture;
+    // Eye position against the exit pupil: lateral offset in lens radii
+    // (x right, y up) and the eye relief error 0..1.
+    float scopeEyeOffsetX;
+    float scopeEyeOffsetY;
+    float scopeEyeRelief;
+    // Lens centre from the screen centre, in screen heights (x right, y down):
+    // where the weapon's axis meets the screen.
+    float scopeCentreX;
+    float scopeCentreY;
 };
 
 [[vk::push_constant]]
@@ -199,7 +220,8 @@ float circleOfConfusion(float depth)
 // sharp foreground silhouette.
 float3 depthOfField(float2 uv, float2 texel, float noise)
 {
-    const float centreDepth = depthImage.SampleLevel(uv, 0.0).r;
+    // The TAA resolve stores moving pixels with a negative sign.
+    const float centreDepth = abs(depthImage.SampleLevel(uv, 0.0).r);
     const float centreCoc = circleOfConfusion(centreDepth);
     const float3 centre = hdrImage.SampleLevel(uv, 0.0).rgb;
     // Foreground taps can blur over a sharp pixel, so search the full radius.
@@ -216,7 +238,7 @@ float3 depthOfField(float2 uv, float2 texel, float noise)
         const float angle = (float(tap) + noise) * goldenAngle;
         const float2 offset = float2(cos(angle), sin(angle)) * radius;
         const float2 tapUv = uv + offset * texel;
-        const float tapDepth = depthImage.SampleLevel(tapUv, 0.0).r;
+        const float tapDepth = abs(depthImage.SampleLevel(tapUv, 0.0).r);
         float tapCoc = circleOfConfusion(tapDepth);
         if (tapDepth > centreDepth)
             tapCoc = min(tapCoc, centreCoc);
@@ -243,6 +265,63 @@ float3 motionBlur(float2 uv, float2 motionUv, float noise)
 }
 
 // Radial colour split towards the frame edge, as a cheap lens would.
+// Scope view seen through the eyepiece: slight barrel distortion and lateral
+// colour towards the rim, like a real ocular. `offset` is in lens radii.
+// The scope view's half edge spans ScopeOverscan lens radii, so the reads
+// out to ~1.05 radii at the rim stay inside it (ScopeOverscan in
+// renderer_backend_frame.inl must match).
+static const float ScopeOverscan = 1.06;
+float3 sampleScopePicture(float2 offset)
+{
+    const float r2 = dot(offset, offset);
+    const float2 distorted = offset * (1.0 + 0.045 * r2);
+    const float fringe = 0.006 * r2;
+    const float toUv = 0.5 / ScopeOverscan;
+    const float2 centre = distorted * toUv + 0.5;
+    const float2 red = distorted * (1.0 + fringe) * toUv + 0.5;
+    const float2 blue = distorted * (1.0 - fringe) * toUv + 0.5;
+    return float3(scopeImage.SampleLevel(red, 0.0).r, scopeImage.SampleLevel(centre, 0.0).g,
+                  scopeImage.SampleLevel(blue, 0.0).b);
+}
+
+// Lens rim, inner edge darkening and a duplex crosshair, in display space.
+// `offset` is measured in screen heights from the screen centre.
+float3 applyScope(float3 color, float2 offset, float distance, float pixelSize)
+{
+    const float radius = settings.scopeRadius;
+    const float rim = 4.0 * pixelSize;
+    // Thin dark ring just outside the glass, anti-aliased.
+    const float ring = 1.0 - smoothstep(rim, rim + pixelSize, abs(distance - radius - rim));
+    color *= 1.0 - 0.85 * ring;
+    if (distance >= radius)
+        return color;
+    // Eyepiece falloff towards the edge of the glass.
+    const float edge = saturate((radius - distance) / (radius * 0.18));
+    color *= lerp(0.15, 1.0, edge * edge * (3.0 - 2.0 * edge));
+    // Scope shadow (eye relief): only the part of the field whose light passes
+    // through the eye's pupil is seen. An eye off the axis moves the visible
+    // circle away from it, so the dark crescent grows on the side the eye moved
+    // towards; an eye too near or too far shrinks the circle and softens it.
+    const float relief = settings.scopeEyeRelief;
+    const float2 eyeOffset = float2(settings.scopeEyeOffsetX, -settings.scopeEyeOffsetY);
+    if (relief > 0.0 || any(eyeOffset != 0.0))
+    {
+        const float pupil = lerp(1.04, 0.3, relief);
+        const float softness = lerp(0.06, 0.35, relief);
+        const float fromPupil = length(offset / radius + eyeOffset);
+        color *= 1.0 - smoothstep(pupil - softness, pupil, fromPupil);
+    }
+    if (settings.scopeReticle > 0.5)
+    {
+        // Thick posts in the outer half, a fine cross through the centre.
+        const float thick = distance > radius * 0.5 ? 2.5 * pixelSize : 0.6 * pixelSize;
+        const float line = min(abs(offset.x), abs(offset.y));
+        const float coverage = 1.0 - smoothstep(thick, thick + pixelSize, line);
+        color *= 1.0 - coverage;
+    }
+    return color;
+}
+
 float3 chromaticAberration(float2 uv, float3 centre)
 {
     const float2 fromCentre = uv - 0.5;
@@ -280,8 +359,24 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     hdrImage.GetDimensions(width, height);
     const float2 resolution = float2(width, height);
     const float2 texel = 1.0 / resolution;
-    const int2 pixel = int2(input.position.xy);
     const float noise = interleavedGradientNoise(input.position.xy);
+
+    // Optical sight. Inside the lens: the scope camera's own image (true
+    // picture-in-picture), or a digital crop when it is unavailable. Outside
+    // the lens the frame is the untouched main view.
+    const float aspect = resolution.x / resolution.y;
+    const float2 lensCentre = float2(settings.scopeCentreX, settings.scopeCentreY);
+    const float2 lensUv = 0.5 + lensCentre / float2(aspect, 1.0);
+    const float2 fromLensCentre = (input.uv - 0.5) * float2(aspect, 1.0) - lensCentre;
+    const float lensDistance = length(fromLensCentre);
+    const bool scoped = settings.scopeMagnification > 0.0;
+    const bool inLens = scoped && lensDistance < settings.scopeRadius;
+    const bool lensPicture = inLens && settings.scopePicture > 0.5;
+    // Digital crop of the main image: the fallback lens content, and where
+    // the main view's bloom is read for the lens either way.
+    const float2 cropUv = inLens ? lensUv + (input.uv - lensUv) / settings.scopeMagnification : input.uv;
+    const float2 uv = lensPicture ? input.uv : cropUv;
+    const int2 pixel = int2(uv * resolution);
 
     float2 motionUv = 0.0;
     float motionPixels = 0.0;
@@ -296,30 +391,33 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     float3 scene;
     // Motion below two pixels is mostly TAA jitter and is left sharp.
     const float blurPixels = motionPixels * settings.motionBlur;
-    if (settings.motionBlur > 0.0 && blurPixels > 2.0)
+    if (!inLens && settings.motionBlur > 0.0 && blurPixels > 2.0)
     {
         // Cap the streak so a camera cut cannot smear the whole frame.
         const float maxStreakPixels = 48.0;
-        scene = motionBlur(input.uv, motionUv * settings.motionBlur * min(1.0, maxStreakPixels / blurPixels), noise);
+        scene = motionBlur(uv, motionUv * settings.motionBlur * min(1.0, maxStreakPixels / blurPixels), noise);
     }
-    else if (settings.depthOfField > 0.5)
+    else if (!inLens && settings.depthOfField > 0.5)
     {
-        scene = depthOfField(input.uv, texel, noise);
+        scene = depthOfField(uv, texel, noise);
     }
     else
     {
         // Ramp in between one and two pixels of motion: the jitter delta
         // alone stays below one pixel, so a static image is never sharpened.
-        const float motionSharpness = settings.sharpness * saturate(motionPixels - 1.0);
-        scene = motionSharpness > 0.0 ? sharpenedHdr(pixel, motionSharpness) : hdrImage.SampleLevel(input.uv, 0.0).rgb;
-        if (settings.chromaticAberration > 0.0)
-            scene = chromaticAberration(input.uv, scene);
+        const float motionSharpness = inLens ? 0.0 : settings.sharpness * saturate(motionPixels - 1.0);
+        if (lensPicture)
+            scene = sampleScopePicture(fromLensCentre / settings.scopeRadius);
+        else
+            scene = motionSharpness > 0.0 ? sharpenedHdr(pixel, motionSharpness) : hdrImage.SampleLevel(uv, 0.0).rgb;
+        if (settings.chromaticAberration > 0.0 && !inLens)
+            scene = chromaticAberration(uv, scene);
     }
 
     float exposure = exp2(settings.exposure);
     if (settings.autoExposure > 0.5)
         exposure *= MiddleGrey / max(exposureImage.Load(int3(0, 0, 0)).r, 1.0e-6);
-    float3 color = (scene + bloomImage.SampleLevel(input.uv, 0.0).rgb * settings.bloom) * exposure;
+    float3 color = (scene + bloomImage.SampleLevel(cropUv, 0.0).rgb * settings.bloom) * exposure;
     color = grade(color);
     const bool manualGamma = settings.applyGamma > 0.5;
     const bool agxEncoded = manualGamma && settings.tonemapper < 0.5;
@@ -329,13 +427,16 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     color = saturate(color);
 
     // Natural (cos^4-like) falloff, applied in display-linear light.
-    if (settings.vignette > 0.0)
+    if (settings.vignette > 0.0 && !inLens)
     {
         const float2 fromCentre = (input.uv - 0.5) * float2(resolution.x / resolution.y, 1.0);
         const float falloff = saturate(1.0 - dot(fromCentre, fromCentre) * settings.vignette);
         // Display-encoded AgX takes the gain through the same gamma.
         color *= agxEncoded ? pow(falloff, 2.0 / 2.2) : falloff * falloff;
     }
+
+    if (settings.scopeMagnification > 0.0)
+        color = applyScope(color, fromLensCentre, lensDistance, 1.0 / resolution.y);
 
     if (manualGamma && !agxEncoded)
         color = pow(color, float3(1.0 / 2.2));

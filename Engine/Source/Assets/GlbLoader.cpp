@@ -3,6 +3,7 @@
 #include "CookCache.h"
 #include "Engine/Renderer/Geometry/Mesh.h"
 #include "Engine/Renderer/Geometry/Meshlet.h"
+#include "MegascansMetadata.h"
 
 #include <stb_image.h>
 
@@ -694,6 +695,12 @@ std::shared_ptr<const Mesh> load_gltf_mesh_impl(const std::filesystem::path& pat
         timings->imageDecode += std::chrono::steady_clock::now() - imagesStarted;
     const auto geometryStarted = std::chrono::steady_clock::now();
     load_materials(*data, quixelImages, mesh);
+    // Quixel exports ship the displacement scale beside the model; it is
+    // applied only to materials with a displacement map and no authored scale.
+    if (const auto metadata = megascans_metadata_file(path))
+        if (const auto displacement = megascans_displacement(*metadata))
+            for (PBRMaterial& material : mesh.materials)
+                apply_megascans_displacement(material, *displacement);
     // The last slot is the glTF default material used by primitives without one.
     mesh.materials.emplace_back();
 
@@ -824,6 +831,13 @@ std::optional<std::uint64_t> gltf_source_hash(const std::filesystem::path& path)
         const auto name = dependency.lexically_normal().generic_string();
         hash.add(name.size());
         hash.add(name);
+        hash.add(*contentHash);
+    }
+    if (const auto metadata = megascans_metadata_file(path)) {
+        const auto contentHash = CookCache::hash_file(*metadata);
+        if (!contentHash)
+            return std::nullopt;
+        hash.add(metadata->lexically_normal().generic_string());
         hash.add(*contentHash);
     }
     return hash.value;

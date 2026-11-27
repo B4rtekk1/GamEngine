@@ -1,4 +1,5 @@
 #include "../Platform/SDL/SDLInput.h"
+#include "Engine/Core/SceneCamera.h"
 #include "Engine/Core/Time.h"
 #include "Engine/Core/Transform.h"
 #include "Engine/ECS/Components/CameraComponent.h"
@@ -7,6 +8,8 @@
 #include "Engine/Scene/TransformSystem.h"
 
 #include <gtest/gtest.h>
+
+#include <cmath>
 
 namespace {
 class CameraControllerInput : public testing::Test {
@@ -124,5 +127,17 @@ TEST_F(CameraControllerInput, ParentedCameraMovementFollowsWorldViewWithParentSc
     EXPECT_NEAR(cameraPose.worldPosition().y(), 3.0F, 0.001F);
     EXPECT_NEAR(cameraPose.worldPosition().z(), 4.0F, 0.001F);
     EXPECT_NEAR(controller_.camera()->position().x(), 12.0F, 0.001F);
+}
+// Lean and weapon recoil roll the camera through Transform rotation.z; the
+// view must carry it, not just yaw and pitch.
+TEST(SceneCamera, TransformRollTiltsTheView) {
+    Engine::Registry registry;
+    const auto entity = registry.create();
+    registry.add<Engine::CameraComponent>(entity);
+    registry.add<Engine::Transform>(entity, Engine::Transform{.rotation = {0.0F, -90.0F, 12.0F}});
+    const Engine::Camera camera = Engine::makeSceneCamera(registry, entity);
+    EXPECT_NEAR(camera.forward().z(), -1.0F, 1.0e-4F);
+    EXPECT_NEAR(std::abs(camera.right().y()), std::sin(12.0F * 3.14159265F / 180.0F), 1.0e-4F);
+    EXPECT_NEAR(Engine::sceneCameraPose(registry, entity).roll, 12.0F, 1.0e-4F);
 }
 } // namespace

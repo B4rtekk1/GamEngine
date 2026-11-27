@@ -82,7 +82,9 @@ void DepthBuffer::create(VkExtent2D extent, VkSampleCountFlagBits samples, VkFor
         samples,
         VK_IMAGE_TILING_OPTIMAL,
         static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) |
-            static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT),
+            static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+            // Debug read-back (scope capture for neural-scope training data).
+            static_cast<VkImageUsageFlags>(samples == VK_SAMPLE_COUNT_1_BIT ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
         sharingFamilies.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
         sharingFamilies.size() > 1 ? static_cast<std::uint32_t>(sharingFamilies.size()) : 0,
         sharingFamilies.size() > 1 ? sharingFamilies.data() : nullptr,

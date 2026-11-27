@@ -9,7 +9,8 @@
 [[vk::binding(7, 0)]] Sampler2D waterSurfaceFrame;
 [[vk::binding(8, 0)]] RWTexture2D<float4> resolvedFrame;
 // Linear view depth of the resolved frame, so the resolved colour doubles as
-// the next history.
+// the next history. Negative where the pixel moved on screen: next frame that
+// marks history a moving object left behind (see historyMoved below).
 [[vk::binding(9, 0)]] RWTexture2D<float> resolvedDepthFrame;
 struct Settings {
     float currentJitterX, currentJitterY, previousJitterX, previousJitterY;
@@ -215,7 +216,12 @@ void main(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID,
     const float currentViewDepth = viewDepth(nearestDepth);
     const float resolvedDepth = currentViewDepth;
     const float historyDepthSample = historyDepthFrame.SampleLevel(historyUv, 0.0).r;
-    const float historyViewDepth = abs(historyDepthSample);
+    // The sign is a per-texel flag: read it (and then the depth) unfiltered,
+    // a bilinear mix of the two signs would be neither depth.
+    const int2 historyTexel = clamp(int2(historyUv * resolution), int2(0, 0), int2(resolution) - 1);
+    const float historyDepthNearest = historyDepthFrame.Load(int3(historyTexel, 0)).r;
+    const bool historyMoved = historyDepthNearest < 0.0;
+    const float historyViewDepth = historyMoved ? -historyDepthNearest : abs(historyDepthSample);
     // Soft disocclusion: full weight inside the tolerance, fading to zero at
     // twice the tolerance instead of a hard cut that flickers on edges.
     const float depthTolerance = 0.02 * max(max(currentViewDepth, historyViewDepth), 1e-4);
@@ -232,11 +238,19 @@ void main(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID,
     // therefore rely on colour clipping alone; once anything moves (the
     // camera, or an object whose velocity the nearest-depth sample picks up
     // at its silhouette) the depth test applies in full.
+    // History that a moving object wrote (debris flying past a still
+    // background) is not a static detail: test its depth even on a pixel
+    // that does not move now, or the object's image stays behind as a
+    // fading trail of copies (the "smoke" behind falling debris).
+    const float depthTestBlend = historyMoved ? 1.0 : clipBlend;
     const float depthWeight = lerp(1.0, saturate(2.0 - abs(currentViewDepth - historyViewDepth) / depthTolerance),
-                                   clipBlend);
+                                   depthTestBlend);
+    // Only clear motion marks history: sub-pixel camera sway must not take
+    // thin static details out of the colour-clip exemption below.
+    const float storedDepth = motionPixels > 0.5 ? -resolvedDepth : resolvedDepth;
     if (!historyInBounds || depthWeight <= 0.0 || settings.historyWeight <= 0.0) {
         resolvedFrame[dispatchId.xy] = float4(min(reinhardInverse(currentTm), MaxHdr), 1.0);
-        resolvedDepthFrame[dispatchId.xy] = resolvedDepth;
+        resolvedDepthFrame[dispatchId.xy] = storedDepth;
         return;
     }
 
@@ -278,5 +292,5 @@ void main(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID,
     const float3 resolvedTm = lerp(currentTm, history, historyWeight);
     const float3 resolvedLinear = min(reinhardInverse(resolvedTm), MaxHdr);
     resolvedFrame[dispatchId.xy] = float4(resolvedLinear, 1.0);
-    resolvedDepthFrame[dispatchId.xy] = resolvedDepth;
+    resolvedDepthFrame[dispatchId.xy] = storedDepth;
 }
