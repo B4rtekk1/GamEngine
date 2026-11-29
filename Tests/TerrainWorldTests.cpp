@@ -2,6 +2,7 @@
 #include "Engine/Scene/Scene.h"
 #include "Engine/Scene/SceneEditor.h"
 #include "Engine/Scene/SceneSerializer.h"
+#include "Engine/Terrain/GaeaImporter.h"
 #include "Engine/Terrain/TerrainStreaming.h"
 #include "Engine/Terrain/TerrainWorld.h"
 
@@ -200,4 +201,36 @@ TEST(TerrainStreaming, StreamerComponentSurvivesSceneRoundTrip) {
     EXPECT_EQ(value.colliderStep, 4U);
     EXPECT_EQ(value.shadowMinLod, 3U);
     EXPECT_FLOAT_EQ(value.lodDistances[4], 5.0F);
+}
+
+TEST(TerrainWorld, GaeaImportBuildsTilesMatchingTheHeightmap) {
+    const auto root = temporaryRoot("ge_terrain_gaea");
+    std::filesystem::remove_all(root);
+    TW::GaeaHeightmap map;
+    map.width = 129;
+    map.height = 129;
+    map.samples.resize(129U * 129U);
+    for (std::uint32_t z = 0; z < 129; ++z)
+        for (std::uint32_t x = 0; x < 129; ++x)
+            map.samples[z * 129 + x] = static_cast<float>(x) / 128.0F; // ramp along +X
+
+    TW::GaeaImportOptions options;
+    options.worldSize = 128.0F;
+    options.heightScale = 100.0F;
+    options.tileResolution = 65;
+    std::string error;
+    const auto manifest = TW::importGaeaHeightmap(map, root, options, error);
+    ASSERT_TRUE(manifest.has_value()) << error;
+    EXPECT_EQ(manifest->tilesX, 2U);
+
+    const auto tile = TW::readTile(*manifest, 1, 0); // east half: heights 50..100
+    ASSERT_TRUE(tile.has_value());
+    EXPECT_NEAR(tile->at(0, 10), 50.0F, 0.1F);
+    EXPECT_NEAR(tile->at(64, 10), 100.0F, 0.1F);
+}
+
+TEST(TerrainWorld, GaeaImportReportsMissingFile) {
+    std::string error;
+    EXPECT_FALSE(TW::loadGaeaHeightmap("does/not/exist.exr", error).has_value());
+    EXPECT_FALSE(error.empty());
 }

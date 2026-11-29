@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace Engine {
 class Renderer;
@@ -81,6 +82,9 @@ class Application final {
     [[nodiscard]] const Assets::Content& content() const noexcept {
         return content_;
     }
+
+    /** Files dropped onto the window from the OS since the last call (thread-safe). */
+    [[nodiscard]] static std::vector<std::filesystem::path> takeDroppedFiles();
 
     /** The renderer, for runtime toggles such as thermal or night vision. */
     [[nodiscard]] Renderer& renderer() noexcept;

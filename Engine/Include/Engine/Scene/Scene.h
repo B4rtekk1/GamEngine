@@ -253,6 +253,10 @@ class Scene {
 
     /** Asset root of the attached Content service (empty when none is attached). */
     [[nodiscard]] std::filesystem::path assetRoot() const;
+    /** Lets runtime systems (terrain streaming) resolve project-relative paths; the content must outlive the scene use. */
+    void bindContent(Assets::Content& content) noexcept {
+        content_ = &content;
+    }
 
     /** Creates a water authoring archetype.  Water is an Entity/GameObject,
      * never a second runtime object model. */
