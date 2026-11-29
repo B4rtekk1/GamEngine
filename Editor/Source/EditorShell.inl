@@ -1220,6 +1220,65 @@ drawEditorMenuBar(Engine::ScenePreset& scene, Engine::Renderer& renderer, Engine
             }
             ImGui::EndMenu();
         }
+        if (beginSubMenu("Thermal vision###thermal", EditorUI::Icon::Eye)) {
+            auto thermal = renderer.thermalVisionSettings();
+            bool thermalChanged = false;
+            ImGui::PushItemWidth(180.0F);
+            thermalChanged |= ImGui::Checkbox("Enabled##thermal", &thermal.enabled);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Long-wave IR view of the Game View and the sight. Not saved with the scene.");
+            constexpr std::array<const char*, 4> paletteLabels{"White hot", "Black hot", "Ironbow", "Green hot"};
+            int palette = static_cast<int>(thermal.palette);
+            if (ImGui::Combo("Palette##thermal", &palette, paletteLabels.data(), static_cast<int>(paletteLabels.size()))) {
+                thermal.palette = static_cast<Engine::ThermalPalette>(palette);
+                thermalChanged = true;
+            }
+            thermalChanged |= ImGui::DragFloatRange2("Range##thermal", &thermal.rangeMin, &thermal.rangeMax, 0.25F,
+                                                     -50.0F, 600.0F, "%.1f C", "%.1f C");
+            thermalChanged |= ImGui::SliderFloat("Noise##thermal", &thermal.noise, 0.0F, 1.0F);
+            thermalChanged |= ImGui::SliderFloat("Detail enhancement##thermal", &thermal.detailEnhancement, 0.0F, 2.0F);
+            ImGui::Separator();
+            thermalChanged |= ImGui::SliderFloat("Air##thermal", &thermal.ambientTemperature, -40.0F, 50.0F, "%.1f C");
+            thermalChanged |= ImGui::SliderFloat("Sky##thermal", &thermal.skyTemperature, -70.0F, 20.0F, "%.1f C");
+            thermalChanged |= ImGui::SliderFloat("Water##thermal", &thermal.waterTemperature, 0.0F, 35.0F, "%.1f C");
+            thermalChanged |= ImGui::SliderFloat("Solar heating##thermal", &thermal.solarHeating, 0.0F, 40.0F, "%.1f C");
+            thermalChanged |= ImGui::SliderFloat("Emissive heating##thermal", &thermal.emissiveHeating, 0.0F, 400.0F,
+                                                 "%.0f C");
+            thermalChanged |= ImGui::SliderFloat("Vegetation offset##thermal", &thermal.vegetationOffset, -10.0F, 10.0F,
+                                                 "%+.1f C");
+            ImGui::PopItemWidth();
+            if (menuItem("Reset to defaults")) {
+                thermal = Engine::ThermalVisionSettings{.enabled = thermal.enabled};
+                thermalChanged = true;
+            }
+            if (thermalChanged)
+                renderer.setThermalVisionSettings(thermal);
+            ImGui::Text("Decals drawn: %u", renderer.visibleDecalCount());
+            ImGui::EndMenu();
+        }
+        if (beginSubMenu("Night vision###night-vision", EditorUI::Icon::Eye)) {
+            auto nightVision = renderer.nightVisionSettings();
+            bool nightChanged = false;
+            ImGui::PushItemWidth(180.0F);
+            nightChanged |= ImGui::Checkbox("Enabled##night-vision", &nightVision.enabled);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Image intensifier over the Game View. N toggles it in the Player.");
+            constexpr std::array<const char*, 2> phosphorLabels{"Green (P43)", "White (P45)"};
+            int phosphor = static_cast<int>(nightVision.phosphor);
+            if (ImGui::Combo("Phosphor##night-vision", &phosphor, phosphorLabels.data(),
+                             static_cast<int>(phosphorLabels.size()))) {
+                nightVision.phosphor = static_cast<Engine::NightVisionPhosphor>(phosphor);
+                nightChanged = true;
+            }
+            nightChanged |= ImGui::SliderFloat("Gain##night-vision", &nightVision.gain, 0.0F, 10.0F, "%+.1f EV");
+            nightChanged |= ImGui::SliderFloat("Halo##night-vision", &nightVision.halo, 0.0F, 2.0F);
+            nightChanged |= ImGui::SliderFloat("Noise##night-vision", &nightVision.noise, 0.0F, 1.0F);
+            nightChanged |= ImGui::SliderFloat("Tube mask##night-vision", &nightVision.tubeMask, 0.0F, 1.0F);
+            ImGui::PopItemWidth();
+            if (nightChanged)
+                renderer.setNightVisionSettings(nightVision);
+            ImGui::EndMenu();
+        }
         if (beginSubMenu("Volumetric fog###fog", EditorUI::Icon::Eye)) {
             auto fog = renderer.fogSettings();
             bool fogChanged = false;

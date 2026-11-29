@@ -24,7 +24,9 @@
 #include "Elements/NumericControl.h"
 #include "Elements/TransformFields.h"
 #include "Engine/Assets/AssetTypes.h"
+#include "Engine/AI/AI.h"
 #include "Engine/Destruction/Destruction.h"
+#include "Engine/Terrain/TerrainStreaming.h"
 #include "Engine/Assets/Content.h"
 #include "Engine/Core/Camera.h"
 #include "Engine/Core/Diagnostics.h"
@@ -37,7 +39,7 @@
 #include "Engine/ECS/Components/ProceduralCloudComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
 #include "Engine/ECS/Components/ScriptComponent.h"
-#include "Engine/ECS/Components/SmokeEmitterComponent.h"
+#include "Engine/ECS/Components/FlipbookEmitterComponent.h"
 #include "Engine/ECS/Components/TerrainGrassComponent.h"
 #include "Engine/ECS/Components/WaterBodyComponent.h"
 #include "Engine/Input/Input.h"
@@ -1403,8 +1405,11 @@ int main(int argc, char** argv) {
                     GE_PROFILE_SCOPE("Scripts");
                     scriptSystem.update(scene, static_cast<float>(Engine::Time::deltaTime()));
                     plugins.update(scene, static_cast<float>(Engine::Time::deltaTime()));
+                    GE_PROFILE_SCOPE("AI");
+                    Engine::AI::update(scene, static_cast<float>(Engine::Time::deltaTime()));
                     GE_PROFILE_SCOPE("Destruction");
                     Engine::Destruction::update(scene, static_cast<float>(Engine::Time::deltaTime()));
+                    Engine::TerrainStreaming::update(scene, static_cast<float>(Engine::Time::deltaTime()));
                 }
             }
             if (scriptProjectRoot != project.rootPath()) {

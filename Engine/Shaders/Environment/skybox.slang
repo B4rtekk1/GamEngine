@@ -1,4 +1,5 @@
 import Common.SceneData;
+import Common.Thermal;
 
 #ifndef SKY_OUTPUT_VELOCITY
 #define SKY_OUTPUT_VELOCITY 1
@@ -73,6 +74,9 @@ SkyboxFragmentOutput fragmentMain(SkyboxFragmentInput input)
 {
     SkyboxFragmentOutput output;
     output.color = environmentMap.Sample(normalize(input.direction));
+    // Thermal vision: the clear sky is the coldest thing in view.
+    if (thermalActive(camera))
+        output.color = float4(thermalEncode(thermalEnvironmentTemperature(camera, normalize(input.direction))), 1.0);
 #if SKY_OUTPUT_VELOCITY
     output.velocity = (input.currentNdc - input.previousClip.xy / input.previousClip.w) * 0.5;
 #endif

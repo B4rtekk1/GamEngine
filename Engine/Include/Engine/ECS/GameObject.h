@@ -25,6 +25,9 @@ namespace Engine {
 namespace Destruction {
 struct SceneAccess;
 }
+namespace AI {
+struct SceneAccess;
+}
 class Actor;
 class Scene;
 class SceneEditor;
@@ -264,6 +267,7 @@ class GameObject final {
     friend class PhysicsSystem;
     friend class Script;
     friend struct Destruction::SceneAccess;
+    friend struct AI::SceneAccess;
 
     explicit GameObject(Registry& registry, std::string_view name = {})
         : registry_(&registry), objectId_(nextObjectId()), name_(name) {}

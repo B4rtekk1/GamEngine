@@ -417,6 +417,79 @@ struct ScopeCapture final {
  * on upward-facing ground (cavities first) and become flat water mirrors.
  * Both are world-space and apply to every view.
  */
+/** Colour map of thermal vision: which end of the temperature range is bright. */
+enum class ThermalPalette : std::uint8_t {
+    /** Hot is white, cold is black (the usual default of military imagers). */
+    WhiteHot,
+    /** Hot is black: hides the bright halo of hot exhausts. */
+    BlackHot,
+    /** Black, blue, magenta, orange, yellow, white. */
+    Ironbow,
+    /** White-hot on a green phosphor, like image-intensifier sights. */
+    GreenHot,
+};
+
+/**
+ * Thermal (long-wave IR) vision for the Game View and the optical sight.
+ *
+ * While enabled, the scene passes write each surface's apparent temperature
+ * instead of light (Engine/Shaders/Common/Thermal.slang) and the tonemapper
+ * maps [rangeMin, rangeMax] to the palette. Surfaces take the air temperature,
+ * warmed by absorbed sunlight and their own emission; ThermalSignatureComponent
+ * sets an entity's temperature directly (people, engines, barrels).
+ */
+struct ThermalVisionSettings final {
+    bool enabled = false;
+    ThermalPalette palette = ThermalPalette::WhiteHot;
+    /** Air temperature, degrees Celsius: what unheated surfaces settle to. */
+    float ambientTemperature = 15.0F;
+    /** Apparent temperature of a clear sky at the zenith. */
+    float skyTemperature = -30.0F;
+    float waterTemperature = 11.0F;
+    /** Warming of a black surface in full sun, degrees. */
+    float solarHeating = 14.0F;
+    /** Warming of a strongly emissive surface (lamps, fire, glowing metal), degrees. */
+    float emissiveHeating = 120.0F;
+    /** Vegetation sits this much off the air temperature (transpiration). */
+    float vegetationOffset = -2.5F;
+    /** Displayed temperature range (the imager's level and gain). */
+    float rangeMin = 0.0F;
+    float rangeMax = 40.0F;
+    /** Sensor noise: temporal grain plus fixed column pattern, 0..1. */
+    float noise = 0.35F;
+    /** Digital detail enhancement: local contrast boost of edges, 0..2. */
+    float detailEnhancement = 0.6F;
+    bool operator==(const ThermalVisionSettings&) const noexcept = default;
+};
+
+/** Phosphor of a night-vision tube. */
+enum class NightVisionPhosphor : std::uint8_t {
+    /** P43: the classic green image. */
+    Green,
+    /** P45 "white phosphor": a cool grey-white image. */
+    White,
+};
+
+/**
+ * Night vision (an image intensifier) for the Game View and the sight: the
+ * lit scene is amplified through a saturating tube, with scintillation noise
+ * that grows in the dark, halos around bright lights and a phosphor colour.
+ * Thermal vision takes precedence while both are enabled.
+ */
+struct NightVisionSettings final {
+    bool enabled = false;
+    NightVisionPhosphor phosphor = NightVisionPhosphor::Green;
+    /** Amplification on top of the metered exposure, in stops. */
+    float gain = 4.0F;
+    /** Extra bloom around bright lights (tube blooming). */
+    float halo = 0.35F;
+    /** Scintillation noise, 0..1. */
+    float noise = 0.5F;
+    /** Round monocular field of view, 0 (full screen) to 1 (black outside the tube). */
+    float tubeMask = 1.0F;
+    bool operator==(const NightVisionSettings&) const noexcept = default;
+};
+
 struct SurfaceSettings final {
     bool screenSpaceReflections = false;
     float ssrIntensity = 1.0F;

@@ -394,24 +394,30 @@ TEST(RenderTypes, AllowFeatureAndEventConfiguration) {
     EXPECT_FALSE(events.togglePause);
 }
 
-TEST(ParticleTypes, SmokeEmitterProvidesStableSimulationDefaults) {
+TEST(ParticleTypes, FlipbookEmitterProvidesStableSimulationDefaults) {
     const Engine::Particles::ParticleEmitter emitter;
     EXPECT_FLOAT_EQ(emitter.spawnRate, 200.0F);
     EXPECT_FLOAT_EQ(emitter.minLifeTime, 1.0F);
     EXPECT_FLOAT_EQ(emitter.maxLifeTime, 2.0F);
     EXPECT_FLOAT_EQ(emitter.accumulator, 0.0F);
 
-    const Engine::Particles::SmokeEmitter smoke;
-    EXPECT_FLOAT_EQ(smoke.buoyancy, Engine::Particles::DefaultSmokeBuoyancy);
-    EXPECT_FLOAT_EQ(smoke.drag, 0.68F);
-    EXPECT_FLOAT_EQ(smoke.turbulence, 0.30F);
-    EXPECT_FLOAT_EQ(smoke.collisionRadius, 0.10F);
-    EXPECT_FLOAT_EQ(smoke.minVelocity.y(), 0.45F);
-    EXPECT_FLOAT_EQ(smoke.maxVelocity.y(), 1.05F);
-    EXPECT_FLOAT_EQ(smoke.minLifeTime, 5.5F);
-    EXPECT_FLOAT_EQ(smoke.maxLifeTime, 9.0F);
-    EXPECT_FLOAT_EQ(smoke.spawnRate, 260.0F);
-    EXPECT_LT(smoke.color.a(), 0.2F);
+    const Engine::Particles::FlipbookEmitter flipbook;
+    EXPECT_FLOAT_EQ(flipbook.buoyancy, Engine::Particles::DefaultFlipbookBuoyancy);
+    EXPECT_FLOAT_EQ(flipbook.drag, 0.68F);
+    EXPECT_FLOAT_EQ(flipbook.turbulence, 0.30F);
+    EXPECT_FLOAT_EQ(flipbook.collisionRadius, 0.10F);
+    EXPECT_GT(flipbook.maxLifeTime, flipbook.minLifeTime);
+    EXPECT_GT(flipbook.spawnRate, 0.0F);
+    EXPECT_FLOAT_EQ(flipbook.color.r(), 1.0F); // the frames carry their own colour
+    // The default atlas: 5 x 5 frames of one explosion, all of them playing.
+    EXPECT_EQ(flipbook.flipbook.columns * flipbook.flipbook.rows, 25U);
+    EXPECT_EQ(flipbook.flipbook.firstFrame, 0U);
+    EXPECT_EQ(flipbook.flipbook.lastFrame, 24U);
+    // Dust draws only the smoke tail of it.
+    const Engine::Particles::FlipbookSettings dust = Engine::Particles::dustFlipbook();
+    EXPECT_GT(dust.firstFrame, 5U);
+    EXPECT_EQ(dust.lastFrame, 24U);
+    EXPECT_FLOAT_EQ(dust.emission, 0.0F);
 
     const Engine::Particles::ParticleCollider collider{
         .center = {1.0F, 2.0F, 3.0F, 0.0F},

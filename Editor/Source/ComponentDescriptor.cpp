@@ -2,10 +2,13 @@
 
 #include "Engine/ECS/Components/ColliderComponent.h"
 #include "Engine/ECS/Components/ProceduralCloudComponent.h"
+#include "Engine/ECS/Components/AIComponents.h"
 #include "Engine/ECS/Components/CharacterControllerComponent.h"
+#include "Engine/ECS/Components/DecalComponent.h"
 #include "Engine/ECS/Components/DestructibleComponent.h"
+#include "Engine/ECS/Components/ThermalSignatureComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
-#include "Engine/ECS/Components/SmokeEmitterComponent.h"
+#include "Engine/ECS/Components/FlipbookEmitterComponent.h"
 #include "Engine/ECS/Components/TerrainComponent.h"
 #include "Engine/ECS/Components/WaterBodyComponent.h"
 #include "Engine/ECS/Components/WindComponent.h"
@@ -75,11 +78,22 @@ void registerBuiltinComponents() {
         registerStandard("Rigidbody", "Physics", "Adds PhysX rigid-body simulation.", Engine::RigidbodyComponent{});
         registerStandard("Character Controller", "Physics", "Walking capsule for players and NPCs (PhysX CCT).",
                          Engine::CharacterControllerComponent{});
+        registerStandard("AI Agent", "AI",
+                         "Brain-driven character: patrols, sees, hears, takes cover, flanks and shoots. Add a Character Controller to walk with physics.",
+                         Engine::AIAgentComponent{});
+        registerStandard("AI Perceivable", "AI", "Something AI agents can notice (the player, a vehicle, a decoy).",
+                         Engine::AIPerceivableComponent{});
+        registerStandard("AI Patrol Route", "AI", "Waypoints an AI agent walks when nothing is going on.",
+                         Engine::AIPatrolRouteComponent{});
+        registerStandard("NavMesh Surface", "AI", "Bake and streaming settings of the scene's navigation mesh.",
+                         Engine::NavMeshSurfaceComponent{});
+        registerStandard("NavMesh Link", "AI", "Jump, climb, vault or drop connection between two points of the navmesh.",
+                         Engine::NavMeshLinkComponent{});
         registerStandard("Destructible", "Physics",
                          "Breaks into chunks that collapse, come to rest and persist with the world state.",
                          Engine::DestructibleComponent{});
-        registerStandard("Smoke Emitter", "Effects", "Emits GPU-simulated smoke particles.",
-                         Engine::SmokeEmitterComponent{});
+        registerStandard("Flipbook Emitter", "Effects", "Emits GPU-simulated particles drawn from a flipbook atlas (smoke, fire).",
+                         Engine::FlipbookEmitterComponent{});
         registerStandard("Light", "Rendering", "Adds a directional, point, or spot light.", Engine::LightComponent{});
         registerStandard("Mesh Renderer", "Rendering", "Renders a mesh using a PBR material.", Engine::MeshRenderer{});
         registry.registerComponent({"Procedural Cloud",
@@ -112,6 +126,11 @@ void registerBuiltinComponents() {
                                     },
                                     {}});
         registerStandard("Terrain", "Environment", "Stores editable terrain data.", Engine::TerrainComponent{});
+        registerStandard("Decal", "Rendering",
+                         "Projects bullet holes, scorch marks, blood or an image onto the surfaces in its box.",
+                         Engine::DecalComponent{});
+        registerStandard("Thermal Signature", "Rendering", "Temperature this object shows in thermal vision.",
+                         Engine::ThermalSignatureComponent{});
         registry.registerComponent(
             {"Wind",
              "Environment",

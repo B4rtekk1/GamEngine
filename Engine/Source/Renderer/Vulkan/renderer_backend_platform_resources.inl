@@ -131,7 +131,7 @@ void initSceneResources() {
     });
     lastRenderTopologyRevision = registry.renderTopologyRevision();
     lastParticleEmitterRevision = registry.componentRevision<ParticleEmitterComponent>();
-    lastSmokeEmitterRevision = registry.componentRevision<SmokeEmitterComponent>();
+    lastFlipbookEmitterRevision = registry.componentRevision<FlipbookEmitterComponent>();
     timeInitialization("Instance buffer", [&] {
         GE_PROFILE_SCOPE("Renderer.InstanceBuffers");
         createInstanceBuffer();
@@ -477,6 +477,41 @@ void applySurfaceUniforms(UniformBufferObject& data) const {
                                 std::clamp(surface.rippleFrequency, 0.0F, 8.0F),
                                 std::clamp(surface.rippleSize, 0.05F, 2.0F), 0.0F};
     data.rainOcclusion = rainOcclusionParams;
+    data.decalGrid = decalRenderer.gridParams(currentFrame);
+}
+
+// Thermal vision for the Game View and the sight (Common/Thermal.slang).
+void applyThermalUniforms(UniformBufferObject& data) const {
+    if (!thermalActiveThisFrame) {
+        data.thermalParams = glm::vec4{0.0F};
+        data.thermalParams2 = glm::vec4{0.0F};
+        return;
+    }
+    const ThermalVisionSettings& thermal = thermalVisionSettings;
+    data.thermalParams =
+        glm::vec4{1.0F, thermal.ambientTemperature, thermal.skyTemperature, std::max(thermal.solarHeating, 0.0F)};
+    data.thermalParams2 = glm::vec4{std::max(thermal.emissiveHeating, 0.0F), thermal.waterTemperature,
+                                    thermal.vegetationOffset, 0.0F};
+}
+
+// Decal records, grid and images of every frame slot (DecalRenderer).
+void bindDecals(const ShadowPass& descriptors) {
+    if (descriptors.descriptorSetLayout() == VK_NULL_HANDLE)
+        return;
+    if (!decalRenderer.created())
+        decalRenderer.create(vulkanDevice.physical(), device, vulkanDevice.allocator(), commandPool,
+                             vulkanDevice.graphicsQueue(), MAX_FRAMES_IN_FLIGHT);
+    decalRenderer.bind(descriptors);
+}
+
+// After DecalRenderer changed its image table (the device is idle).
+void rebindDecals() {
+    bindDecals(mainView.shadowPass);
+    if (scopeView)
+        bindDecals(scopeView->shadowPass);
+    if (scopeInputView)
+        bindDecals(scopeInputView->shadowPass);
+    bindDecals(sceneDescriptorPass);
 }
 
 void createRtContactShadowPass() {
@@ -750,6 +785,7 @@ void createShadowPass() {
     createRtContactShadowPass();
     createLocalLightShadowPass();
     bindLocalShadowMask(view->shadowPass);
+    bindDecals(view->shadowPass);
 }
 
 void createSceneDescriptorPass() {
@@ -829,6 +865,7 @@ void createSceneDescriptorPass() {
     bindDdgiResources(sceneDescriptorPass);
     bindContactShadowFallback(sceneDescriptorPass);
     bindLocalShadowMask(sceneDescriptorPass);
+    bindDecals(sceneDescriptorPass);
 }
 
 void createForwardPass() {
@@ -919,21 +956,85 @@ void destroySceneViewportForwardPass() noexcept {
     sceneViewportForwardPass.destroy();
 }
 
-void createParticleResources() {
-    if (!scene.isParticleScene() || scene.particleEntity() == NullEntity ||
-        (!registry.has<ParticleEmitterComponent>(scene.particleEntity()) &&
-         !registry.has<SmokeEmitterComponent>(scene.particleEntity())))
-        return;
+/** Dust: heavy drag, a faint lift and plenty of turbulence, so a puff billows and hangs. */
+static Particles::FlipbookEmitter dustDynamics() {
+    Particles::FlipbookEmitter dust;
+    dust.flipbook = Particles::dustFlipbook();
+    dust.spawnRate = 0.0F; // bursts only
+    dust.buoyancy = 0.08F;
+    dust.drag = 1.8F;
+    dust.turbulence = 0.9F;
+    dust.collisionRadius = 0.1F;
+    return dust;
+}
 
-    if (!particleSystem) {
+/**
+ * Binds the atlas of a flipbook to a particle system: loaded from the project's assets on first use
+ * (cached by path), a 1x1 white texture (soft puffs) while it is missing. The descriptor sets are
+ * rewritten, so the device must be idle for systems that already drew.
+ */
+void bindParticleFlipbook(Particles::ParticleSystem& system, const std::string& path) {
+    if (!particleFlipbookFallback.valid()) {
+        constexpr std::array<std::uint8_t, 4> white = {255, 255, 255, 255};
+        particleFlipbookFallback.create(vulkanDevice.physical(), device, commandPool, vulkanDevice.graphicsQueue(), 1, 1,
+                                        white, TextureColorSpace::SRGB, false, vulkanDevice.allocator());
+    }
+    const Texture2D* atlas = nullptr;
+    if (!path.empty()) {
+        auto found = particleFlipbookTextures.find(path);
+        if (found == particleFlipbookTextures.end()) {
+            Texture2D loaded;
+            const auto runtimeRoot = projectRoot.empty() ? assetManager.asset_root() : projectRoot;
+            const auto contentDirectory = runtimeRoot / "Content";
+            const auto assetDirectory =
+                std::filesystem::is_directory(contentDirectory) ? contentDirectory : runtimeRoot / "Assets";
+            std::filesystem::path relative{path};
+            if (relative.is_relative() && relative.begin() != relative.end()) {
+                const std::string first = relative.begin()->generic_string();
+                if (first == "Assets" || first == "Content")
+                    relative = relative.lexically_relative(*relative.begin());
+            }
+            const auto full = relative.is_absolute() ? relative : assetDirectory / relative;
+            const auto handle = assetManager.loadTexture(full);
+            const Assets::TextureAsset* asset = handle.get();
+            if (asset != nullptr && (asset->width != 0 || asset->cooked || asset->gtex)) {
+                loaded.createFromAsset(vulkanDevice.physical(), device, commandPool, vulkanDevice.graphicsQueue(), *asset,
+                                       TextureColorSpace::SRGB, vulkanDevice.allocator());
+            } else {
+                Diagnostics::instance().report(DiagnosticSeverity::Warning,
+                                               "Could not load the particle flipbook " + full.string(),
+                                               {.subsystem = "Particles"});
+            }
+            found = particleFlipbookTextures.emplace(path, std::move(loaded)).first;
+        }
+        if (found->second.valid())
+            atlas = &found->second;
+    }
+    const Texture2D& bound = atlas != nullptr ? *atlas : particleFlipbookFallback;
+    system.setFlipbookTexture(bound.imageView(), bound.sampler(), atlas != nullptr);
+}
+
+void createParticleResources() {
+    if (!dustParticleSystem) {
+        dustParticleSystem = std::make_unique<Particles::ParticleSystem>(
+            device, vulkanDevice.allocator(), vulkanDevice.graphicsQueue(), commandPool, 32768);
+        dustParticleSystem->setEmitter(dustDynamics());
+        bindParticleFlipbook(*dustParticleSystem, dustParticleSystem->flipbook().texture);
+    }
+    const bool sceneParticles = scene.isParticleScene() && scene.particleEntity() != NullEntity &&
+                                (registry.has<ParticleEmitterComponent>(scene.particleEntity()) ||
+                                 registry.has<FlipbookEmitterComponent>(scene.particleEntity()));
+
+    if (sceneParticles && !particleSystem) {
         particleSystem = std::make_unique<Particles::ParticleSystem>(device, vulkanDevice.allocator(),
                                                                      vulkanDevice.graphicsQueue(), commandPool, 32768);
-        if (registry.has<SmokeEmitterComponent>(scene.particleEntity())) {
-            auto emitter = registry.get<SmokeEmitterComponent>(scene.particleEntity()).emitter;
+        if (registry.has<FlipbookEmitterComponent>(scene.particleEntity())) {
+            auto emitter = registry.get<FlipbookEmitterComponent>(scene.particleEntity()).emitter;
             if (registry.has<Transform>(scene.particleEntity())) {
                 emitter.position = registry.get<Transform>(scene.particleEntity()).position;
             }
             particleSystem->setEmitter(emitter);
+            sceneParticleFlipbook = emitter.flipbook.texture;
         } else if (registry.has<ParticleEmitterComponent>(scene.particleEntity())) {
             auto emitter = registry.get<ParticleEmitterComponent>(scene.particleEntity()).emitter;
             if (registry.has<Transform>(scene.particleEntity())) {
@@ -945,6 +1046,8 @@ void createParticleResources() {
             emitter.spawnRate = 0;
             particleSystem->setEmitter(emitter);
         }
+        bindParticleFlipbook(*particleSystem, particleSystem->flipbook().texture);
+        sceneParticleFlipbook = particleSystem->flipbook().texture;
     }
 
     GraphicsPipelineOptions options{};
@@ -961,7 +1064,8 @@ void createParticleResources() {
     options.depthWriteEnable = VK_FALSE;
     options.depthTestEnable = VK_TRUE;
     options.alphaBlendEnable = VK_TRUE;
-    options.descriptorSetLayouts = {particleSystem->descriptorSetLayout()};
+    // Every ParticleSystem defines the same set layout: one pipeline draws them all.
+    options.descriptorSetLayouts = {dustParticleSystem->descriptorSetLayout()};
     options.vertexBindings = {{0, sizeof(float) * 4, VK_VERTEX_INPUT_RATE_VERTEX}};
     options.vertexAttributes = {
         {0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
@@ -985,7 +1089,7 @@ void createParticleResources() {
         pushConstants.offset = 0;
         pushConstants.size = sizeof(Particles::ParticleSimulationData);
         VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        const auto descriptorSetLayout = particleSystem->descriptorSetLayout();
+        const auto descriptorSetLayout = dustParticleSystem->descriptorSetLayout();
         layout.setLayoutCount = 1;
         layout.pSetLayouts = &descriptorSetLayout;
         layout.pushConstantRangeCount = 1;

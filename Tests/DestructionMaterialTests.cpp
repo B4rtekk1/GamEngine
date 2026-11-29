@@ -275,6 +275,36 @@ TEST(MaterialDestruction, FragmentPoolsAreBoundedAndReused) {
     Destruction::reset(scene);
 }
 
+TEST(MaterialDestruction, HitsAndBlastsRaiseDustInsteadOfPolygonChips) {
+    Engine::Scene scene;
+    load(scene, author({.position = {0.0F, 1.0F, 0.0F},
+                        .scale = {2.0F, 2.0F, 0.3F},
+                        .destructible = {.pieces = 24}}));
+    simulate(scene, 1);
+    static_cast<void>(scene.takeParticleBursts());
+
+    // A round: a dust puff leaves the surface, no polygon chips are thrown.
+    const auto hit = scene.physics().raycast({0.2F, 1.3F, 2.0F}, {0.0F, 0.0F, -1.0F}, 5.0F);
+    ASSERT_TRUE(hit.has_value());
+    static_cast<void>(Destruction::applyImpact(scene, *hit, {0.0F, 0.0F, -1.0F}));
+    const auto impactDust = scene.takeParticleBursts();
+    ASSERT_FALSE(impactDust.empty());
+    for (const auto& burst : impactDust) {
+        EXPECT_GT(burst.count, 0U);
+        EXPECT_GT(burst.color.a(), 0.0F);
+        EXPECT_GT(burst.maxVelocity.z(), 0.0F) << "the puff leaves the wall towards the shooter";
+    }
+    EXPECT_EQ(Destruction::fragmentStats(scene).pooled, 0);
+
+    // A blast: its own cloud, plus dust where pieces break out.
+    static_cast<void>(Destruction::explode(scene, {0.0F, 0.5F, 0.8F}, {.radius = 3.0F, .damage = 1.0e6F}));
+    simulate(scene, 2);
+    const auto blastDust = scene.takeParticleBursts();
+    EXPECT_GE(blastDust.size(), 3U);
+    EXPECT_EQ(Destruction::fragmentStats(scene).pooled, 0);
+    Destruction::reset(scene);
+}
+
 // Benchmark: prints timings; asserts only generous upper bounds so it stays green on slow machines.
 TEST(DestructionBenchmark, HundredsOfFragmentsFromSeveralMaterials) {
     Engine::Scene scene;

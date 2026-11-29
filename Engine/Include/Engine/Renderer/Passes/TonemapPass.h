@@ -67,6 +67,18 @@ class TonemapPass final {
         scopePicture_ = picture;
         scopeCentre_ = {centreX, centreY};
     }
+    /**
+     * Thermal vision for the next record()/recordDisplay(): the source then
+     * holds encoded temperatures (Common/Thermal.slang), mapped to a palette
+     * instead of exposed and graded.
+     */
+    void setThermalVision(const ThermalVisionSettings& thermal) noexcept {
+        thermal_ = thermal;
+    }
+    /** Night vision for the next record()/recordDisplay(); thermal vision wins while both are on. */
+    void setNightVision(const NightVisionSettings& nightVision) noexcept {
+        nightVision_ = nightVision;
+    }
     /** 1x1 adapted scene luminance (R32F, GENERAL), valid once exposureMetered(). */
     [[nodiscard]] VkImageView exposureView() const noexcept {
         return exposure_.imageView();
@@ -101,6 +113,10 @@ class TonemapPass final {
     VkDevice device_ = VK_NULL_HANDLE;
     bool hasVelocity_ = false;
     ScopeOverlay scope_{};
+    ThermalVisionSettings thermal_{};
+    NightVisionSettings nightVision_{};
+    // Advances once per draw to animate the sensor noise.
+    std::uint32_t sensorFrame_ = 0;
     bool scopePicture_ = false;
     // Lens centre from the screen centre, in screen heights (x right, y down).
     std::array<float, 2> scopeCentre_{};

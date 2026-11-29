@@ -886,13 +886,23 @@ void createMeshBuffers() {
         const VkDeviceSize requiredVertexBytes = sizeof(GpuVertex) * static_cast<VkDeviceSize>(vertexCount);
         const VkDeviceSize requiredIndexBytes = sizeof(std::uint32_t) * static_cast<VkDeviceSize>(indexCount);
         const bool growVertexHeap =
-            compactGeometryHeap || vertexBuffer.handle() == VK_NULL_HANDLE || vertexBuffer.size() < requiredVertexBytes;
+            compactGeometryHeap || vertexBuffer.handle() == VK_NULL_HANDLE ||
+            vertexBuffer.size() < requiredVertexBytes + requiredVertexBytes / 8; // keep >= 12.5% free after a rebuild
         const bool growIndexHeap =
-            compactGeometryHeap || indexBuffer.handle() == VK_NULL_HANDLE || indexBuffer.size() < requiredIndexBytes;
+            compactGeometryHeap || indexBuffer.handle() == VK_NULL_HANDLE ||
+            indexBuffer.size() < requiredIndexBytes + requiredIndexBytes / 8;
+        // A heap that is outgrown while in use (streamed worlds) grows by at least 1.5x: every growth
+        // re-uploads all live geometry, ~100 ms on a large scene, so it must be rare.
+        const auto grownCapacity = [&](const Buffer& heap, const VkDeviceSize required) {
+            const VkDeviceSize target = geometryCapacity(required);
+            if (compactGeometryHeap || heap.handle() == VK_NULL_HANDLE)
+                return target;
+            return std::max(target, heap.size() + heap.size() / 2);
+        };
         if (growVertexHeap) {
             vertexHeapReallocated = true;
             vertexBuffer.createDeviceLocalEmpty(
-                device, geometryCapacity(requiredVertexBytes),
+                device, grownCapacity(vertexBuffer, requiredVertexBytes),
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                     (vulkanDevice.supportsRayQuery()
                          ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
@@ -902,7 +912,7 @@ void createMeshBuffers() {
         }
         if (growIndexHeap) {
             indexBuffer.createDeviceLocalEmpty(
-                device, geometryCapacity(requiredIndexBytes),
+                device, grownCapacity(indexBuffer, requiredIndexBytes),
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                     (vulkanDevice.supportsRayQuery()
                          ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
@@ -1315,8 +1325,9 @@ void createMeshBuffers() {
                                   rangeExtent.z() <= SceneGpuResources::InstanceCellSize;
             // Physics-driven objects keep a dedicated draw range, so
             // crossing a cell never stretches a static spatial batch.
-            const bool dynamicInstance = registry.has<RigidbodyComponent>(entity) &&
-                                         registry.get<RigidbodyComponent>(entity).type != RigidbodyType::Static;
+            const bool dynamicInstance = (registry.has<RigidbodyComponent>(entity) &&
+                                          registry.get<RigidbodyComponent>(entity).type != RigidbodyType::Static) ||
+                                         registry.has<CharacterControllerComponent>(entity);
             const bool canInstance = !forceDistinctBatch && !dynamicInstance &&
                                      renderer.shadowCacheMode != ShadowCacheMode::Dynamic && fitsCell &&
                                      optimizationFeatures.instancedRendering;
@@ -1756,8 +1767,10 @@ void createInstanceBuffer() {
             // Headroom lets incremental topology syncs append records
             // without reallocating (renderer_backend_topology.inl).
             const std::size_t capacity =
-                std::max(minimumCount + minimumCount / 4U + 256U, oldCapacity + oldCapacity / 2U);
-            if (buffer.handle() == VK_NULL_HANDLE || oldCapacity < minimumCount) {
+                std::max(minimumCount * 2U + 1024U, oldCapacity + oldCapacity / 2U);
+            // Restore the headroom after every rebuild, not only when the records outgrew the buffer:
+            // a compacted scene that kept its old (nearly full) buffer would fall back to the next rebuild at once.
+            if (buffer.handle() == VK_NULL_HANDLE || oldCapacity < minimumCount + minimumCount / 2U + 512U) {
                 buffer.createDeviceLocalEmpty(device, capacity * elementSize, usage, vulkanDevice.allocator());
             }
         }
@@ -1770,10 +1783,10 @@ void createInstanceBuffer() {
             Buffer& current = previousTransformBuffers[frame];
             const std::size_t oldCapacity =
                 static_cast<std::size_t>(current.size() / sizeof(RendererPreviousTransformData));
-            if (current.handle() == VK_NULL_HANDLE || oldCapacity < minimumCount) {
+            if (current.handle() == VK_NULL_HANDLE || oldCapacity < minimumCount + minimumCount / 2U + 512U) {
                 Buffer replacement;
                 const std::size_t capacity =
-                    std::max(minimumCount + minimumCount / 4U + 256U, oldCapacity + oldCapacity / 2U);
+                    std::max(minimumCount * 2U + 1024U, oldCapacity + oldCapacity / 2U);
                 replacement.createDeviceLocalEmpty(device, capacity * sizeof(RendererPreviousTransformData),
                                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vulkanDevice.allocator());
                 if (current.handle() != VK_NULL_HANDLE) {
@@ -2586,9 +2599,37 @@ void uploadPendingRenderableBuffers() {
     uploadPendingGPUSceneDatabase(currentFrame);
 }
 
+// RendererInstanceData.scaleBase.w of every renderable of an entity with a
+// ThermalSignatureComponent (Common/Thermal.slang); zero elsewhere. Only the
+// few heated entities are visited, and only changed values are uploaded.
+void syncThermalSignatures() {
+    const auto apply = [&](const Entity entity, const float value) {
+        const auto found = sceneGpu.renderableIndices.find(entity);
+        if (found == sceneGpu.renderableIndices.end())
+            return;
+        for (const std::size_t index : found->second) {
+            if (index >= instanceModels.size() || instanceModels[index].scaleBase.w == value)
+                continue;
+            instanceModels[index].scaleBase.w = value;
+            markDirty(index, &RenderableRecord::transformDirtyFrames, dirtyTransforms);
+        }
+    };
+    thermalSignatureScratch.clear();
+    registry.view<ThermalSignatureComponent>([&](const Entity entity, const ThermalSignatureComponent& signature) {
+        apply(entity, signature.encoded());
+        thermalSignatureScratch.push_back(entity);
+    });
+    // Entities that lost the component (or were destroyed) cool back down.
+    for (const Entity entity : thermalSignatureEntities)
+        if (!registry.has<ThermalSignatureComponent>(entity))
+            apply(entity, 0.0F);
+    std::swap(thermalSignatureEntities, thermalSignatureScratch);
+}
+
 void updateRenderableBuffers() {
     GE_PROFILE_SCOPE("RenderableUpdateCPU");
     dirtyShadowObjects.clear();
+    syncThermalSignatures();
     const bool shadowCacheCanContainGeometry = lastTransformRevision != std::numeric_limits<std::uint64_t>::max() &&
                                                lastMeshRendererRevision != std::numeric_limits<std::uint64_t>::max() &&
                                                lastTerrainGrassRevision != std::numeric_limits<std::uint64_t>::max() &&
@@ -2596,14 +2637,18 @@ void updateRenderableBuffers() {
     // `animated` marks bounds that change every frame without an ECS edit
     // (wind). ShadowPass refreshes those on coarse clip levels at a reduced
     // rate; see ShadowPass::AnimatedDirtyBoundsFlag.
-    const auto appendDirtyShadowBounds = [&](const AABB& bounds, const bool animated = false) {
+    // `singleCaster`: the bounds are one caster drawn as its own batch, which
+    // the VSM skips on clip levels where it is tiny (ShadowPass::SmallCasterCullableFlag).
+    const auto appendDirtyShadowBounds = [&](const AABB& bounds, const bool animated = false,
+                                             const bool singleCaster = false) {
         if (!shadowCacheCanContainGeometry) {
             return;
         }
         Culling::GPUObjectData object{};
         object.localAabbMin = {bounds.min.x(), bounds.min.y(), bounds.min.z(),
                                animated ? ShadowPass::AnimatedDirtyBoundsFlag : 0.0F};
-        object.localAabbMax = {bounds.max.x(), bounds.max.y(), bounds.max.z(), 0.0F};
+        object.localAabbMax = {bounds.max.x(), bounds.max.y(), bounds.max.z(),
+                               singleCaster ? ShadowPass::SmallCasterCullableFlag : 0.0F};
         object.model.data[0] = 1.0F;
         object.model.data[5] = 1.0F;
         object.model.data[10] = 1.0F;
@@ -2679,6 +2724,9 @@ void updateRenderableBuffers() {
     for (const AABB& bounds : pendingRemovedShadowBounds)
         appendDirtyShadowBounds(bounds);
     pendingRemovedShadowBounds.clear();
+    for (const AABB& bounds : pendingRemovedSingleCasterShadowBounds)
+        appendDirtyShadowBounds(bounds, false, true);
+    pendingRemovedSingleCasterShadowBounds.clear();
     if (transformRevision == lastTransformRevision && meshRendererRevision == lastMeshRendererRevision &&
         terrainGrassRevision == lastTerrainGrassRevision && parentRevision == lastParentRevision &&
         pendingIncrementalRecords.empty()) {
@@ -2786,7 +2834,7 @@ void updateRenderableBuffers() {
                     };
                     instance.positionMaterial = glm::vec4{translation, 0.0F};
                     instance.rotation = {rotation.x, rotation.y, rotation.z, rotation.w};
-                    instance.scaleBase = {scale, 0.0F};
+                    instance.scaleBase = {scale, instance.scaleBase.w};
                     record.lastWorldRevision = transform.worldRevision();
                     rtTlasInputDirty = true;
                     markDirty(index, &RenderableRecord::transformDirtyFrames, dirtyTransforms);
@@ -2858,7 +2906,8 @@ void updateRenderableBuffers() {
                     glm::vec4{decomposedTranslation, std::bit_cast<float>(record.materialTableOffset)};
                 rendererInstance.rotation =
                     glm::vec4{decomposedRotation.x, decomposedRotation.y, decomposedRotation.z, decomposedRotation.w};
-                rendererInstance.scaleBase = glm::vec4{decomposedScale, 0.0F};
+                // w carries the thermal signature (syncThermalSignatures).
+                rendererInstance.scaleBase = glm::vec4{decomposedScale, rendererInstance.scaleBase.w};
                 record.lastWorldRevision = transform.worldRevision();
                 record.lastTransformEntity = entity;
                 // One transformed AABB serves the record, its spatial cell and
@@ -2866,9 +2915,10 @@ void updateRenderableBuffers() {
                 record.worldBounds = record.localBounds.transformed(model);
                 sceneGpu.moveRenderableToCell(index, SceneGpuResources::cellFor(record.worldBounds));
                 if (record.batchIndex < instanceBatches.size() && instanceBatches[record.batchIndex].castShadow) {
+                    const bool singleCaster = instanceBatches[record.batchIndex].instanceCount == 1;
                     if (hadWorldTransform)
-                        appendDirtyShadowBounds(previousShadowBounds);
-                    appendDirtyShadowBounds(record.worldBounds);
+                        appendDirtyShadowBounds(previousShadowBounds, false, singleCaster);
+                    appendDirtyShadowBounds(record.worldBounds, false, singleCaster);
                 }
                 markDirty(index, &RenderableRecord::transformDirtyFrames, dirtyTransforms);
                 markDirty(index, &RenderableRecord::cullingDirtyFrames, dirtyCullingObjects);

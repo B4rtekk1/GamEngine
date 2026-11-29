@@ -36,6 +36,23 @@ class ShadowPass final {
      * and they cover most of the cached pages.
      */
     static constexpr float AnimatedDirtyBoundsFlag = 1.0F;
+    /**
+     * Value stored in a dirty object's localAabbMax.w when the bounds belong
+     * to one caster drawn as its own batch (debris, props). Such a caster is
+     * not rasterized into clip levels where its projected size is below
+     * SmallCasterTexels (gpu_culling.slang), so its motion does not dirty
+     * those levels' pages either.
+     */
+    static constexpr float SmallCasterCullableFlag = 1.0F;
+    /** Largest projected extent (virtual texels) of a single caster skipped on a clip level. */
+    static constexpr float SmallCasterTexels = 2.0F;
+    /**
+     * Dirty pages of level L >= 2 are refreshed at most every
+     * 2^min(L - 1, 3) frames. A page stays dirty until it is refreshed, so the
+     * final state always lands; continuous motion (falling debris) just
+     * redraws the large, expensive coarse pages less often.
+     */
+    static constexpr std::uint32_t FirstThrottledRefreshLevel = 2;
 
     ShadowPass() {
         invalidateCache();
@@ -97,6 +114,13 @@ class ShadowPass final {
     /** Binds the frame slot's LocalLightShadowPass mask (sampled as uint2). */
     /** Binds the rain occlusion map in every set of a frame slot (forward wetness, rain). */
     void setRainOcclusion(std::uint32_t frameIndex, const VkDescriptorImageInfo& map) const;
+    /**
+     * Projected decals (Common/Decals.slang): this frame slot's records and
+     * grid, and the DecalTextureCount images. Write every slot before the
+     * first draw: Forward statically reads the bindings.
+     */
+    void setDecals(std::uint32_t frameIndex, VkBuffer decals, VkBuffer grid,
+                   std::span<const VkDescriptorImageInfo> textures) const;
     void setLocalShadowMask(std::uint32_t frameIndex, const VkDescriptorImageInfo& mask) const;
     void setDdgiResources(std::uint32_t frameIndex, const VkDescriptorImageInfo& irradiance,
                           const VkDescriptorImageInfo& distance, VkBuffer volume, VkDeviceSize volumeSize) const;
@@ -251,6 +275,12 @@ class ShadowPass final {
     static constexpr std::uint32_t RtReflectionRequestBinding = 30;
     static constexpr std::uint32_t RtReflectionQueueBinding = 31;
     static constexpr std::uint32_t RtReflectionClaimBinding = 32;
+    /// Decal records, images and grid; see setDecals().
+    static constexpr std::uint32_t DecalBinding = 33;
+    static constexpr std::uint32_t DecalTextureBinding = 34;
+    static constexpr std::uint32_t DecalGridBinding = 35;
+    /// Decals::MaxDecalTextures (Common/Decals.slang MaxDecalTextures).
+    static constexpr std::uint32_t DecalTextureCount = 64;
 
   private:
     struct PhysicalPage {

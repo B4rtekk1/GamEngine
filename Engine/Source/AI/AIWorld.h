@@ -1,0 +1,339 @@
+#pragma once
+
+/** Private state of the scene AI. See Engine/AI/AI.h for the public API. */
+
+#include "Engine/AI/AI.h"
+#include "Engine/AI/BehaviorTree.h"
+#include "Engine/AI/Navigation.h"
+#include "Engine/ECS/Registry.h"
+#include "Engine/Scene/Scene.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <string>
+#include <thread>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace Engine::AI {
+
+struct SceneAccess final {
+    static Registry& registry(Scene& scene) noexcept {
+        return scene.registry_;
+    }
+    static ObjectId objectId(const GameObject& object) noexcept {
+        return object.objectId();
+    }
+};
+
+class AIWorld;
+struct Agent;
+struct DebugMesh;
+
+/** What behaviour tree nodes work with. */
+struct AgentCtx final {
+    AIWorld& world;
+    Agent& agent;
+    AIAgentComponent& cfg;
+    float dt = 0.0F;
+};
+
+/** A thing agents can notice, snapshotted once per frame. */
+struct TargetInfo final {
+    Entity entity = NullEntity;
+    ObjectId id = 0;
+    std::uint8_t faction = 0;
+    glm::vec3 position{};
+    glm::vec3 velocity{};
+    float stealth = 1.0F;
+    float aimHeight = 1.3F;
+    float headHeight = 1.7F;
+    float priority = 1.0F;
+    float noise = 1.0F;
+    float speed = 0.0F;
+    bool agent = false;
+    bool crouched = false;
+    bool dead = false;
+};
+
+enum class CoverPhase : std::uint8_t { None, Moving, Hidden, Peeking, Returning };
+
+struct Agent final {
+    Entity entity = NullEntity;
+    ObjectId id = 0;
+    NavAgent nav;
+    PerceptionMemory memory;
+    BT::Tree<AgentCtx> tree;
+
+    // Pose (refreshed every frame from the transform).
+    glm::vec3 pos{};
+    glm::vec3 vel{};
+    float yaw = 0.0F; ///< degrees, body forward = (-sin, 0, -cos)
+    glm::vec3 home{};
+    bool homeSet = false;
+
+    // Mind.
+    AgentMode mode = AgentMode::Idle;
+    float awareness = 0.0F;
+    ObjectId targetId = 0;
+    bool targetVisible = false;
+    glm::vec3 targetPos{};
+    glm::vec3 targetVel{};
+    float targetDist = 1e9F;
+    float lastSawTarget = -1e9F;
+    float acquiredAt = -1e9F;
+    std::uint64_t seenStimulus = 0;
+    float nextSense = 0.0F;
+    float lastSenseTime = 0.0F;
+
+    glm::vec3 investigatePos{};
+    bool hasInvestigate = false;
+    float investigateSince = 0.0F;
+    float investigateWait = 0.0F;
+    bool investigateUrgent = false;
+
+    std::vector<glm::vec3> searchPoints;
+    std::size_t searchIndex = 0;
+    bool searching = false;
+    float searchStarted = 0.0F;
+    float searchWait = 0.0F;
+
+    std::size_t patrolIndex = 0;
+    int patrolDir = 1;
+    float patrolWait = -1.0F;
+    float idleLookTimer = 0.0F;
+    float idleLookYaw = 0.0F;
+
+    // Combat.
+    float health = 100.0F;
+    bool dead = false;
+    float underFireUntil = -1e9F;
+    float lastDamageAt = -1e9F;
+    ObjectId lastAttacker = 0;
+    float fireCooldown = 0.0F;
+    int burstLeft = 0;
+    float burstPause = 0.0F;
+    float aimError = 1.0F;
+    std::uint32_t coverId = 0;
+    CoverPhase coverPhase = CoverPhase::None;
+    float coverTimer = 0.0F;
+    bool peekLeft = false;
+    float nextCoverSearch = 0.0F;
+    glm::vec3 tacticalGoal{};
+    bool hasTacticalGoal = false;
+    float nextTacticalQuery = 0.0F;
+    float tokenDeniedSince = -1.0F;
+    bool hasToken = false;
+    SquadRole role = SquadRole::Rifleman;
+    float lastFiredAt = -1e9F;
+    float suppressUntil = -1.0F;
+    bool fledAlarm = false;
+    int squadSize = 1;
+    glm::vec3 peekPos{};
+    glm::vec3 strafeGoal{};
+    float strafeUntil = 0.0F;
+    float tokenRetryAt = 0.0F;
+    float suspicion = 0.0F;
+    glm::vec3 suspectPos{};
+    std::uint64_t moveFrame = 0;
+
+    // Movement requested this frame (BT) / state of the request (locomotion).
+    struct MoveRequest final {
+        bool active = false;
+        glm::vec3 goal{};
+        float speed = 0.0F;
+        bool crouch = false;
+    } move;
+    glm::vec3 navGoal{};
+    bool navHasGoal = false;
+    bool arrived = false;
+    bool pathFailed = false;
+    float navIssuedAt = -1e9F;
+    glm::vec3 lookTarget{};
+    bool hasLook = false;
+    bool crouched = false;
+    std::string action;
+
+    // Off-mesh traversal.
+    float travelT = 0.0F;
+    float travelDuration = 0.0F;
+    glm::vec3 travelFrom{};
+    glm::vec3 travelTo{};
+    OffMeshKind travelKind = OffMeshKind::Jump;
+
+    [[nodiscard]] glm::vec3 forward() const noexcept {
+        const float r = glm::radians(yaw);
+        return {-std::sin(r), 0.0F, -std::cos(r)};
+    }
+};
+
+class AIWorld final {
+  public:
+    explicit AIWorld(Scene& scene);
+    ~AIWorld();
+    AIWorld(const AIWorld&) = delete;
+    AIWorld& operator=(const AIWorld&) = delete;
+
+    void update(float dt);
+    void bakeAll();
+    void updateDebug();
+    void replaceDebugActor(Actor& actor, const char* name, DebugMesh& soup);
+
+    // ---- state (public to the AI translation units) -------------------------------------------
+    Scene& scene;
+    Registry& registry;
+    Settings settings;
+    float now = 0.0F;
+    float dt = 0.0F;
+    std::uint64_t frame = 0;
+    mutable std::mt19937 rng{1337};
+    Stats stats;
+
+    // Navmesh.
+    NavMeshSettings navSettings;
+    NavMeshSurfaceComponent surface;
+    bool haveSurface = false;
+    std::unique_ptr<NavMesh> nav;
+    CoverMap cover;
+    AttackTokens tokens;
+    SquadRegistry squads;
+    std::vector<NavAreaBox> areaBoxes;
+
+    // Agents.
+    std::unordered_map<Entity, std::unique_ptr<Agent>> agents;
+    std::unordered_map<ObjectId, Agent*> agentById;
+    float nextPrune = 0.0F;
+    std::vector<TargetInfo> targets;
+    std::vector<Stimulus> stimuli;
+    std::uint64_t stimulusBase = 1; ///< id of stimuli[0]
+    std::array<std::array<Relation, 8>, 8> relations{};
+    std::unordered_map<std::uint16_t, Relation> customRelations;
+    std::unordered_map<Entity, glm::vec3> lastPositions;
+    std::unordered_map<Entity, float> footstepTimers;
+    float nextRoleUpdate = 0.0F;
+    int raysLeft = 0;
+    int pathBudgetLeft = 0;
+    std::uint64_t lastImpactSignature = 0;
+    bool impactsPrimed = false;
+
+    // Squad comms (delayed sighting sharing).
+    struct SquadMessage final {
+        float deliverAt = 0.0F;
+        std::uint32_t squad = 0;
+        std::uint64_t sender = 0;
+        ObjectId target = 0;
+        std::uint8_t targetFaction = 0;
+        glm::vec3 position{};
+    };
+    std::vector<SquadMessage> squadMessages;
+
+    // ---- helpers shared between translation units ----------------------------------------------
+    [[nodiscard]] Relation relationOf(std::uint8_t a, std::uint8_t b) const;
+    [[nodiscard]] bool hostile(std::uint8_t a, std::uint8_t b) const {
+        return relationOf(a, b) == Relation::Hostile;
+    }
+    [[nodiscard]] glm::vec3 worldPosition(Entity entity) const;
+    [[nodiscard]] Agent* findAgent(ObjectId id);
+    [[nodiscard]] const TargetInfo* findTarget(ObjectId id) const;
+    void emitStimulus(const Stimulus& stimulus);
+    /** True when a physics ray from->to hits something other than `ignore`/`allowed` (consumes the ray budget). */
+    [[nodiscard]] bool rayBlocked(const glm::vec3& from, const glm::vec3& to, ObjectId ignore, ObjectId allowed);
+    void damageAgent(Agent& victim, float amount, ObjectId attacker, const glm::vec3& point);
+    void killAgent(Agent& victim, ObjectId killer);
+    void setMode(Agent& agent, AgentMode mode);
+
+    // ---- navmesh side (AINavigation.cpp) -------------------------------------------------------
+    void updateNavigation();
+    [[nodiscard]] bool navReadyAround(const glm::vec3& position) const;
+
+    // ---- agent side (AIAgents.cpp) --------------------------------------------------------------
+    void updateAgents();
+
+  private:
+    friend struct NavigationImpl;
+    struct GeometryEntry final {
+        glm::mat4 world{1.0F};
+        const void* meshKey = nullptr;
+        std::uint64_t revision = 0;
+        glm::vec3 boundsMin{};
+        glm::vec3 boundsMax{};
+        NavGeometry geometry;
+        std::uint64_t stamp = 0;
+        std::uint32_t shapeHash = 0;
+    };
+    struct TileJob final {
+        std::uint64_t generation = 0;
+    };
+    std::unordered_map<Entity, GeometryEntry> geometry_;
+    std::uint64_t geometryStamp_ = 0;
+    float nextGeometryScan_ = 0.0F;
+    float nextStreaming_ = 0.0F;
+    std::unordered_set<std::uint64_t> dirtyTiles_;
+    std::unordered_map<std::uint64_t, TileJob> jobs_;
+    std::unordered_set<std::uint64_t> wanted_;
+    std::mutex doneMutex_;
+    std::vector<std::pair<NavTileData, std::uint64_t>> done_;
+    std::vector<std::pair<int, int>> coverQueue_;
+    std::unordered_map<Entity, std::uint32_t> linkIds_;
+    glm::vec3 geometryMin_{0.0F};
+    glm::vec3 geometryMax_{0.0F};
+    bool haveGeometry_ = false;
+    std::uint64_t generation_ = 1;
+    Actor debugNavActor_;
+    Actor debugCoverActor_;
+    Actor debugPathActor_;
+    std::uint64_t debugRevision_ = 0;
+    glm::vec3 debugFocus_{1e9F};
+    float nextDebug_ = 0.0F;
+    std::unordered_set<std::uint64_t> emptyTiles_;
+    std::unordered_set<std::uint64_t> geoTiles_;
+    bool geoTilesDirty_ = true;
+    std::uint64_t builtCount_ = 0;
+    std::shared_ptr<std::atomic<int>> runningJobs_ = std::make_shared<std::atomic<int>>(0);
+
+    void syncSurface();
+    void scanGeometry();
+    void rebuildGeometryTiles();
+    void collectColliders(std::vector<Entity>& seen, bool& changed);
+    void markDirty(const glm::vec3& min, const glm::vec3& max);
+    void updateStreaming();
+    void startJob(int tx, int tz);
+    void commitTiles(int maxCommits);
+    void updateCover();
+    void syncLinks();
+    void assembleTileGeometry(int tx, int tz, NavGeometry& out) const;
+    void buildCoverForTile(int tx, int tz);
+    [[nodiscard]] static std::uint64_t tileKeyOf(int tx, int tz) noexcept {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(tx)) << 32U) |
+               static_cast<std::uint32_t>(tz);
+    }
+    void collectAnchors(std::vector<glm::vec3>& anchors) const;
+};
+
+// ---- agent operations shared by the behaviour tree and the agent update (AIAgents.cpp) ----------
+namespace ops {
+/** Requests walking to `goal`; Running while on the way, Success on arrival, Failure when unreachable. */
+BT::Status moveTo(AgentCtx& c, const glm::vec3& goal, float speed, bool crouch = false);
+void stop(AgentCtx& c, bool crouch = false);
+void look(AgentCtx& c, const glm::vec3& point);
+/** Fires bursts at `aimPoint` following the weapon's rate of fire. `suppress` sprays without a real aim. */
+void fire(AgentCtx& c, const glm::vec3& aimPoint, bool suppress);
+bool requestToken(AgentCtx& c);
+[[nodiscard]] float healthFraction(const AgentCtx& c);
+[[nodiscard]] bool inWeaponRange(const AgentCtx& c);
+[[nodiscard]] glm::vec3 targetAimPoint(const AgentCtx& c);
+} // namespace ops
+
+/** Builds the behaviour tree for an archetype (AIBehavior.cpp). */
+[[nodiscard]] BT::Tree<AgentCtx> buildBehavior(AIArchetype archetype);
+
+/** Per-scene state registry. */
+[[nodiscard]] AIWorld* findWorld(const Scene& scene);
+[[nodiscard]] AIWorld& worldOf(Scene& scene);
+
+} // namespace Engine::AI

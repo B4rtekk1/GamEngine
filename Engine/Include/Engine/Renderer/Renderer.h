@@ -171,6 +171,18 @@ class Renderer final {
     /** Retrieves a finished frame capture as sRGB-encoded RGBA8; false while none is ready. */
     bool takeFrameCapture(std::uint32_t& width, std::uint32_t& height, std::vector<std::uint8_t>& rgba);
 
+    /**
+     * Thermal (long-wave IR) vision of the Game View and the optical sight.
+     * A gameplay toggle, not scene data: it is never saved with the scene.
+     */
+    void setThermalVisionSettings(const ThermalVisionSettings& settings) noexcept;
+    [[nodiscard]] const ThermalVisionSettings& thermalVisionSettings() const noexcept;
+    /** Night vision (image intensifier) of the Game View and the sight; a gameplay toggle like thermal. */
+    void setNightVisionSettings(const NightVisionSettings& settings) noexcept;
+    [[nodiscard]] const NightVisionSettings& nightVisionSettings() const noexcept;
+    /** Projected decals drawn in the last rendered frame (nearest Decals::MaxDecals). */
+    [[nodiscard]] std::uint32_t visibleDecalCount() const noexcept;
+
     /** Optical sight: full second render or neural reconstruction (see ScopeRenderMode). */
     void setScopeRenderSettings(const ScopeRenderSettings& settings) noexcept;
     [[nodiscard]] const ScopeRenderSettings& scopeRenderSettings() const noexcept;
@@ -314,6 +326,8 @@ class Renderer final {
     // GI from RenderConfig, used for scenes that do not store their own.
     GlobalIlluminationSettings configuredGlobalIllumination_{};
     ScopeRenderSettings scopeRenderSettings_{};
+    ThermalVisionSettings thermalVisionSettings_{};
+    NightVisionSettings nightVisionSettings_{};
     void applySceneSettings(const Scene& scene) noexcept;
     std::unique_ptr<State> state_;
     std::unique_ptr<Backend> backend_;

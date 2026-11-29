@@ -5,6 +5,7 @@
 import Common.PbrLighting;
 import Common.VertexFrame;
 import Common.SceneData;
+import Common.Thermal;
 
 #ifndef FORWARD_OUTPUT_VELOCITY
 #define FORWARD_OUTPUT_VELOCITY 1
@@ -254,6 +255,9 @@ WaterFragmentOutput fragmentMain(WaterFragmentInput input)
         visibilitySmithGGXCorrelated(nDotV, nDotL, roughness) * sunFresnel;
     float3 color = lerp(transmission, reflected, reflectionFresnel) +
         frame.lightColor.rgb * frame.lightDirectionIntensity.w * sunSpecular * nDotL;
+
+    if (thermalActive(frame))
+        color = thermalEncode(thermalWaterTemperature(frame, normal, viewDirection));
 
     WaterFragmentOutput output;
     output.color = float4(color, 1.0);

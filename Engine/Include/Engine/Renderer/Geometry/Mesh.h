@@ -141,6 +141,12 @@ class Mesh final {
      */
     std::shared_ptr<const std::vector<std::uint8_t>> cookedConvex;
 
+    /** Optional PhysX-cooked triangle mesh of the vertices and indices at scale 1
+     * (PhysicsSystem::cookTriangleMesh), prepared off the main thread so a static
+     * mesh collider only loads it. Stale once the geometry changes.
+     */
+    std::shared_ptr<const std::vector<std::uint8_t>> cookedTriangles;
+
     /** @brief Physically based materials used by the mesh. */
     std::vector<PBRMaterial> materials;
 

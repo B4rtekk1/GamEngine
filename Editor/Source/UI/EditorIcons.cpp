@@ -4,7 +4,7 @@
 #include "Engine/ECS/Components/CameraComponent.h"
 #include "Engine/ECS/Components/ParticleEmitterComponent.h"
 #include "Engine/ECS/Components/ProceduralCloudComponent.h"
-#include "Engine/ECS/Components/SmokeEmitterComponent.h"
+#include "Engine/ECS/Components/FlipbookEmitterComponent.h"
 #include "Engine/ECS/Components/TerrainComponent.h"
 #include "Engine/ECS/Components/WaterBodyComponent.h"
 #include "Engine/Renderer/MeshRenderer.h"
@@ -474,7 +474,7 @@ Icon entityIcon(const Engine::ScenePreset& scene, const Engine::Entity entity) {
         return Icon::Water;
     if (view.has<Engine::ProceduralCloudComponent>(entity))
         return Icon::Cloud;
-    if (view.has<Engine::ParticleEmitterComponent>(entity) || view.has<Engine::SmokeEmitterComponent>(entity))
+    if (view.has<Engine::ParticleEmitterComponent>(entity) || view.has<Engine::FlipbookEmitterComponent>(entity))
         return Icon::Particles;
     if (view.has<Engine::MeshRenderer>(entity))
         return Icon::Mesh;

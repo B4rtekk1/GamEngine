@@ -86,7 +86,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         particle.positionLife.xyz = nextPosition;
         particle.positionLife.w -= dt;
-        float fadeIn = smoothstep(0.0, 0.12, age);
+        // Flipbook frames fade in themselves (the first frames are the fire): only a flicker of a fade here.
+        float fadeIn = smoothstep(0.0, 0.02, age);
         float fadeOut = smoothstep(0.0, 1.15, particle.positionLife.w);
         particle.color.a = particle.spawnData.w * fadeIn * fadeOut;
     }
@@ -101,11 +102,21 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         float3 spawnOffset = float3(cos(angle) * radius,
                                     particleRandom(state) * radius * 0.22,
                                     sin(angle) * radius);
+        if (sim.spawnRadius > 0.0)
+        {
+            // Uniform in a ball (bursts: a blast's volume, a crater's mouth).
+            const float z = particleRandom(state) * 2.0 - 1.0;
+            const float around = particleRandom(state) * 6.28318530718;
+            const float flat = sqrt(max(1.0 - z * z, 0.0));
+            spawnOffset = float3(flat * cos(around), z, flat * sin(around)) *
+                          (sim.spawnRadius * pow(particleRandom(state), 1.0 / 3.0));
+        }
         float lifetime = lerp(sim.emitterPositionMinLife.w,
                               sim.maxLifeMaxSize.x, particleRandom(state));
         float initialSize = lerp(sim.minVelocityMinSize.w,
                                  sim.maxLifeMaxSize.y, particleRandom(state));
-        float finalSize = initialSize * lerp(1.65, 2.35, particleRandom(state));
+        // The frames of a flipbook already grow: only a little more.
+        float finalSize = initialSize * lerp(1.1, 1.35, particleRandom(state));
         particle.positionLife = float4(sim.emitterPositionMinLife.xyz + spawnOffset,
                                        lifetime);
         particle.velocitySize = float4(
@@ -114,6 +125,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             initialSize);
         particle.color = sim.color;
         particle.spawnData = float4(initialSize, finalSize, lifetime, sim.color.a);
+        particle.flipbookRange = float4(float(sim.flipbookFrames & 0xFFFFu), float(sim.flipbookFrames >> 16u), 0.0, 0.0);
     }
 
     particles[id] = particle;

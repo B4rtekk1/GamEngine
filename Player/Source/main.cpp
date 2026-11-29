@@ -1,10 +1,14 @@
 #include "Platform/RuntimePaths.h"
 
 #include <array>
+#include <Engine/AI/AI.h>
 #include <Engine/Core/Diagnostics.h>
 #include <Engine/Destruction/Destruction.h>
+#include <Engine/ECS/Components/DestructibleComponent.h>
 #include <Engine/Engine.h>
+#include <Engine/Input/Input.h>
 #include <Engine/Plugins/PluginManager.h>
+#include <Engine/Renderer/Renderer.h>
 #include <Engine/Scripting/ScriptModuleManager.h>
 #include <Engine/Scripting/ScriptRegistry.h>
 #include <Platform/UserPaths.h>
@@ -16,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // NOLINTBEGIN(readability-magic-numbers)
 
@@ -24,10 +29,19 @@ namespace {
 class PluginSystems final : public Engine::Game {
   public:
     explicit PluginSystems(Engine::PluginManager& plugins) noexcept : plugins_(plugins) {}
+    /** N toggles night vision on this renderer. */
+    void setRenderer(Engine::Renderer& renderer) noexcept {
+        renderer_ = &renderer;
+    }
     void onStart(Engine::Scene& scene) override {
         plugins_.playStart(scene);
     }
     void onUpdate(Engine::Scene& scene, const float deltaTime) override {
+        if (renderer_ != nullptr && Engine::Input::keyPressed(Engine::KeyCode::N)) {
+            auto nightVision = renderer_->nightVisionSettings();
+            nightVision.enabled = !nightVision.enabled;
+            renderer_->setNightVisionSettings(nightVision);
+        }
         plugins_.update(scene, deltaTime);
     }
     void onFixedUpdate(Engine::Scene& scene, const float deltaTime) override {
@@ -39,6 +53,77 @@ class PluginSystems final : public Engine::Game {
 
   private:
     Engine::PluginManager& plugins_;
+    Engine::Renderer* renderer_{nullptr};
+};
+
+/**
+ * --debris-benchmark: a reproducible heavy-debris load for profiling (with
+ * --benchmark, or under Nsight Graphics). Builds a yard of concrete walls in
+ * front of a fixed camera, then blows them up one after another and keeps
+ * re-throwing the rubble, so thousands of pieces, dust and shadow updates are
+ * on screen for the whole measured run.
+ */
+class DebrisBenchmark final : public Engine::Game {
+  public:
+    explicit DebrisBenchmark(Engine::Game& inner) noexcept : inner_(inner) {}
+
+    void onStart(Engine::Scene& scene) override {
+        inner_.onStart(scene);
+        Engine::Actor ground = scene.createCube("Benchmark Ground");
+        ground.setPosition({0.0F, -0.5F, 0.0F});
+        ground.setScale({80.0F, 1.0F, 80.0F});
+        ground.addBoxCollider({0.5F, 0.5F, 0.5F});
+        Engine::Actor sun = scene.createLight("Benchmark Sun", {.intensity = 3.0F, .mainLight = true});
+        sun.setRotation({-50.0F, 35.0F, 0.0F});
+        Engine::Actor camera = scene.createCamera("Benchmark Camera");
+        camera.setPosition({0.0F, 6.0F, 22.0F});
+        camera.setRotation({-12.0F, 0.0F, 0.0F});
+        for (int row = 0; row < Rows; ++row) {
+            for (int column = 0; column < Columns; ++column) {
+                Engine::Actor wall = scene.createCube("Benchmark Wall");
+                const Engine::Vec3 position{(static_cast<float>(column) - 2.0F) * 5.5F, 1.5F,
+                                            -static_cast<float>(row) * 6.0F};
+                wall.setPosition(position);
+                wall.setScale({4.0F, 3.0F, 0.3F});
+                wall.addMeshCollider();
+                scene.editor().add<Engine::DestructibleComponent>(
+                    scene.findEntity(wall.id()),
+                    Engine::DestructibleComponent{.pieces = 64,
+                                                  .seed = static_cast<std::uint32_t>(row * Columns + column + 1),
+                                                  .hierarchyLevels = 1});
+                walls_.push_back(position);
+            }
+        }
+        Engine::Destruction::setDebrisBudget(scene, 256, 2048);
+    }
+    void onUpdate(Engine::Scene& scene, const float deltaTime) override {
+        inner_.onUpdate(scene, deltaTime);
+        ++frame_;
+        // One wall every 12 frames, then a sweep of blasts through the rubble.
+        if (frame_ >= 30 && (frame_ - 30) % 12 == 0 && next_ < walls_.size()) {
+            const Engine::Vec3 at = walls_[next_++];
+            static_cast<void>(Engine::Destruction::explode(
+                scene, Engine::Vec3{at.x(), 1.2F, at.z() + 0.6F}, {.radius = 3.2F, .damage = 1.0e6F, .speed = 9.0F}));
+        } else if (next_ >= walls_.size() && frame_ % 45 == 0) {
+            const Engine::Vec3 at = walls_[(frame_ / 45) % walls_.size()];
+            static_cast<void>(Engine::Destruction::explode(scene, Engine::Vec3{at.x(), 0.3F, at.z()},
+                                                           {.radius = 4.0F, .damage = 1.0e6F, .speed = 6.0F}));
+        }
+    }
+    void onFixedUpdate(Engine::Scene& scene, const float deltaTime) override {
+        inner_.onFixedUpdate(scene, deltaTime);
+    }
+    void onShutdown(Engine::Scene& scene) override {
+        inner_.onShutdown(scene);
+    }
+
+  private:
+    static constexpr int Rows = 3;
+    static constexpr int Columns = 5;
+    Engine::Game& inner_;
+    std::vector<Engine::Vec3> walls_;
+    std::size_t next_{};
+    std::uint32_t frame_{};
 };
 } // namespace
 
@@ -76,6 +161,7 @@ int main(int argc, char** argv) {
         // game's user data). --fresh-world starts from the authored scene,
         // --no-world-state neither loads nor saves, --world-state picks the file.
         bool freshWorld = false;
+        std::uint32_t aiDebug = 0;
         bool persistWorld = true;
         std::optional<std::filesystem::path> worldStatePath;
         // The last physics step of a frame runs while
@@ -88,6 +174,8 @@ int main(int argc, char** argv) {
         // --no-mesh-shaders draws GPU-culled meshlets as indexed draws, for
         // A/B measurements against the mesh-shader path.
         bool meshShaders = true;
+        // --debris-benchmark adds a yard of walls blown up during the run.
+        bool debrisBenchmark = false;
         // --local-shadows auto|nvidia|generic picks the ray tracing scene of
         // local light shadows; nvidia falls back to generic on other GPUs.
         Engine::LocalShadowBackend localShadowBackend = Engine::LocalShadowBackend::Auto;
@@ -190,6 +278,23 @@ int main(int argc, char** argv) {
                                              "residency or penumbra");
                 continue;
             }
+            if (argument == "--ai-debug") {
+                // Draws the navmesh, cover points and agent paths/awareness: navmesh,cover,paths or all.
+                if (++index == argc)
+                    throw std::runtime_error("--ai-debug requires navmesh, cover, paths or all");
+                const std::string_view value{argv[index]};
+                if (value == "navmesh")
+                    aiDebug |= Engine::AI::DebugNavMesh;
+                else if (value == "cover")
+                    aiDebug |= Engine::AI::DebugCover;
+                else if (value == "paths")
+                    aiDebug |= Engine::AI::DebugPaths;
+                else if (value == "all")
+                    aiDebug |= Engine::AI::DebugNavMesh | Engine::AI::DebugCover | Engine::AI::DebugPaths;
+                else
+                    throw std::runtime_error("--ai-debug requires navmesh, cover, paths or all");
+                continue;
+            }
             if (argument == "--fresh-world") {
                 freshWorld = true;
                 continue;
@@ -202,6 +307,10 @@ int main(int argc, char** argv) {
                 if (++index == argc)
                     throw std::runtime_error("--world-state requires a file path");
                 worldStatePath = std::filesystem::path{argv[index]};
+                continue;
+            }
+            if (argument == "--debris-benchmark") {
+                debrisBenchmark = true;
                 continue;
             }
             if (argument == "--no-mesh-shaders") {
@@ -292,10 +401,15 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Scene file does not exist: " + scenePath.string());
         }
         PluginSystems pluginSystems{plugins};
-        app.setGame(pluginSystems);
+        pluginSystems.setRenderer(app.renderer());
+        DebrisBenchmark debrisGame{pluginSystems};
+        if (debrisBenchmark)
+            app.setGame(debrisGame);
+        else
+            app.setGame(pluginSystems);
         app.loadScene(scenePath);
         std::filesystem::path worldState;
-        if (persistWorld && benchmarkFrames == 0) {
+        if (persistWorld && benchmarkFrames == 0 && !debrisBenchmark) {
             worldState = worldStatePath ? *worldStatePath
                                         : Platform::UserPaths::gameData(project.name()) / "Saves" /
                                               (scenePath.stem().string() + ".world");
@@ -305,6 +419,8 @@ int main(int argc, char** argv) {
             }
             Engine::Destruction::setWorldStateFile(app.scene(), worldState);
         }
+        if (aiDebug != 0)
+            Engine::AI::settings(app.scene()).debugFlags = aiDebug;
         if (scopeMagnification > 1.0F)
             app.scene().setScope(
                 {.enabled = true,

@@ -6,9 +6,11 @@
 #include "Engine/Core/Profiler.h"
 #include "Engine/Core/Time.h"
 #include "Engine/Destruction/Destruction.h"
+#include "Engine/Terrain/TerrainStreaming.h"
 #include "Engine/Input/Input.h"
 #include "Engine/Physics/PhysicsSystem.h"
 #include "Engine/Renderer/Renderer.h"
+#include "Engine/AI/AI.h"
 #include "Engine/Scripting/ScriptSystem.h"
 
 #include <SDL3/SDL.h>
@@ -221,6 +223,10 @@ Application::Application(ApplicationConfig config)
 
 Application::~Application() = default;
 
+Renderer& Application::renderer() noexcept {
+    return impl_->renderer;
+}
+
 void Application::stop() const noexcept {
     impl_->running = false;
 }
@@ -390,10 +396,19 @@ void Application::updateFrame(const float deltaTime) {
         impl_->scripts.update(scene_, deltaTime);
     }
     {
+        // After scripts (they report noises and damage), before destruction and physics.
+        GE_PROFILE_SCOPE("AI");
+        AI::update(scene_, deltaTime);
+    }
+    {
         // After gameplay (this frame's impacts), before the physics step
         // that has to see detached chunks.
         GE_PROFILE_SCOPE("Destruction");
         Destruction::update(scene_, deltaTime);
+    }
+    {
+        GE_PROFILE_SCOPE("TerrainStreaming");
+        TerrainStreaming::update(scene_, deltaTime);
     }
     // GAMENGINE_CAMERA_PAN=<degrees per frame> turns the "Preview Camera"
     // (SceneLightBaker --camera) by a fixed step each frame: a reproducible
@@ -417,6 +432,33 @@ void Application::updateFrame(const float deltaTime) {
     {
         GE_PROFILE_SCOPE("Renderer");
         impl_->renderer.renderFrame();
+    }
+    // GAMENGINE_VSM_STATS=1: once a second, what the shadow page cache did (latency of new shadows).
+    static const bool printVsm = std::getenv("GAMENGINE_VSM_STATS") != nullptr;
+    if (printVsm) {
+        static double vsmTimer = 0.0;
+        static std::uint64_t vsmNew = 0;
+        static std::uint64_t vsmRefreshed = 0;
+        static std::uint64_t vsmDeferredSum = 0;
+        static std::uint32_t vsmDeferredMax = 0;
+        static std::uint32_t vsmFrames = 0;
+        const VsmStatistics vsm = impl_->renderer.vsmStatistics();
+        vsmNew += vsm.newPages;
+        vsmRefreshed += vsm.refreshedPages;
+        vsmDeferredSum += vsm.deferredRequests;
+        vsmDeferredMax = std::max(vsmDeferredMax, vsm.deferredRequests);
+        ++vsmFrames;
+        vsmTimer += deltaTime;
+        if (vsmTimer >= 1.0) {
+            std::fprintf(stderr,
+                         "[vsm] frames=%u new/frame=%.1f refreshed/frame=%.1f deferred avg=%.1f max=%u resident=%u budget=%u\n",
+                         vsmFrames, static_cast<double>(vsmNew) / vsmFrames, static_cast<double>(vsmRefreshed) / vsmFrames,
+                         static_cast<double>(vsmDeferredSum) / vsmFrames, vsmDeferredMax, vsm.residentPages, vsm.pageBudget);
+            vsmTimer = 0.0;
+            vsmNew = vsmRefreshed = vsmDeferredSum = 0;
+            vsmDeferredMax = 0;
+            vsmFrames = 0;
+        }
     }
     if (const auto gpu = impl_->renderer.gpuProfile()) {
         Profiler::attachGpuFrame(gpu->frameNumber, gpu->frameMilliseconds, gpu->events);

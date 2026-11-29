@@ -4,12 +4,13 @@
 #include "Engine/ECS/Actor.h"
 #include "Engine/ECS/Components/CameraComponent.h"
 #include "Engine/ECS/Components/ParticleEmitterComponent.h"
-#include "Engine/ECS/Components/SmokeEmitterComponent.h"
+#include "Engine/ECS/Components/FlipbookEmitterComponent.h"
 #include "Engine/ECS/Components/TerrainComponent.h"
 #include "Engine/ECS/Components/WaterBodyComponent.h"
 #include "Engine/ECS/Components/WaterShapeComponent.h"
 #include "Engine/ECS/GameObject.h"
 #include "Engine/ECS/Registry.h"
+#include "Engine/Math/AABB.h"
 #include "Engine/Physics/PhysicsSystem.h"
 #include "Engine/Renderer/Geometry/Mesh.h"
 #include "Engine/Renderer/Materials/PBRMaterial.h"
@@ -38,6 +39,13 @@ namespace Engine {
 namespace Destruction {
 struct SceneAccess;
 }
+namespace AI {
+struct SceneAccess;
+}
+namespace TerrainStreaming {
+struct SceneAccess;
+}
+struct TerrainTileComponent;
 class SceneSerializer;
 }
 
@@ -223,6 +231,28 @@ class Scene {
 
     /** Creates a checkerboard terrain backed by an editable heightmap. */
     [[nodiscard]] Actor createTerrain(std::string name, TerrainComponent terrain = {});
+
+    /**
+     * Creates one streamed terrain tile (see TerrainStreaming): a static, runtime-only mesh entity.
+     * `collisionMesh` may be null (no collider); it is a separate, coarser mesh than the rendered one.
+     */
+    [[nodiscard]] Actor createTerrainTile(std::string name, std::shared_ptr<const Mesh> mesh,
+                                          std::shared_ptr<const Mesh> collisionMesh, const Vec3& position,
+                                          const TerrainTileComponent& tile, bool castShadow = true);
+
+    /**
+     * Streaming support: a runtime-only box prop (a building) sharing `mesh` with its siblings.
+     * `size` scales the unit mesh; `withCollider` adds a matching box collider.
+     */
+    [[nodiscard]] Actor createTerrainProp(std::string name, std::shared_ptr<const Mesh> mesh, const Vec3& colour,
+                                          const Vec3& position, float yawDegrees, const Vec3& size, bool withCollider,
+                                          const TerrainTileComponent& tile);
+
+    /** Streaming support: adds the box collider of a prop created without one. */
+    void addTerrainPropCollider(const Actor& prop);
+
+    /** Asset root of the attached Content service (empty when none is attached). */
+    [[nodiscard]] std::filesystem::path assetRoot() const;
 
     /** Creates a water authoring archetype.  Water is an Entity/GameObject,
      * never a second runtime object model. */
@@ -519,11 +549,24 @@ class Scene {
         return registry_.renderTopologyRevision();
     }
 
+    /** One rewritten range of a MeshGeometryUpload. */
+    struct MeshGeometryRange final {
+        std::uint32_t firstVertex{};
+        std::uint32_t vertexCount{};
+        /** Mesh-space bounds of what the range held before (geometry that disappeared). */
+        std::optional<AABB> previousBounds;
+    };
     /** A range of a mesh's vertices rewritten in place (see requestMeshGeometryUpload). */
     struct MeshGeometryUpload final {
         Entity entity{NullEntity};
+        /** Covers every part: what is uploaded. */
         std::uint32_t firstVertex{};
         std::uint32_t vertexCount{};
+        /**
+         * The individual requests merged into the range (may be far apart):
+         * what actually changed, for shadow-cache invalidation.
+         */
+        std::vector<MeshGeometryRange> parts;
     };
 
     /**
@@ -531,10 +574,15 @@ class Scene {
      * The vertex count and index buffer must be unchanged (fixed-capacity
      * geometry such as carved destruction meshes); the renderer uploads only
      * the given range instead of rebuilding the scene's GPU tables.
-     * Requests for the same entity within a frame merge into one range.
+     * Requests for the same entity within a frame merge into one upload; the
+     * shadow cache is refreshed only over the requested parts.
+     * `previousBounds` (mesh space): where geometry the rewrite removes was,
+     * when the new vertices no longer cover it (collapsed triangles).
      */
     void requestMeshGeometryUpload(const Entity entity, const std::uint32_t firstVertex = 0,
-                                   const std::uint32_t vertexCount = std::numeric_limits<std::uint32_t>::max()) {
+                                   const std::uint32_t vertexCount = std::numeric_limits<std::uint32_t>::max(),
+                                   const std::optional<AABB>& previousBounds = std::nullopt) {
+        const MeshGeometryRange part{firstVertex, vertexCount, previousBounds};
         for (MeshGeometryUpload& pending : pendingMeshGeometryUploads_) {
             if (pending.entity != entity)
                 continue;
@@ -544,10 +592,29 @@ class Scene {
             pending.firstVertex = std::min(pending.firstVertex, firstVertex);
             pending.vertexCount = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(end - pending.firstVertex, std::numeric_limits<std::uint32_t>::max()));
+            pending.parts.push_back(part);
             return;
         }
-        pendingMeshGeometryUploads_.push_back({entity, firstVertex, vertexCount});
+        pendingMeshGeometryUploads_.push_back({entity, firstVertex, vertexCount, {part}});
     }
+    /**
+     * Queues a one-off puff of particles (impact dust) for the renderer's
+     * effects particle system. Bounded: past a few hundred unconsumed bursts
+     * (no renderer, e.g. a dedicated server or a test) new ones are dropped.
+     */
+    void emitParticleBurst(const Particles::ParticleBurst& burst) {
+        constexpr std::size_t MaxPendingBursts = 256;
+        if (pendingParticleBursts_.size() < MaxPendingBursts && burst.count != 0)
+            pendingParticleBursts_.push_back(burst);
+    }
+    /** Renderer side: the bursts queued by emitParticleBurst() since the last call. */
+    [[nodiscard]] std::vector<Particles::ParticleBurst> takeParticleBursts() noexcept {
+        return std::exchange(pendingParticleBursts_, {});
+    }
+    [[nodiscard]] std::size_t pendingParticleBurstCount() const noexcept {
+        return pendingParticleBursts_.size();
+    }
+
     /** Renderer side: the ranges queued by requestMeshGeometryUpload() since the last call. */
     [[nodiscard]] std::vector<MeshGeometryUpload> takeMeshGeometryUploads() noexcept {
         return std::exchange(pendingMeshGeometryUploads_, {});
@@ -610,11 +677,11 @@ class Scene {
     // loading a non-particle scene cannot address an old entity id.
     [[nodiscard]] Entity particleEntity() const noexcept {
         if (particleEntity_ != NullEntity && (registry_.has<ParticleEmitterComponent>(particleEntity_) ||
-                                              registry_.has<SmokeEmitterComponent>(particleEntity_))) {
+                                              registry_.has<FlipbookEmitterComponent>(particleEntity_))) {
             return particleEntity_;
         }
         Entity found = NullEntity;
-        registry_.view<SmokeEmitterComponent>([&](const Entity entity, const SmokeEmitterComponent&) {
+        registry_.view<FlipbookEmitterComponent>([&](const Entity entity, const FlipbookEmitterComponent&) {
             if (found == NullEntity) {
                 found = entity;
             }
@@ -657,13 +724,14 @@ class Scene {
         particleScene_ = true;
     }
 
-    void setSmokeEmitter(const Particles::SmokeEmitter& emitter) noexcept {
+    void setFlipbookEmitter(const Particles::FlipbookEmitter& emitter) noexcept {
         particleEmitter_ = static_cast<Particles::ParticleEmitter>(emitter);
         particleScene_ = true;
     }
 
   private:
     std::vector<MeshGeometryUpload> pendingMeshGeometryUploads_;
+    std::vector<Particles::ParticleBurst> pendingParticleBursts_;
     std::filesystem::path environmentEquirectangular_;
     std::optional<GlobalIlluminationSettings> globalIllumination_;
     std::optional<PostProcessSettings> postProcess_;
@@ -680,6 +748,8 @@ class Scene {
     friend class Physics;
     friend class PhysicsSystem;
     friend struct Destruction::SceneAccess;
+    friend struct AI::SceneAccess;
+    friend struct TerrainStreaming::SceneAccess;
 
     void rebuildObjectHandles();
     void indexObject(GameObject& object) {

@@ -3,6 +3,7 @@
 // The sky takes the whole volume.
 import Common.SceneData;
 import Common.VolumetricFog;
+import Common.Thermal;
 
 [[vk::binding(1, 0)]] ConstantBuffer<RendererFrameData> frame;
 [[vk::binding(3, 1)]] Sampler3D integratedVolume;
@@ -36,5 +37,14 @@ void main(uint3 id : SV_DispatchThreadID)
         fog = float4(fog.rgb * fraction, lerp(1.0, fog.a, fraction));
     }
     const float4 color = hdr[id.xy];
+    if (thermalActive(frame))
+    {
+        // Long-wave IR sees through haze far better than visible light, and
+        // what the fog does hide fades to the air temperature, not to black.
+        const float transmittance = pow(saturate(fog.a), 0.3);
+        hdr[id.xy] = float4(color.rgb * transmittance + thermalEncode(frame.thermalParams.y) * (1.0 - transmittance),
+                            color.a);
+        return;
+    }
     hdr[id.xy] = float4(min(color.rgb * fog.a + fog.rgb, 65000.0), color.a);
 }

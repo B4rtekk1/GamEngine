@@ -240,6 +240,41 @@ void Renderer::setScopeRenderSettings(const ScopeRenderSettings& settings) noexc
 const ScopeRenderSettings& Renderer::scopeRenderSettings() const noexcept {
     return scopeRenderSettings_;
 }
+void Renderer::setThermalVisionSettings(const ThermalVisionSettings& settings) noexcept {
+    ThermalVisionSettings clamped = settings;
+    clamped.ambientTemperature = std::clamp(clamped.ambientTemperature, -60.0F, 60.0F);
+    clamped.skyTemperature = std::clamp(clamped.skyTemperature, -80.0F, 40.0F);
+    clamped.waterTemperature = std::clamp(clamped.waterTemperature, -2.0F, 45.0F);
+    clamped.solarHeating = std::clamp(clamped.solarHeating, 0.0F, 60.0F);
+    clamped.emissiveHeating = std::clamp(clamped.emissiveHeating, 0.0F, 600.0F);
+    clamped.vegetationOffset = std::clamp(clamped.vegetationOffset, -15.0F, 15.0F);
+    clamped.rangeMin = std::clamp(clamped.rangeMin, -50.0F, 600.0F);
+    clamped.rangeMax = std::clamp(clamped.rangeMax, clamped.rangeMin + 0.5F, 650.0F);
+    clamped.noise = std::clamp(clamped.noise, 0.0F, 1.0F);
+    clamped.detailEnhancement = std::clamp(clamped.detailEnhancement, 0.0F, 2.0F);
+    thermalVisionSettings_ = clamped;
+    if (backend_)
+        backend_->thermalVisionSettings = clamped;
+}
+const ThermalVisionSettings& Renderer::thermalVisionSettings() const noexcept {
+    return thermalVisionSettings_;
+}
+void Renderer::setNightVisionSettings(const NightVisionSettings& settings) noexcept {
+    NightVisionSettings clamped = settings;
+    clamped.gain = std::clamp(clamped.gain, 0.0F, 10.0F);
+    clamped.halo = std::clamp(clamped.halo, 0.0F, 2.0F);
+    clamped.noise = std::clamp(clamped.noise, 0.0F, 1.0F);
+    clamped.tubeMask = std::clamp(clamped.tubeMask, 0.0F, 1.0F);
+    nightVisionSettings_ = clamped;
+    if (backend_)
+        backend_->nightVisionSettings = clamped;
+}
+const NightVisionSettings& Renderer::nightVisionSettings() const noexcept {
+    return nightVisionSettings_;
+}
+std::uint32_t Renderer::visibleDecalCount() const noexcept {
+    return backend_ ? backend_->decalRenderer.decalCount() : 0U;
+}
 std::string Renderer::scopeRenderStatus() const {
     return backend_ ? backend_->scopeRenderStatus() : std::string{"renderer not initialized"};
 }
@@ -383,6 +418,8 @@ void Renderer::initializeCore(Scene& scene, void* nativeWindow) {
     // Before initializeCore(), which loads the cached Auto decision.
     backend_->setLocalShadowBackend(localShadowBackend_);
     backend_->scopeRenderSettings = scopeRenderSettings_;
+    backend_->thermalVisionSettings = thermalVisionSettings_;
+    backend_->nightVisionSettings = nightVisionSettings_;
     backend_->initializeCore();
 }
 

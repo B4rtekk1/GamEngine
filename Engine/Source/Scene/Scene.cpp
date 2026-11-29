@@ -2,7 +2,10 @@
 
 #include "Engine/Assets/Content.h"
 #include "Engine/Core/SceneCamera.h"
+#include "Engine/AI/AI.h"
 #include "Engine/Destruction/Destruction.h"
+#include "Engine/ECS/Components/ColliderComponent.h"
+#include "Engine/ECS/Components/TerrainStreamerComponent.h"
 #include "Engine/Renderer/Geometry/Cube.h"
 #include "Engine/Scene/SceneSerializer.h"
 #include "Platform/DefaultFonts.h"
@@ -62,6 +65,7 @@ Scene::Scene() : physics_(*this) {
 Scene::~Scene() {
     // Keyed by address: a later scene at the same address must start clean.
     Destruction::reset(*this);
+    AI::reset(*this);
 }
 
 std::optional<Camera> Scene::primaryViewCamera(const float aspectOverride) {
@@ -313,6 +317,52 @@ Actor Scene::createTerrain(std::string name, TerrainComponent terrain) {
     object.addTerrain(std::move(terrain));
     object.addMeshCollider();
     return Actor{*this, object.objectId()};
+}
+
+Actor Scene::createTerrainTile(std::string name, std::shared_ptr<const Mesh> mesh,
+                               std::shared_ptr<const Mesh> collisionMesh, const Vec3& position,
+                               const TerrainTileComponent& tile, const bool castShadow) {
+    // Not terrainLayered: that material reads the vertex colour as splat
+    // weights and needs layer textures per mesh. Streamed tiles carry their
+    // albedo in the vertex colour instead (see TerrainWorld::buildTileMesh).
+    const PBRMaterial material{
+        .baseColor = {1.0F, 1.0F, 1.0F},
+        .metallic = 0.0F,
+        .roughness = 0.92F,
+    };
+    auto& object = createMeshObject(std::move(name), std::move(mesh), material);
+    object.setPosition(position);
+    object.setCastShadow(castShadow);
+    object.add<TerrainTileComponent>(tile);
+    if (collisionMesh)
+        object.add<ColliderComponent>(ColliderComponent{.shape = MeshCollider{std::move(collisionMesh)}});
+    return Actor{*this, object.objectId()};
+}
+
+Actor Scene::createTerrainProp(std::string name, std::shared_ptr<const Mesh> mesh, const Vec3& colour,
+                               const Vec3& position, const float yawDegrees, const Vec3& size, const bool withCollider,
+                               const TerrainTileComponent& tile) {
+    const PBRMaterial material{.baseColor = Math::Color::from_rgb(colour.x(), colour.y(), colour.z()), .metallic = 0.0F, .roughness = 0.85F};
+    auto& object = createMeshObject(std::move(name), std::move(mesh), material);
+    object.setPosition(position);
+    object.setRotation({0.0F, yawDegrees, 0.0F});
+    object.setScale(size);
+    object.add<TerrainTileComponent>(tile);
+    if (withCollider)
+        object.add<ColliderComponent>(ColliderComponent{.shape = BoxCollider{}});
+    return Actor{*this, object.objectId()};
+}
+
+void Scene::addTerrainPropCollider(const Actor& prop) {
+    if (!prop.valid())
+        return;
+    const Entity entity = findEntity(prop.id());
+    if (!registry_.has<ColliderComponent>(entity))
+        registry_.add<ColliderComponent>(entity, ColliderComponent{.shape = BoxCollider{}});
+}
+
+std::filesystem::path Scene::assetRoot() const {
+    return content_ != nullptr ? content_->assetRoot() : std::filesystem::path{};
 }
 
 void Scene::save(const std::filesystem::path& path) const {

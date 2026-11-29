@@ -19,6 +19,10 @@ void cleanup() {
         particleComputePipeline = VK_NULL_HANDLE;
         particleComputePipelineLayout = VK_NULL_HANDLE;
         particleSystem.reset();
+        dustParticleSystem.reset();
+        particleFlipbookTextures.clear();
+        particleFlipbookFallback.destroy();
+        sceneParticleFlipbook.clear();
         destroySceneViewportForwardPass();
         sceneViewportVelocity.destroy();
         sceneViewportNormals.destroy();
@@ -36,6 +40,7 @@ void cleanup() {
         view->volumetricFogPass.destroy();
         view->rainPass.destroy();
         rainOcclusion.destroy();
+        decalRenderer.destroy();
         for (Buffer& capture : scopeCaptureBuffers)
             capture.destroy();
         scopeCaptureCapacity.fill(0);

@@ -44,8 +44,17 @@ struct TonemapSettings {
     // Lens centre from the screen centre, in screen heights (x right, y down).
     float scopeCentreX;
     float scopeCentreY;
+    // Imaging sensor (see aces_tonemap.slang): 0 off, 1..4 thermal palette,
+    // 5/6 night vision phosphor; then the mode's parameters and noise phase.
+    float sensorMode;
+    float sensorParam0;
+    float sensorParam1;
+    float sensorNoise;
+    float sensorParam2;
+    float sensorTime;
 };
-static_assert(sizeof(TonemapSettings) == 104);
+// The guaranteed minimum push-constant budget.
+static_assert(sizeof(TonemapSettings) == 128);
 
 // Mirrors Settings in auto_exposure.slang.
 struct ExposureSettings {
@@ -413,9 +422,28 @@ void TonemapPass::draw(const VkCommandBuffer commandBuffer, const VkImageView ta
         .scopeEyeOffsetY = std::clamp(scope_.eyeOffsetY, -2.0F, 2.0F),
         .scopeEyeRelief = std::clamp(scope_.eyeReliefError, 0.0F, 1.0F),
         .scopeCentreX = scopeCentre_[0],
-        .scopeCentreY = scopeCentre_[1]};
-    vkCmdPushConstants(commandBuffer, pipeline_.layout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pushConstants),
-                       &pushConstants);
+        .scopeCentreY = scopeCentre_[1],
+        .sensorMode = 0.0F,
+        .sensorParam0 = 0.0F,
+        .sensorParam1 = 0.0F,
+        .sensorNoise = 0.0F,
+        .sensorParam2 = 0.0F,
+        .sensorTime = static_cast<float>(sensorFrame_++ % 4096U)};
+    TonemapSettings sensor = pushConstants;
+    if (thermal_.enabled) {
+        sensor.sensorMode = static_cast<float>(thermal_.palette) + 1.0F;
+        sensor.sensorParam0 = thermal_.rangeMin;
+        sensor.sensorParam1 = std::max(thermal_.rangeMax, thermal_.rangeMin + 0.5F);
+        sensor.sensorNoise = std::clamp(thermal_.noise, 0.0F, 1.0F);
+        sensor.sensorParam2 = std::clamp(thermal_.detailEnhancement, 0.0F, 2.0F);
+    } else if (nightVision_.enabled) {
+        sensor.sensorMode = nightVision_.phosphor == NightVisionPhosphor::Green ? 5.0F : 6.0F;
+        sensor.sensorParam0 = std::clamp(nightVision_.gain, 0.0F, 10.0F);
+        sensor.sensorParam1 = std::clamp(nightVision_.halo, 0.0F, 2.0F);
+        sensor.sensorNoise = std::clamp(nightVision_.noise, 0.0F, 1.0F);
+        sensor.sensorParam2 = std::clamp(nightVision_.tubeMask, 0.0F, 1.0F);
+    }
+    vkCmdPushConstants(commandBuffer, pipeline_.layout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sensor), &sensor);
     const VkViewport viewport{0.0F, 0.0F, static_cast<float>(extent.width), static_cast<float>(extent.height),
                               0.0F, 1.0F};
     const VkRect2D scissor{{0, 0}, extent};

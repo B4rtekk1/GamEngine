@@ -54,6 +54,47 @@ ParticleSystem::~ParticleSystem() {
 
 void ParticleSystem::update(float deltaTime) {
     const float dt = std::clamp(deltaTime, 0.0F, 0.1F);
+    // Bursts take their ranges of the ring first; the emitter's spawn follows.
+    // Never more than half the pool per frame, so a big blast cannot recycle
+    // the particles it spawned a moment ago.
+    burstSpawns_.clear();
+    uint32_t burstBudget = maxParticles_ / 2;
+    for (const ParticleBurst& burst : pendingBursts_) {
+        const uint32_t count = std::min(burst.count, burstBudget);
+        if (count == 0)
+            break;
+        burstBudget -= count;
+        ParticleSimulationData spawn{};
+        spawn.deltaTime = dt;
+        spawn.spawnStart = nextSpawnIndex_;
+        spawn.spawnCount = count;
+        spawn.maxParticles = maxParticles_;
+        spawn.spawnSeed = spawnSeed_;
+        spawn.emitterPositionMinLife[0] = burst.position.x();
+        spawn.emitterPositionMinLife[1] = burst.position.y();
+        spawn.emitterPositionMinLife[2] = burst.position.z();
+        spawn.emitterPositionMinLife[3] = burst.minLifeTime;
+        spawn.minVelocityMinSize[0] = burst.minVelocity.x();
+        spawn.minVelocityMinSize[1] = burst.minVelocity.y();
+        spawn.minVelocityMinSize[2] = burst.minVelocity.z();
+        spawn.minVelocityMinSize[3] = burst.minSize;
+        spawn.maxVelocity[0] = burst.maxVelocity.x();
+        spawn.maxVelocity[1] = burst.maxVelocity.y();
+        spawn.maxVelocity[2] = burst.maxVelocity.z();
+        spawn.maxVelocity[3] = 1.0F; // spawn only: particle_simulation leaves every other particle alone
+        spawn.color[0] = burst.color.r();
+        spawn.color[1] = burst.color.g();
+        spawn.color[2] = burst.color.b();
+        spawn.color[3] = burst.color.a();
+        spawn.maxLifeMaxSize[0] = std::max(burst.maxLifeTime, burst.minLifeTime);
+        spawn.maxLifeMaxSize[1] = std::max(burst.maxSize, burst.minSize);
+        spawn.spawnRadius = std::max(burst.spawnRadius, 0.0F);
+        spawn.flipbookFrames = (burst.firstFrame & 0xFFFFU) | (std::max(burst.firstFrame, burst.lastFrame) << 16U);
+        burstSpawns_.push_back(spawn);
+        nextSpawnIndex_ = (nextSpawnIndex_ + count) % maxParticles_;
+        spawnSeed_ += count * 7919U + 1U;
+    }
+    pendingBursts_.clear();
     emitter_.accumulator += dt * std::max(0.0F, emitter_.spawnRate);
     const auto requested = static_cast<uint32_t>(emitter_.accumulator);
     emitter_.accumulator -= static_cast<float>(requested);
@@ -65,6 +106,8 @@ void ParticleSystem::update(float deltaTime) {
     simulation_.spawnCount = spawnCount;
     simulation_.maxParticles = maxParticles_;
     simulation_.spawnSeed = spawnSeed_;
+    simulation_.flipbookFrames = (dynamics_.flipbook.firstFrame & 0xFFFFU) |
+                                 (std::max(dynamics_.flipbook.firstFrame, dynamics_.flipbook.lastFrame) << 16U);
     simulation_.emitterPositionMinLife[0] = emitter_.position.x();
     simulation_.emitterPositionMinLife[1] = emitter_.position.y();
     simulation_.emitterPositionMinLife[2] = emitter_.position.z();
@@ -82,10 +125,10 @@ void ParticleSystem::update(float deltaTime) {
     simulation_.color[3] = emitter_.color.a();
     simulation_.maxLifeMaxSize[0] = emitter_.maxLifeTime;
     simulation_.maxLifeMaxSize[1] = emitter_.maxSize;
-    simulation_.smokeDynamics[0] = smoke_.buoyancy;
-    simulation_.smokeDynamics[1] = smoke_.drag;
-    simulation_.smokeDynamics[2] = smoke_.turbulence;
-    simulation_.smokeDynamics[3] = smoke_.collisionRadius;
+    simulation_.smokeDynamics[0] = dynamics_.buoyancy;
+    simulation_.smokeDynamics[1] = dynamics_.drag;
+    simulation_.smokeDynamics[2] = dynamics_.turbulence;
+    simulation_.smokeDynamics[3] = dynamics_.collisionRadius;
     // Keep the GPU list local to this emitter.  The radius is conservative:
     // it covers the furthest possible particle travel plus a small visual
     // margin, while avoiding an O(particles * all scene colliders) shader
@@ -158,6 +201,26 @@ void ParticleSystem::recordCompute(VkCommandBuffer commandBuffer, VkPipeline pip
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1,
                             &descriptorSets_[0][frame], 0, nullptr);
+    if (!burstSpawns_.empty()) {
+        // Spawn-only dispatches touch disjoint ring ranges; the simulation
+        // below then integrates and draws them in this same frame.
+        for (const ParticleSimulationData& spawn : burstSpawns_) {
+            vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                               sizeof(ParticleSimulationData), &spawn);
+            vkCmdDispatch(commandBuffer, (spawn.spawnCount + 255u) / 256u, 1, 1);
+        }
+        VkBufferMemoryBarrier2 spawned{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        spawned.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        spawned.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        spawned.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        spawned.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+        spawned.buffer = particleBuffer_;
+        spawned.size = VK_WHOLE_SIZE;
+        VkDependencyInfo spawnedDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        spawnedDependency.bufferMemoryBarrierCount = 1;
+        spawnedDependency.pBufferMemoryBarriers = &spawned;
+        vkCmdPipelineBarrier2(commandBuffer, &spawnedDependency);
+    }
     vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ParticleSimulationData),
                        &simulation_);
     vkCmdDispatch(commandBuffer, (maxParticles_ + 255u) / 256u, 1, 1);
@@ -195,7 +258,15 @@ void ParticleSystem::recordRender(VkCommandBuffer commandBuffer, const ParticleF
                                   bool sceneView) const {
     const uint32_t frame = frameIndex % FramesInFlight;
     const uint32_t target = sceneView ? 1u : 0u;
-    std::memcpy(frameMapped_[target][frame], &frameData, sizeof(frameData));
+    ParticleFrameData data = frameData;
+    const FlipbookSettings& flipbook = dynamics_.flipbook;
+    const std::uint32_t last = std::max(flipbook.firstFrame, flipbook.lastFrame);
+    data.flipbookGrid = Vec4{static_cast<float>(std::max(flipbook.columns, 1U)),
+                             static_cast<float>(std::max(flipbook.rows, 1U)), static_cast<float>(flipbook.firstFrame),
+                             static_cast<float>(last)};
+    data.flipbookStyle = Vec4{flipbook.brightness, flipbook.emission, flipbook.ambientInfluence,
+                              flipbookBound_ ? 1.0F : 0.0F};
+    std::memcpy(frameMapped_[target][frame], &data, sizeof(data));
     vmaFlushAllocation(allocator_, smallArenaAllocations_[frame], frameOffsets_[target][frame], sizeof(frameData));
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1,
@@ -213,13 +284,14 @@ void ParticleSystem::createBuffers() {
                colliderMemory_, &colliderMapped_);
     for (uint32_t target = 0; target < RenderTargets; ++target) {
         for (uint32_t frame = 0; frame < FramesInFlight; ++frame) {
-            frameOffsets_[target][frame] = target * 256;
+            frameOffsets_[target][frame] = target * 512;
         }
     }
     for (uint32_t frame = 0; frame < FramesInFlight; ++frame) {
         makeBuffer(allocator_, sizeof(std::uint32_t) * maxParticles_, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                    activeIndexBuffers_[frame], activeIndexMemories_[frame], nullptr, true);
-        constexpr VkDeviceSize arenaSize = 1024;
+        // [0, 512): Game View frame data, [512, 1024): Scene View, [1024, ...): the draw.
+        constexpr VkDeviceSize arenaSize = 2048;
         makeBuffer(allocator_, arenaSize,
                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -230,7 +302,7 @@ void ParticleSystem::createBuffers() {
                 static_cast<std::byte*>(smallArenaMapped_[frame]) + frameOffsets_[target][frame];
         }
         drawBuffers_[frame] = smallArenaBuffers_[frame];
-        drawOffsets_[frame] = 512;
+        drawOffsets_[frame] = 1024;
         constexpr VkDrawIndirectCommand initialDraw{6, 0, 0, 0};
         std::memcpy(static_cast<std::byte*>(smallArenaMapped_[frame]) + drawOffsets_[frame], &initialDraw,
                     sizeof(initialDraw));
@@ -241,10 +313,11 @@ void ParticleSystem::createBuffers() {
 void ParticleSystem::createDescriptorResources() {
     constexpr VkDescriptorSetLayoutBinding bindings[] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layout.bindingCount = std::size(bindings);
     layout.pBindings = bindings;
@@ -254,6 +327,7 @@ void ParticleSystem::createDescriptorResources() {
     constexpr VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, RenderTargets * FramesInFlight * 4},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, RenderTargets * FramesInFlight},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RenderTargets * FramesInFlight},
     };
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.maxSets = RenderTargets * FramesInFlight;
@@ -293,6 +367,19 @@ void ParticleSystem::createDescriptorResources() {
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSets_[target][frame], 4, 0, 1,
                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &colliders, nullptr}};
             vkUpdateDescriptorSets(device_, std::size(writes), writes, 0, nullptr);
+        }
+    }
+}
+
+void ParticleSystem::setFlipbookTexture(VkImageView view, VkSampler sampler, const bool hasTexture) {
+    flipbookBound_ = hasTexture;
+    const VkDescriptorImageInfo image{sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    for (uint32_t target = 0; target < RenderTargets; ++target) {
+        for (uint32_t frame = 0; frame < FramesInFlight; ++frame) {
+            const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                                             descriptorSets_[target][frame], 5, 0, 1,
+                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &image, nullptr, nullptr};
+            vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
         }
     }
 }

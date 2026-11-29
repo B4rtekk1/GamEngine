@@ -150,6 +150,13 @@ struct RendererUniformBufferObject {
     // Rain occlusion map placement (RainOcclusionPass::prepare): xy world XZ
     // of texel (0, 0), z texel size (m), w resolution; w = 0 disables it.
     glm::vec4 rainOcclusion{};
+    // Decal grid (Decals::DecalFrame::gridParams): xy world XZ of cell (0, 0),
+    // z cell size, w cells per axis; w = 0 disables decals.
+    glm::vec4 decalGrid{};
+    // Thermal vision: x 1 while active, y ambient, z sky, w solar heating (C).
+    glm::vec4 thermalParams{};
+    // x emissive heating, y water temperature, z vegetation offset (C), w unused.
+    glm::vec4 thermalParams2{};
 };
 
 /**

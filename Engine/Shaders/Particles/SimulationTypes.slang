@@ -20,8 +20,8 @@ struct ParticleSimulationData
     uint maxParticles;
     uint spawnSeed;
     uint colliderCount;
-    float padding1;
-    float padding2;
+    float spawnRadius;
+    uint flipbookFrames;      // first | last << 16
     float4 emitterPositionMinLife;
     float4 minVelocityMinSize;
     float4 maxVelocity;

@@ -301,6 +301,13 @@ Water::VirtualWaterRenderer sceneVirtualWaterRenderer;
 GraphicsPipeline & particlePipeline;
 GraphicsPipeline sceneParticlePipeline;
 std::unique_ptr<Particles::ParticleSystem> particleSystem;
+// Impact dust and other one-off bursts (Scene::emitParticleBurst): always
+// present, independent of the scene's own emitter, with dust dynamics.
+std::unique_ptr<Particles::ParticleSystem> dustParticleSystem;
+/** Flipbook atlases by asset path (loaded once), a 1x1 white fallback, and what the scene's emitter uses now. */
+std::unordered_map<std::string, Texture2D> particleFlipbookTextures;
+Texture2D particleFlipbookFallback;
+std::string sceneParticleFlipbook;
 VkPipelineLayout particleComputePipelineLayout = VK_NULL_HANDLE;
 VkPipeline particleComputePipeline = VK_NULL_HANDLE;
 TonemapPass & tonemapPass;
@@ -433,6 +440,12 @@ std::array<std::vector<std::size_t>, MAX_FRAMES_IN_FLIGHT>& dirtyCullingObjects;
 Vec3 & sceneCenter;
 float& sceneRadius;
 bool& hasShadowCasters;
+// Scene bounds the shadow clipmaps are fitted to: sceneCenter/sceneRadius
+// with hysteresis (updateVirtualShadowClipmaps), so debris spreading over the
+// map does not refit them, and redraw the whole page cache, on every rebuild.
+Vec3 vsmSceneCenter{};
+float vsmSceneRadius{1.0F};
+bool vsmSceneBoundsValid{false};
 Buffer vertexBuffer;
 Buffer indexBuffer;
 // Mesh-shader payload mirrors the append-only indexed geometry heap.
@@ -882,6 +895,8 @@ std::unordered_map<Entity, RenderTopologyKey> renderTopologyKeys;
 std::vector<std::size_t> pendingIncrementalRecords;
 // World bounds of removed shadow casters: their cached shadow pages are stale.
 std::vector<AABB> pendingRemovedShadowBounds;
+/** Like pendingRemovedShadowBounds, for casters that were alone in their batch (small-caster culling applies). */
+std::vector<AABB> pendingRemovedSingleCasterShadowBounds;
 // Dead records/batches kept in place so live indices never move.
 std::size_t renderableTombstones{};
 // Batches whose geometry has no BLAS yet (added without a full rebuild).
@@ -891,7 +906,7 @@ std::vector<std::size_t> pendingIncrementalBlasBatches;
 // objects (debris, physics props) added or removed incrementally.
 std::uint64_t staticSceneTopologyRevision{};
 std::uint64_t lastParticleEmitterRevision = std::numeric_limits<std::uint64_t>::max();
-std::uint64_t lastSmokeEmitterRevision = std::numeric_limits<std::uint64_t>::max();
+std::uint64_t lastFlipbookEmitterRevision = std::numeric_limits<std::uint64_t>::max();
 bool sceneViewportActive = false;
 VkExtent2D requestedSceneViewportExtent{};
 // Scene View is an off-screen cache. Redraw it only when its camera or
@@ -1087,6 +1102,19 @@ std::unique_ptr<RenderView> scopeView;
 // ---------- Neural scope ----------
 // Mode chosen in the editor (Renderer::setScopeRenderSettings).
 ScopeRenderSettings scopeRenderSettings{};
+// ---------- Thermal vision and decals ----------
+// Renderer::setThermalVisionSettings; applies to the Game View and the sight.
+ThermalVisionSettings thermalVisionSettings{};
+// Renderer::setNightVisionSettings; a tonemap-only mode of the Game View.
+NightVisionSettings nightVisionSettings{};
+// Whether this frame's Game View renders thermal (frame data and tonemap agree).
+bool thermalActiveThisFrame = false;
+// Thermal mode of the previous frame: a switch resets the light histories.
+bool thermalActivePreviousFrame = false;
+// Entities whose renderables carry a ThermalSignatureComponent value.
+std::vector<Entity> thermalSignatureEntities;
+std::vector<Entity> thermalSignatureScratch;
+DecalRenderer decalRenderer;
 // Cheap view the network reconstructs the lens from (ScopeRenderMode::Neural*).
 std::unique_ptr<RenderView> scopeInputView;
 bool scopeInputViewReady = false;

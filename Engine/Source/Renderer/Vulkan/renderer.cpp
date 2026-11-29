@@ -11,6 +11,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
+#include <span>
 #include <glm/glm.hpp>
 #include <glm/gtc/packing.hpp>
 #include <vulkan/vulkan.h>
@@ -25,10 +26,13 @@
 #include "Engine/Core/Transform.h"
 #include "Engine/ECS/Components/CameraComponent.h"
 #include "Engine/ECS/Components/ColliderComponent.h"
+#include "Engine/ECS/Components/DecalComponent.h"
 #include "Engine/ECS/Components/ParticleEmitterComponent.h"
 #include "Engine/ECS/Components/ReflectionProbeComponent.h"
+#include "Engine/ECS/Components/CharacterControllerComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
-#include "Engine/ECS/Components/SmokeEmitterComponent.h"
+#include "Engine/ECS/Components/FlipbookEmitterComponent.h"
+#include "Engine/ECS/Components/ThermalSignatureComponent.h"
 #include "Engine/ECS/Components/TerrainComponent.h"
 #include "Engine/ECS/Components/TerrainGrassComponent.h"
 #include "Engine/ECS/Components/WaterBodyComponent.h"
@@ -40,6 +44,7 @@
 #include "Engine/Math/MatrixDecompose.h"
 #include "Engine/Math/Math.h"
 #include "Engine/Renderer/Culling/CullingTypes.h"
+#include "Engine/Renderer/Decals/DecalRenderer.h"
 #include "Engine/Renderer/Culling/GPUCullingPass.h"
 #include "Engine/Renderer/Culling/GPUInstanceCullingPass.h"
 #include "Engine/Renderer/Culling/HiZBuffer.h"
@@ -560,7 +565,7 @@ class Renderer::Backend {
         // of meshes whose vertex count and indices did not change.
         for (const Scene::MeshGeometryUpload& upload : scene.takeMeshGeometryUploads()) {
             if (registry.valid(upload.entity))
-                updateMeshGeometry(upload.entity, upload.firstVertex, upload.vertexCount);
+                updateMeshGeometry(upload.entity, upload.firstVertex, upload.vertexCount, upload.parts);
         }
         drawFrame();
     }
@@ -859,6 +864,8 @@ class Renderer::Backend {
         // resources must not survive a registry replacement into a scene
         // without a ParticleEmitterComponent.
         particleSystem.reset();
+        dustParticleSystem.reset(); // the old scene's dust
+
         if (particleComputePipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, particleComputePipeline, nullptr);
             particleComputePipeline = VK_NULL_HANDLE;
@@ -887,7 +894,7 @@ class Renderer::Backend {
         timeStage("Instance buffer", [&] { createInstanceBuffer(); });
         lastRenderTopologyRevision = registry.renderTopologyRevision();
         lastParticleEmitterRevision = registry.componentRevision<ParticleEmitterComponent>();
-        lastSmokeEmitterRevision = registry.componentRevision<SmokeEmitterComponent>();
+        lastFlipbookEmitterRevision = registry.componentRevision<FlipbookEmitterComponent>();
         timeStage("Uniforms and culling", [&] {
             createUniformBuffers();
             createSceneUniformBuffers();
@@ -934,10 +941,10 @@ class Renderer::Backend {
         // resources unless the renderable topology itself changed.
         const std::uint64_t updatedTopologyRevision = registry.renderTopologyRevision();
         const std::uint64_t updatedParticleEmitterRevision = registry.componentRevision<ParticleEmitterComponent>();
-        const std::uint64_t updatedSmokeEmitterRevision = registry.componentRevision<SmokeEmitterComponent>();
+        const std::uint64_t updatedFlipbookEmitterRevision = registry.componentRevision<FlipbookEmitterComponent>();
         if (updatedTopologyRevision == lastRenderTopologyRevision &&
             updatedParticleEmitterRevision == lastParticleEmitterRevision &&
-            updatedSmokeEmitterRevision == lastSmokeEmitterRevision) {
+            updatedFlipbookEmitterRevision == lastFlipbookEmitterRevision) {
             return;
         }
         // Spawned, destroyed and re-meshed objects: per-entity deltas, no
@@ -945,6 +952,24 @@ class Renderer::Backend {
         if (synchronizeSceneIncrementally()) {
             lastRenderTopologyRevision = updatedTopologyRevision;
             return;
+        }
+        // GAMENGINE_SCENE_SYNC_LOG=1 also reports how long each full rebuild stalled the frame.
+        struct RebuildTimer final {
+            std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
+            bool enabled{std::getenv("GAMENGINE_SCENE_SYNC_LOG") != nullptr};
+            ~RebuildTimer() {
+                if (enabled)
+                    std::fprintf(stderr, "[scene-sync]   full rebuild took %.1f ms\n",
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            }
+        } rebuildTimer;
+        {
+            // GAMENGINE_SCENE_SYNC_LOG=1: report every fallback to the full (slow, stalling) rebuild.
+            static const bool logFullRebuilds = std::getenv("GAMENGINE_SCENE_SYNC_LOG") != nullptr;
+            if (logFullRebuilds)
+                std::fprintf(stderr, "[scene-sync] full rebuild at frame %llu: renderables=%zu tombstones=%zu\n",
+                             static_cast<unsigned long long>(submittedFrameValue), renderables.size(),
+                             static_cast<std::size_t>(renderableTombstones));
         }
         sceneViewportNeedsRender = true;
         // Retire the previous scene generation before changing shared
@@ -991,7 +1016,7 @@ class Renderer::Backend {
         createInstanceBuffer();
         lastRenderTopologyRevision = registry.renderTopologyRevision();
         lastParticleEmitterRevision = registry.componentRevision<ParticleEmitterComponent>();
-        lastSmokeEmitterRevision = registry.componentRevision<SmokeEmitterComponent>();
+        lastFlipbookEmitterRevision = registry.componentRevision<FlipbookEmitterComponent>();
         // Camera UBOs are independent of renderable topology. Recreating
         // them here would destroy buffers still referenced by the sky
         // descriptor sets, while the sky passes intentionally survive a
@@ -1070,11 +1095,12 @@ class Renderer::Backend {
         captureRenderTopologyBaseline();
         lastRenderTopologyRevision = updatedTopologyRevision;
         lastParticleEmitterRevision = updatedParticleEmitterRevision;
-        lastSmokeEmitterRevision = updatedSmokeEmitterRevision;
+        lastFlipbookEmitterRevision = updatedFlipbookEmitterRevision;
     }
 
     void updateMeshGeometry(const Entity entity, const std::uint32_t firstVertex,
-                            const std::uint32_t requestedVertexCount) {
+                            const std::uint32_t requestedVertexCount,
+                            const std::span<const Scene::MeshGeometryRange> parts = {}) {
         ++depthContentRevision;
         const auto recordIt = sceneGpu.renderableIndices.find(entity);
         if (recordIt == sceneGpu.renderableIndices.end() || !registry.has<MeshRenderer>(entity) ||
@@ -1174,24 +1200,46 @@ class Renderer::Backend {
         }
         lastRenderTopologyRevision = registry.renderTopologyRevision();
         lastParticleEmitterRevision = registry.componentRevision<ParticleEmitterComponent>();
-        lastSmokeEmitterRevision = registry.componentRevision<SmokeEmitterComponent>();
+        lastFlipbookEmitterRevision = registry.componentRevision<FlipbookEmitterComponent>();
         view->hiZValid.fill(false);
         if (changedBatch.castShadow) {
-            if (vertexCount < sourceMesh->vertexCount() / 2U) {
+            // What changed: the requested parts (a merged upload can span far
+            // apart edits, e.g. chunks knocked out all over a wall), or the
+            // whole uploaded range.
+            const Scene::MeshGeometryRange whole{firstVertex, vertexCount, std::nullopt};
+            const std::span<const Scene::MeshGeometryRange> changedParts =
+                parts.empty() ? std::span<const Scene::MeshGeometryRange>{&whole, 1} : parts;
+            std::uint64_t changedVertices = 0;
+            for (const Scene::MeshGeometryRange& part : changedParts)
+                changedVertices += part.vertexCount;
+            if (changedVertices < sourceMesh->vertexCount() / 2U) {
                 // A local edit (destruction): only the shadow pages over the
-                // rewritten range are stale. Removed geometry lies in the
-                // same neighbourhood, so pad the box a little.
-                glm::vec3 low{std::numeric_limits<float>::max()};
-                glm::vec3 high{std::numeric_limits<float>::lowest()};
-                for (std::uint32_t index = 0; index < vertexCount; ++index) {
-                    const glm::vec3 p = sourceMesh->vertices[firstVertex + index].position.native();
-                    low = glm::min(low, p);
-                    high = glm::max(high, p);
+                // rewritten ranges are stale. Removed geometry lies in the
+                // same neighbourhood (or the request says where it was), so
+                // pad each box a little.
+                const glm::mat4 world = registry.get<Transform>(entity).worldMatrix().native();
+                for (const Scene::MeshGeometryRange& part : changedParts) {
+                    if (part.firstVertex >= sourceMesh->vertexCount())
+                        continue;
+                    const std::uint32_t count = std::min(part.vertexCount, sourceMesh->vertexCount() - part.firstVertex);
+                    glm::vec3 low{std::numeric_limits<float>::max()};
+                    glm::vec3 high{std::numeric_limits<float>::lowest()};
+                    for (std::uint32_t index = 0; index < count; ++index) {
+                        const glm::vec3 p = sourceMesh->vertices[part.firstVertex + index].position.native();
+                        low = glm::min(low, p);
+                        high = glm::max(high, p);
+                    }
+                    if (part.previousBounds) {
+                        low = glm::min(low, part.previousBounds->min.native());
+                        high = glm::max(high, part.previousBounds->max.native());
+                    }
+                    if (low.x > high.x)
+                        continue;
+                    AABB changed = AABB{Vec3{low}, Vec3{high}}.transformed(world);
+                    changed.min -= Vec3{0.1F, 0.1F, 0.1F};
+                    changed.max += Vec3{0.1F, 0.1F, 0.1F};
+                    pendingRemovedShadowBounds.push_back(changed);
                 }
-                AABB changed = AABB{Vec3{low}, Vec3{high}}.transformed(registry.get<Transform>(entity).worldMatrix().native());
-                changed.min -= Vec3{0.1F, 0.1F, 0.1F};
-                changed.max += Vec3{0.1F, 0.1F, 0.1F};
-                pendingRemovedShadowBounds.push_back(changed);
                 sceneViewportNeedsRender = true;
             } else {
                 // Vertex edits can change every depth sample inside the previous

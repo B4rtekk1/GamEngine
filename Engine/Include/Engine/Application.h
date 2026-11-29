@@ -11,6 +11,7 @@
 #include <string>
 
 namespace Engine {
+class Renderer;
 
 /** High-level lifecycle owned by an Application. */
 class Game {
@@ -80,6 +81,9 @@ class Application final {
     [[nodiscard]] const Assets::Content& content() const noexcept {
         return content_;
     }
+
+    /** The renderer, for runtime toggles such as thermal or night vision. */
+    [[nodiscard]] Renderer& renderer() noexcept;
 
     /** Loads the scene and creates GPU resources derived from it. */
     void loadScene(const std::filesystem::path& path);

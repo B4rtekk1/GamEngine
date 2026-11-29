@@ -597,6 +597,7 @@ void updateUniformBuffer(const uint32_t frame) {
                   0.0F},
         uniformLocalLights(frameData)};
     applySurfaceUniforms(data);
+    applyThermalUniforms(data);
     view->uniformBuffers[frame].update(&data, sizeof(data));
     // Game View and Scene View read the same lights from this frame slot.
     if (!scopePass)
@@ -633,6 +634,31 @@ void updateUniformBuffer(const uint32_t frame) {
     camera.setPosition(cameraController.editorPosition());
     camera.setRotation(Degrees{cameraController.editorYaw()}, Degrees{cameraController.editorPitch()});
     return camera;
+}
+
+// This frame's decals and thermal mode, after the frame slot's fence and
+// before any command buffer of the frame is recorded.
+void updateDecalsAndThermal() {
+    GE_PROFILE_SCOPE("Decals and Thermal");
+    const bool editorView = editorUiActive && sceneViewportActive;
+    const glm::vec3 decalCentre = editorView || !viewCamera() ? cameraController.editorPosition().native()
+                                                              : viewCamera()->position().native();
+    if (decalRenderer.update(registry, assetManager, currentFrame, decalCentre))
+        rebindDecals();
+
+    thermalActiveThisFrame = thermalVisionSettings.enabled && !editorView;
+    if (thermalActiveThisFrame != thermalActivePreviousFrame) {
+        // Light histories hold the other mode's values (temperatures or
+        // radiance); blending across the switch would flash for seconds.
+        for (RenderView* target : {&mainView, scopeView.get(), scopeInputView.get()}) {
+            if (target == nullptr)
+                continue;
+            target->temporalAaPass.reset();
+            target->ssgiPass.reset();
+            target->ssrPass.reset();
+        }
+        thermalActivePreviousFrame = thermalActiveThisFrame;
+    }
 }
 
 void updateSceneViewportUniformBuffer(const uint32_t frame) {
@@ -1674,12 +1700,14 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
     importFrameUploadBuffer("Clustered lighting", view->clusteredLightingUniformBuffers[currentFrame]);
     importFrameUploadBuffer("Local lights", localLightBuffers[currentFrame]);
     importFrameUploadBuffer("Scene clustered lighting", sceneClusteredLightingUniformBuffers[currentFrame]);
-    if (particleSystem && particleSystem->particleBuffer() != VK_NULL_HANDLE) {
+    for (const Particles::ParticleSystem* system : {particleSystem.get(), dustParticleSystem.get()}) {
+        if (system == nullptr || system->particleBuffer() == VK_NULL_HANDLE)
+            continue;
         const auto particleBuffer = view->frameGraph.importBuffer(
-            "Particle state", particleSystem->particleBuffer(),
-            {.size = particleSystem->particleBufferSize(), .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT});
-        if (particleSystem->readyTimeline() != 0)
-            view->frameGraph.markUploaded(particleBuffer, particleSystem->readyTimeline());
+            system == particleSystem.get() ? "Particle state" : "Dust particle state", system->particleBuffer(),
+            {.size = system->particleBufferSize(), .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT});
+        if (system->readyTimeline() != 0)
+            view->frameGraph.markUploaded(particleBuffer, system->readyTimeline());
         frameUploadBuffers.push_back(particleBuffer);
     }
     std::vector<RenderGraph::TextureHandle>& frameUploadTextures = frameUploadTextureScratch;
@@ -1706,6 +1734,11 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
         frameUploadTextures.push_back(handle);
     };
     importFrameUploadTexture("Fallback material", fallbackMaterialTexture);
+    importFrameUploadTexture("Particle flipbook fallback", particleFlipbookFallback);
+    for (const auto& [path, texture] : particleFlipbookTextures) {
+        static_cast<void>(path);
+        importFrameUploadTexture("Particle flipbook", texture);
+    }
     importFrameUploadTexture("Grass height", grassHeightTexture);
     importFrameUploadTexture("Grass density", grassDensityTexture);
     for (const auto& [id, resource] : textureGpuResources) {
@@ -1737,8 +1770,9 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
             if (buffer->handle() != VK_NULL_HANDLE)
                 value = std::max(value, buffer->readyTimeline());
         value = std::max(value, sceneClusteredLightingUniformBuffers[currentFrame].readyTimeline());
-        if (particleSystem && particleSystem->particleBuffer() != VK_NULL_HANDLE)
-            value = std::max(value, particleSystem->readyTimeline());
+        for (const Particles::ParticleSystem* system : {particleSystem.get(), dustParticleSystem.get()})
+            if (system != nullptr && system->particleBuffer() != VK_NULL_HANDLE)
+                value = std::max(value, system->readyTimeline());
         // Textures that were already complete at import time cannot raise
         // the wait above what the caller compares against.
         return std::max(value, pendingTextureUploadValue);
@@ -2060,12 +2094,14 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
             sceneViewportImageInitialized = true;
         }
 
-        if (particleSystem && !scopePass) {
+        if ((particleSystem || dustParticleSystem) && !scopePass && particleComputePipeline != VK_NULL_HANDLE) {
             // Its own zone, so the simulation is not billed to whichever
             // zone follows it.
             static const ProfileNameId particleSimulationProfileName = Profiler::registerName("Particle Simulation");
             gpuTimestampProfiler.beginZone(commandBuffer, currentFrame, particleSimulationProfileName);
-            particleSystem->recordCompute(commandBuffer, particleComputePipeline, particleComputePipelineLayout,
+            for (const Particles::ParticleSystem* system : {particleSystem.get(), dustParticleSystem.get()})
+                if (system != nullptr)
+                    system->recordCompute(commandBuffer, particleComputePipeline, particleComputePipelineLayout,
                                           currentFrame);
             gpuTimestampProfiler.endZone(commandBuffer, currentFrame);
         }
@@ -4224,7 +4260,7 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
             const bool hasVirtualWater = view->virtualWaterRenderer.active();
             const bool needsWaterComposite = hasLegacyWater || hasVirtualWater;
             if (!needsWaterComposite) {
-                if (particleSystem && viewCamera()) {
+                if ((particleSystem || dustParticleSystem) && viewCamera()) {
                     Particles::ParticleFrameData particleFrame{viewCamera()->projectionMatrix() *
                                                                          viewCamera()->viewMatrix(),
                                                                      view->particlePreviousGameViewProjection,
@@ -4237,7 +4273,10 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                                                                      view->particlePreviousGameCameraUp,
                                                                      0.0F,
                                                                      static_cast<float>(Time::deltaTime())};
-                    particleSystem->recordRender(commandBuffer, particleFrame, particlePipeline.handle(),
+                    lightParticleFrame(particleFrame, viewCamera()->forward());
+                    for (const Particles::ParticleSystem* system : {particleSystem.get(), dustParticleSystem.get()})
+                        if (system != nullptr)
+                            system->recordRender(commandBuffer, particleFrame, particlePipeline.handle(),
                                                  particlePipeline.layout(), currentFrame, false);
                 }
             }
@@ -4390,7 +4429,7 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                 // Particles use a compatible pipeline and can be composited
                 // after water. The outline pipeline belongs to the lighting
                 // render pass and was recorded before ending that pass.
-                if (particleSystem && viewCamera()) {
+                if ((particleSystem || dustParticleSystem) && viewCamera()) {
                     Particles::ParticleFrameData particleFrame{viewCamera()->projectionMatrix() *
                                                                          viewCamera()->viewMatrix(),
                                                                      view->particlePreviousGameViewProjection,
@@ -4403,7 +4442,10 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                                                                      view->particlePreviousGameCameraUp,
                                                                      0.0F,
                                                                      static_cast<float>(Time::deltaTime())};
-                    particleSystem->recordRender(commandBuffer, particleFrame, particlePipeline.handle(),
+                    lightParticleFrame(particleFrame, viewCamera()->forward());
+                    for (const Particles::ParticleSystem* system : {particleSystem.get(), dustParticleSystem.get()})
+                        if (system != nullptr)
+                            system->recordRender(commandBuffer, particleFrame, particlePipeline.handle(),
                                                  particlePipeline.layout(), currentFrame, false);
                 }
                 WaterPass::end(commandBuffer);
@@ -4614,7 +4656,7 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                                            grassDraw);
             }
             sceneSkyPass.record(commandBuffer, currentFrame);
-            if (particleSystem) {
+            if (particleSystem || dustParticleSystem) {
                 const Camera sceneCamera = secondaryViewCamera();
                 Particles::ParticleFrameData particleFrame{
                     sceneCamera.projectionMatrix() * sceneCamera.viewMatrix(),
@@ -4629,7 +4671,10 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                     0.0F,
                     static_cast<float>(Time::deltaTime()),
                 };
-                particleSystem->recordRender(commandBuffer, particleFrame, sceneParticlePipeline.handle(),
+                lightParticleFrame(particleFrame, sceneCamera.forward());
+                for (const Particles::ParticleSystem* system : {particleSystem.get(), dustParticleSystem.get()})
+                    if (system != nullptr)
+                        system->recordRender(commandBuffer, particleFrame, sceneParticlePipeline.handle(),
                                              sceneParticlePipeline.layout(), currentFrame, true);
             }
             ForwardPass::end(commandBuffer);
@@ -5113,7 +5158,11 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
     const std::array<float, 2> lensCentre = scopeLensCentre();
     tonemapPass.setScope(renderGameViewport ? scene.scope() : ScopeOverlay{}, renderGameViewport && scopePictureReady(),
                          lensCentre[0], lensCentre[1]);
-    if (renderGameViewport && postProcessSettings.autoExposure) {
+    tonemapPass.setThermalVision(thermalActiveThisFrame ? thermalVisionSettings : ThermalVisionSettings{});
+    tonemapPass.setNightVision(renderGameViewport ? nightVisionSettings : NightVisionSettings{});
+    // A thermal frame holds temperatures, not light: metering it would leave
+    // the exposure seconds off once thermal vision is switched off again.
+    if (renderGameViewport && postProcessSettings.autoExposure && !thermalActiveThisFrame) {
         view->frameGraph.addPass(
             "Auto exposure", RenderGraph::Queue::Graphics,
             [&](RenderGraph::PassBuilder& builder) {
@@ -5715,21 +5764,56 @@ void waitFrameSlot() {
     return true;
 }
 
+/** Sun, sky and camera for the lit smoke/dust billboards (particle_billboard.slang). */
+void lightParticleFrame(Particles::ParticleFrameData& data, const Vec3& cameraForward) const {
+    const DirectionalLight light = directionalLight();
+    const glm::vec3 sunColour{light.color.r(), light.color.g(), light.color.b()};
+    glm::vec3 ambient{0.06F, 0.065F, 0.075F};
+    if (light.enabled && light.intensity > 0.0F) {
+        const glm::vec3 toSun = glm::normalize(-light.direction.native());
+        data.toSunIntensity = Vec4{toSun.x, toSun.y, toSun.z, light.intensity};
+        data.sunColor = Vec4{sunColour.x, sunColour.y, sunColour.z, 1.0F};
+        // No irradiance on the CPU: a sky tint scaled by the sun, dimmer as
+        // it sets, stands in for the ambient the surfaces get from the sky.
+        const float elevation = std::clamp(toSun.y * 1.5F + 0.15F, 0.08F, 1.0F);
+        ambient += glm::mix(glm::vec3{0.42F, 0.5F, 0.62F}, sunColour, 0.3F) * light.intensity * 0.09F * elevation;
+    } else {
+        data.toSunIntensity = Vec4{0.0F, 1.0F, 0.0F, 0.0F};
+    }
+    data.ambientTime = Vec4{ambient.x, ambient.y, ambient.z, static_cast<float>(std::fmod(Time::elapsedTime(), 3600.0))};
+    const glm::vec3 forward = glm::normalize(cameraForward.native());
+    data.cameraForward = Vec4{forward.x, forward.y, forward.z, 0.0F};
+}
+
 void updateParticleSystemForFrame() {
+    if (dustParticleSystem) {
+        for (const Particles::ParticleBurst& burst : scene.takeParticleBursts())
+            dustParticleSystem->queueBurst(burst);
+        dustParticleSystem->update(static_cast<float>(Time::deltaTime()));
+    } else {
+        static_cast<void>(scene.takeParticleBursts());
+    }
     if (!particleSystem) {
         return;
     }
 
     const Entity particleEntity = scene.particleEntity();
     const bool hasEmitter = particleEntity != NullEntity && (registry.has<ParticleEmitterComponent>(particleEntity) ||
-                                                             registry.has<SmokeEmitterComponent>(particleEntity));
+                                                             registry.has<FlipbookEmitterComponent>(particleEntity));
     if (hasEmitter) {
-        if (registry.has<SmokeEmitterComponent>(particleEntity)) {
-            auto emitter = registry.get<SmokeEmitterComponent>(particleEntity).emitter;
+        if (registry.has<FlipbookEmitterComponent>(particleEntity)) {
+            auto emitter = registry.get<FlipbookEmitterComponent>(particleEntity).emitter;
             if (registry.has<Transform>(particleEntity)) {
                 emitter.position = registry.get<Transform>(particleEntity).position;
             }
             particleSystem->setEmitter(emitter);
+            if (emitter.flipbook.texture != sceneParticleFlipbook) {
+                // A different atlas: the sets may still be in flight.
+                if (vkDeviceWaitIdle(device) != VK_SUCCESS)
+                    throw std::runtime_error("Could not idle the device to change the particle flipbook");
+                bindParticleFlipbook(*particleSystem, emitter.flipbook.texture);
+                sceneParticleFlipbook = emitter.flipbook.texture;
+            }
         } else {
             auto emitter = registry.get<ParticleEmitterComponent>(particleEntity).emitter;
             if (registry.has<Transform>(particleEntity)) {
@@ -5816,6 +5900,19 @@ void drawFrame() {
     if (!hasDrawableExtent()) {
         return;
     }
+    { // TEMP_VRAM_DUMP
+        static std::uint32_t dumpFrame = 0;
+        static const char* dumpAt = std::getenv("GE_VRAM_DUMP");
+        if (dumpAt != nullptr && ++dumpFrame == static_cast<std::uint32_t>(std::atoi(dumpAt))) {
+            char* json = nullptr;
+            vmaBuildStatsString(vulkanDevice.allocator(), &json, VK_TRUE);
+            if (FILE* file = std::fopen("/tmp/claude-1000/vram_dump.json", "w")) {
+                std::fputs(json, file);
+                std::fclose(file);
+            }
+            vmaFreeStatsString(vulkanDevice.allocator(), json);
+        }
+    }
     // Frame uploads update stable instances, spatial membership and
     // culling bounds; a cell transition does not rebuild scene tables.
     TransformSystem::updateDirty(registry);
@@ -5835,6 +5932,7 @@ void drawFrame() {
         GE_PROFILE_SCOPE("GPU Object Update");
         updateRenderableBuffers();
     }
+    updateDecalsAndThermal();
     const Vec3 sceneCameraPosition = cameraController.editorPosition();
     const float sceneCameraYaw = cameraController.editorYaw();
     const float sceneCameraPitch = cameraController.editorPitch();

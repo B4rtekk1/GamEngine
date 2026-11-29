@@ -436,9 +436,13 @@ ImpactResult applyImpact(Scene& scene, const RaycastHit& hit, const Vec3 directi
         PBRMaterial surface{};
         if (entity != NullEntity && registry.has<MeshRendererComponent>(entity))
             surface = registry.get<MeshRendererComponent>(entity).material.pbr;
-        const int count = model->fragmentsPerHit * (damage.broken > 0 || damage.fractureStarted ? 3 : 1);
-        spawnChips(scene, surface, hit.point.native(), hit.normal.native(), shot, count, model->fragmentSizeMin,
-                   model->fragmentSizeMax * (damage.broken > 0 ? 2.0F : 1.0F), 2.5F, model->debrisShape);
+        const bool heavy = damage.broken > 0 || damage.fractureStarted;
+        if (settings.chipsPerHit > 0)
+            spawnChips(scene, surface, hit.point.native(), hit.normal.native(), shot,
+                       model->fragmentsPerHit * (heavy ? 3 : 1), model->fragmentSizeMin,
+                       model->fragmentSizeMax * (damage.broken > 0 ? 2.0F : 1.0F), 2.5F, model->debrisShape);
+        emitImpactDust(scene, hit.point, hit.normal, Vec3{shot}, surface.baseColor,
+                       settings.dust * dustAmount(model->debrisShape) * (heavy ? 2.0F : 1.0F));
         result.carved = true;
         // A whole object shatters a frame or two from now (or dents): a crater
         // in it would cost a mesh copy and an upload, then be thrown away.
@@ -449,6 +453,7 @@ ImpactResult applyImpact(Scene& scene, const RaycastHit& hit, const Vec3 directi
         // Chunks break whole: no small pieces carved out of them.
         effective.hitsToBreak = 0;
         effective.chipsPerHit = 0; // already thrown
+        effective.dust = 0.0F;
     }
     return applyCrater(scene, hit, direction, effective, result);
 }
@@ -522,6 +527,7 @@ ImpactResult applyCrater(Scene& scene, const RaycastHit& hit, const Vec3 directi
         result.carved = true;
         const PBRMaterial surface = registry.get<MeshRendererComponent>(entity).material.pbr;
         spawnChips(scene, surface, point, normal, shot, settings.chipsPerHit, 0.002F, 0.009F, 3.0F);
+        emitImpactDust(scene, Vec3{point}, Vec3{normal}, Vec3{shot}, surface.baseColor, settings.dust * 0.7F);
         if (swapMesh)
             hit.actor.setMesh(carvedMesh.soup);
         return result;
@@ -593,6 +599,8 @@ ImpactResult applyCrater(Scene& scene, const RaycastHit& hit, const Vec3 directi
             spawnChips(scene, surface, point, normal, shot, settings.chipsPerHit * 3, 0.006F, 0.03F, 1.8F);
         else
             spawnChips(scene, surface, point, normal, shot, settings.chipsPerHit, 0.002F, 0.009F, 3.0F);
+        emitImpactDust(scene, Vec3{point}, Vec3{normal}, Vec3{shot}, surface.baseColor,
+                       settings.dust * (breakChunk ? 2.0F : 1.0F));
     }
     if (breakChunk) {
         // Forget the hits that make this chunk.

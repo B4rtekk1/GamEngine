@@ -19,6 +19,8 @@ struct PhysicsDiagnostics final {
     std::uint64_t convexCookCount{}, triangleCookCount{}, actorCreations{};
     /** Convex shapes loaded from Mesh::cookedConvex (cooked on another thread). */
     std::uint64_t precookedConvexLoads{};
+    /** Triangle meshes loaded from Mesh::cookedTriangles instead of cooked on the main thread. */
+    std::uint64_t precookedTriangleLoads{};
 };
 struct RaycastHit final {
     Actor actor;
@@ -51,6 +53,14 @@ class PhysicsSystem final {
      * creating the body later only loads the result. Null on failure.
      */
     [[nodiscard]] static std::shared_ptr<const std::vector<std::uint8_t>> cookConvexHull(const Mesh& mesh);
+
+    /**
+     * Cooks `mesh` as a triangle mesh (scale 1, for static colliders) into
+     * Mesh::cookedTriangles. Thread-safe. The mesh must already be clean
+     * (no degenerate triangles, no duplicate vertices): terrain tiles are.
+     * Null on failure.
+     */
+    [[nodiscard]] static std::shared_ptr<const std::vector<std::uint8_t>> cookTriangleMesh(const Mesh& mesh);
 
     /** Advances dynamic rigid bodies in a scene by one simulation step. */
     void update(Scene& scene, float deltaTime) const;

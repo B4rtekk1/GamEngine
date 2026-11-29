@@ -37,7 +37,15 @@ bool probeGround(Scene& scene, const glm::vec3& from, const ObjectId ignored, fl
 namespace {
 
 constexpr std::array<std::size_t, 4> PoolSize{96, 96, 64, 48}; // rock, shard, splinter, flake
-const glm::vec3 HiddenPosition{0.0F, -1000.0F, 0.0F};
+/**
+ * Scale of a pooled fragment not in use. It stays where it last was (or
+ * where its pool was created) instead of being parked far away: the
+ * renderer fits its scene bounds, and with them the shadow clipmaps' depth
+ * range and coarsest level, around every renderable, so a pool parked a
+ * kilometre below the map made every shadow coarser and invalidated the
+ * whole shadow cache when the bounds were refit.
+ */
+constexpr float HiddenScale = 1.0e-4F;
 
 struct Fragment final {
     ObjectId id{NullObjectId};
@@ -128,16 +136,17 @@ std::shared_ptr<Mesh> shapeMesh(const DebrisShape shape) {
     return flatMesh({});
 }
 
-void hide(Scene& scene, Fragment& fragment) {
+void hide(Scene& scene, Fragment& fragment, const glm::vec3& position) {
     fragment.active = false;
-    if (Actor actor = scene.findActor(fragment.id); actor.valid()) {
-        actor.setPosition(Vec3{HiddenPosition});
-        actor.setScale({1.0e-4F, 1.0e-4F, 1.0e-4F});
-    }
+    if (Actor actor = scene.findActor(fragment.id); actor.valid())
+        actor.modifyTransform([&](Transform& transform) {
+            transform.position = Vec3{position};
+            transform.scale = Vec3{HiddenScale, HiddenScale, HiddenScale};
+        });
 }
 
 /** Creates a shape's pool once: one renderer append, then only transform and material updates. */
-Pool& ensurePool(Scene& scene, FragmentState& state, const DebrisShape shape) {
+Pool& ensurePool(Scene& scene, FragmentState& state, const DebrisShape shape, const glm::vec3& where) {
     const auto index = static_cast<std::size_t>(shape);
     Pool& pool = state.pools[index];
     if (!pool.fragments.empty() && scene.find(pool.fragments.front().id) != nullptr)
@@ -160,7 +169,7 @@ Pool& ensurePool(Scene& scene, FragmentState& state, const DebrisShape shape) {
                 renderer.materialOverride = true;
             });
         Fragment fragment{.id = actor.id()};
-        hide(scene, fragment);
+        hide(scene, fragment, where);
         pool.fragments.push_back(fragment);
     }
     return pool;
@@ -173,7 +182,7 @@ void emitFragments(Scene& scene, const FragmentBurst& burst) {
         return;
     GE_PROFILE_SCOPE("Destruction Fragments");
     FragmentState& state = fragmentStates()[&scene];
-    Pool& pool = ensurePool(scene, state, burst.shape);
+    Pool& pool = ensurePool(scene, state, burst.shape, burst.point.native());
     if (pool.fragments.empty())
         return;
     Registry& registry = SceneAccess::registry(scene);
@@ -234,10 +243,132 @@ void emitFragments(Scene& scene, const FragmentBurst& burst) {
         if (const Entity entity = scene.findEntity(fragment.id); entity != NullEntity)
             registry.modify<MeshRendererComponent>(
                 entity, [&](MeshRendererComponent& renderer) { renderer.material.pbr = material; });
-        actor.setScale({size, size, size});
-        actor.setPosition(Vec3{body.position});
-        actor.setRotation(Detail::eulerDegrees(body.rotation));
+        const Vec3 euler = Detail::eulerDegrees(body.rotation);
+        actor.modifyTransform([&](Transform& transform) {
+            transform.scale = Vec3{size, size, size};
+            transform.position = Vec3{body.position};
+            transform.rotation = euler;
+        });
     }
+}
+
+namespace {
+
+/** Dust albedo: the material, lighter and greyer (pulverized). The billboards are lit by the sun and sky. */
+Color dustColor(const Color& surface, const float opacity) {
+    const glm::vec3 base{surface.r(), surface.g(), surface.b()};
+    const glm::vec3 grey{0.62F, 0.6F, 0.57F};
+    const glm::vec3 colour = glm::mix(base, grey, 0.45F);
+    return Color{colour.x, colour.y, colour.z, std::clamp(opacity, 0.0F, 1.0F)};
+}
+
+glm::vec3 unitOr(const Vec3& value, const glm::vec3& fallback) {
+    const glm::vec3 v = value.native();
+    return glm::dot(v, v) > 1.0e-8F ? glm::normalize(v) : fallback;
+}
+
+} // namespace
+
+float dustAmount(const DebrisShape shape) noexcept {
+    switch (shape) {
+    case DebrisShape::Rock:
+        return 1.0F;
+    case DebrisShape::Splinter:
+        return 0.5F;
+    case DebrisShape::Shard:
+        return 0.2F;
+    case DebrisShape::Flake:
+        return 0.15F;
+    }
+    return 1.0F;
+}
+
+void emitImpactDust(Scene& scene, const Vec3& point, const Vec3& normal, const Vec3& shot, const Color& surface,
+                    const float strength) {
+    if (strength <= 0.01F)
+        return;
+    const glm::vec3 n = unitOr(normal, glm::vec3{0.0F, 1.0F, 0.0F});
+    const glm::vec3 d = unitOr(shot, -n);
+    // Out of the crater along the reflected shot, mostly along the normal.
+    const glm::vec3 bounce = glm::normalize(d - 2.0F * glm::dot(d, n) * n + n * 1.5F);
+    const glm::vec3 centre = bounce * (1.4F * std::sqrt(strength));
+    const glm::vec3 spread{0.55F, 0.45F, 0.55F};
+    Particles::ParticleBurst burst;
+    burst.position = Vec3{point.native() + n * 0.04F};
+    burst.minVelocity = Vec3{centre - spread};
+    burst.maxVelocity = Vec3{centre + spread + glm::vec3{0.0F, 0.25F, 0.0F}};
+    // Many small, faint puffs: the cloud's shape comes from how they spread,
+    // not from one big sprite.
+    burst.color = dustColor(surface, 0.22F * std::min(strength, 1.5F));
+    burst.minLifeTime = 0.8F;
+    burst.maxLifeTime = 2.4F;
+    burst.minSize = 0.012F;
+    burst.maxSize = 0.03F + 0.012F * std::min(strength, 2.0F);
+    burst.count = static_cast<unsigned>(std::clamp(28.0F * strength, 6.0F, 72.0F));
+    burst.spawnRadius = 0.035F;
+    scene.emitParticleBurst(burst);
+}
+
+void emitBreakDust(Scene& scene, const Vec3& centre, const float size, const Color& surface, const float strength) {
+    if (strength <= 0.01F)
+        return;
+    const float edge = std::clamp(size, 0.05F, 2.0F);
+    Particles::ParticleBurst burst;
+    burst.position = centre;
+    burst.minVelocity = Vec3{-0.45F * edge - 0.2F, -0.1F, -0.45F * edge - 0.2F};
+    burst.maxVelocity = Vec3{0.45F * edge + 0.2F, 0.35F + 0.3F * edge, 0.45F * edge + 0.2F};
+    burst.color = dustColor(surface, 0.2F * std::min(strength, 1.0F));
+    burst.minLifeTime = 1.6F;
+    burst.maxLifeTime = 3.8F;
+    burst.minSize = 0.025F * edge + 0.015F;
+    burst.maxSize = 0.07F * edge + 0.03F;
+    burst.count = static_cast<unsigned>(std::clamp(28.0F * edge * strength + 8.0F, 6.0F, 72.0F));
+    burst.spawnRadius = 0.45F * edge;
+    scene.emitParticleBurst(burst);
+}
+
+void emitBlastDust(Scene& scene, const Vec3& centre, const float radius) {
+    const float r = std::clamp(radius, 0.5F, 30.0F);
+    const Color colour = dustColor(Color{0.5F, 0.47F, 0.43F, 1.0F}, 0.26F);
+    Particles::ParticleBurst core;
+    core.position = centre;
+    core.minVelocity = Vec3{-0.9F * r, 0.2F * r, -0.9F * r};
+    core.maxVelocity = Vec3{0.9F * r, 1.1F * r, 0.9F * r};
+    core.color = colour;
+    core.minLifeTime = 3.0F;
+    core.maxLifeTime = 7.0F;
+    // Hundreds of fist- to football-sized puffs, not a few sprites as big as the blast.
+    core.minSize = 0.025F * r;
+    core.maxSize = 0.06F * r;
+    core.count = static_cast<unsigned>(std::clamp(70.0F * r, 120.0F, 900.0F));
+    core.spawnRadius = 0.3F * r;
+    scene.emitParticleBurst(core);
+    // Rolling out along the ground.
+    Particles::ParticleBurst skirt = core;
+    skirt.minVelocity = Vec3{-1.8F * r, 0.0F, -1.8F * r};
+    skirt.maxVelocity = Vec3{1.8F * r, 0.25F * r, 1.8F * r};
+    skirt.minSize = 0.02F * r;
+    skirt.maxSize = 0.045F * r;
+    skirt.count = static_cast<unsigned>(std::clamp(50.0F * r, 80.0F, 600.0F));
+    skirt.spawnRadius = 0.2F * r;
+    skirt.minLifeTime = 2.5F;
+    skirt.maxLifeTime = 5.5F;
+    scene.emitParticleBurst(skirt);
+    // The fireball: a few big flipbook sprites that play the whole atlas, fire first and then the smoke.
+    Particles::ParticleBurst fire;
+    fire.position = centre;
+    fire.color = Color{1.0F, 1.0F, 1.0F, 1.0F};
+    fire.minVelocity = Vec3{-0.12F * r, 0.15F * r, -0.12F * r};
+    fire.maxVelocity = Vec3{0.12F * r, 0.45F * r, 0.12F * r};
+    fire.minLifeTime = 2.6F;
+    fire.maxLifeTime = 3.4F;
+    fire.minSize = 0.28F * r;
+    fire.maxSize = 0.42F * r;
+    fire.count = 4;
+    fire.spawnRadius = 0.12F * r;
+    fire.firstFrame = 0;
+    fire.lastFrame = 24;
+    scene.emitParticleBurst(fire);
 }
 
 FragmentStats fragmentStats(const Scene& scene) {
@@ -268,7 +399,7 @@ void updateFragments(Scene& scene, const float deltaTime) {
                 continue;
             fragment.life -= dt;
             if (fragment.life <= 0.0F) {
-                hide(scene, fragment);
+                hide(scene, fragment, fragment.body.position);
                 continue;
             }
             const bool wasResting = fragment.body.resting;
@@ -280,8 +411,11 @@ void updateFragments(Scene& scene, const float deltaTime) {
                 fragment.active = false;
                 continue;
             }
-            actor.setPosition(Vec3{fragment.body.position});
-            actor.setRotation(eulerDegrees(fragment.body.rotation));
+            const Vec3 euler = eulerDegrees(fragment.body.rotation);
+            actor.modifyTransform([&](Transform& transform) {
+                transform.position = Vec3{fragment.body.position};
+                transform.rotation = euler;
+            });
         }
     }
 }

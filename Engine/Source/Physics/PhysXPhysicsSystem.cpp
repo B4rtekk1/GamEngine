@@ -514,6 +514,34 @@ std::shared_ptr<const std::vector<std::uint8_t>> PhysicsSystem::cookConvexHull(c
     return std::make_shared<const std::vector<std::uint8_t>>(output.getData(), output.getData() + output.getSize());
 }
 
+std::shared_ptr<const std::vector<std::uint8_t>> PhysicsSystem::cookTriangleMesh(const Mesh& mesh) {
+    using namespace physx;
+    if (mesh.vertices.empty() || mesh.indices.size() < 3)
+        return nullptr;
+    const std::shared_ptr<PhysXContext> context = processPhysXContext();
+    PxTolerancesScale scale;
+    scale.length = 1.0F;
+    scale.speed = 9.81F; // NOLINT g=9.81
+    PxCookingParams parameters{scale};
+    // The caller guarantees a clean mesh: skip PhysX's validation pass.
+    parameters.meshPreprocessParams |= PxMeshPreprocessingFlag::eDISABLE_CLEAN_MESH;
+    std::vector<PxVec3> points;
+    points.reserve(mesh.vertices.size());
+    for (const Vertex& vertex : mesh.vertices)
+        points.emplace_back(vertex.position.x(), vertex.position.y(), vertex.position.z());
+    PxTriangleMeshDesc description;
+    description.points.count = static_cast<PxU32>(points.size());
+    description.points.stride = sizeof(PxVec3);
+    description.points.data = points.data();
+    description.triangles.count = static_cast<PxU32>(mesh.indices.size() / 3);
+    description.triangles.stride = sizeof(std::uint32_t) * 3;
+    description.triangles.data = mesh.indices.data();
+    PxDefaultMemoryOutputStream output;
+    if (!PxCookTriangleMesh(parameters, description, output))
+        return nullptr;
+    return std::make_shared<const std::vector<std::uint8_t>>(output.getData(), output.getData() + output.getSize());
+}
+
 struct PhysicsSystem::BroadPhaseCache final {
     mutable PhysicsDiagnostics diagnostics;
     struct ActorRecord final {
@@ -821,7 +849,19 @@ struct PhysicsSystem::BroadPhaseCache final {
         if (const auto existing = triangleMeshes.find(key); existing != triangleMeshes.end()) {
             return existing->second;
         }
-        physx::PxTriangleMesh* cooked = cookTriangleMesh(mesh, scale);
+        physx::PxTriangleMesh* cooked = nullptr;
+        const auto unit = [](const float value) { return std::abs(value - 1.0F) < 1.0e-4F; };
+        if (mesh.cookedTriangles && !mesh.cookedTriangles->empty() && unit(scale.x()) && unit(scale.y()) &&
+            unit(scale.z())) {
+            // Cooked on a worker: only the load happens here.
+            physx::PxDefaultMemoryInputData input{const_cast<physx::PxU8*>(mesh.cookedTriangles->data()),
+                                                  static_cast<physx::PxU32>(mesh.cookedTriangles->size())};
+            cooked = context->physics->createTriangleMesh(input);
+            if (cooked != nullptr)
+                ++diagnostics.precookedTriangleLoads;
+        }
+        if (cooked == nullptr)
+            cooked = cookTriangleMesh(mesh, scale);
         if (cooked != nullptr) {
             triangleMeshes.emplace(key, cooked);
             meshSources[key] = source;

@@ -115,6 +115,14 @@ struct RendererFrameData
     // Rain occlusion map placement (Weather/RainOcclusionCommon.slang): xy world
     // XZ of texel (0, 0), z texel size (m), w resolution; w = 0 disables it.
     float4 rainOcclusion;
+    // Decal grid (Common/Decals.slang): xy world XZ of cell (0, 0), z cell
+    // size (m), w cells per axis; w = 0 when no decal is in range.
+    float4 decalGrid;
+    // Thermal vision (Common/Thermal.slang): x 1 while active, y ambient air
+    // temperature, z clear-sky temperature (C), w solar heating (C).
+    float4 thermalParams;
+    // x emissive heating (C), y water temperature (C), z vegetation offset (C), w unused.
+    float4 thermalParams2;
 };
 
 struct MaterialData

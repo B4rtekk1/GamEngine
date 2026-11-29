@@ -25,6 +25,11 @@ struct ShadowPageWork
     uint virtualPage;
 };
 [[vk::binding(8, 0)]] StructuredBuffer<ShadowPageWork> shadowPageWork;
+// ShadowPass::SmallCasterTexels (2) of ShadowMap::VirtualResolution (8192), as
+// a clip-space extent (clip spans 2 per level). ShadowPass::preparePages applies
+// the same test to the casters' dirty bounds, so a caster skipped on a level
+// never has to refresh that level's pages when it moves.
+static const float SMALL_CASTER_CLIP_EXTENT = 2.0 * 2.0 / 8192.0;
 // Shadow-only output.  A page owns one fixed-capacity slice; commands point
 // directly into that slice with firstInstance, so VS needs no ID indirection.
 struct ShadowInstanceTransform { float4 row0; float4 row1; float4 row2; };
@@ -402,6 +407,25 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                 for (uint i = 0; i < 8; ++i)
                     clipPositions[i] = mul(worldCorners[i], level.viewProjection);
                 levelVisible = !outsideFrustum(clipPositions);
+            }
+            // A single caster (its own batch) smaller than a couple of texels
+            // of this level adds nothing visible to its pages: skip it. The
+            // test uses the unpadded box, which the CPU's dirty box encloses.
+            if (levelVisible && objectData.instanceCount == 1)
+            {
+                float2 lowest = float2(1.0e30, 1.0e30);
+                float2 highest = float2(-1.0e30, -1.0e30);
+                for (uint i = 0; i < 8; ++i)
+                {
+                    const float4 world = mul(float4(lerp(objectData.localAabbMin.xyz, objectData.localAabbMax.xyz,
+                                                         UNIT_AABB_CORNERS[i]), 1.0), objectData.model);
+                    const float4 clip = mul(world, level.viewProjection);
+                    const float2 xy = clip.xy / clip.w;
+                    lowest = min(lowest, xy);
+                    highest = max(highest, xy);
+                }
+                const float2 size = highest - lowest;
+                levelVisible = max(size.x, size.y) >= SMALL_CASTER_CLIP_EXTENT;
             }
             appendCandidate(levelVisible, objectIndex, level.clipLevel);
         }

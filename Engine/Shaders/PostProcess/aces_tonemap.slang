@@ -79,6 +79,19 @@ struct TonemapSettings
     // where the weapon's axis meets the screen.
     float scopeCentreX;
     float scopeCentreY;
+    // Imaging sensor that replaces the display transform. sensorMode: 0 off;
+    // 1..4 thermal vision (Common/Thermal.slang encodes the source) with the
+    // white hot, black hot, ironbow or green hot palette; 5 / 6 night vision
+    // (image intensifier) with a green or white phosphor.
+    // Thermal: param0/param1 the displayed range (C), param2 detail enhancement.
+    // Night vision: param0 gain (EV), param1 halo strength, param2 tube mask.
+    float sensorMode;
+    float sensorParam0;
+    float sensorParam1;
+    float sensorNoise;
+    float sensorParam2;
+    // Frame counter that animates the sensor noise.
+    float sensorTime;
 };
 
 [[vk::push_constant]]
@@ -351,6 +364,111 @@ float3 grade(float3 color)
     return max(lerp(float3(grey), color, settings.saturation), 0.0);
 }
 
+// Must match ThermalEncodeOffset in Common/Thermal.slang.
+static const float ThermalEncodeOffset = 50.0;
+
+float thermalHash(float2 p)
+{
+    p = frac(p * float2(443.897, 441.423));
+    p += dot(p, p.yx + 19.19);
+    return frac((p.x + p.y) * p.x);
+}
+
+// Display-encoded (sRGB) colour of a normalised temperature.
+float3 thermalPalette(float t, float palette)
+{
+    t = saturate(t);
+    if (palette < 1.5)
+        return t.xxx;
+    if (palette < 2.5)
+        return (1.0 - t).xxx;
+    if (palette < 3.5)
+    {
+        // Ironbow: black, deep blue, magenta, orange, yellow, white.
+        const float3 c0 = float3(0.0, 0.0, 0.0);
+        const float3 c1 = float3(0.13, 0.0, 0.45);
+        const float3 c2 = float3(0.65, 0.0, 0.6);
+        const float3 c3 = float3(0.95, 0.35, 0.05);
+        const float3 c4 = float3(1.0, 0.85, 0.1);
+        const float3 c5 = float3(1.0, 1.0, 0.95);
+        const float x = t * 5.0;
+        if (x < 1.0) return lerp(c0, c1, x);
+        if (x < 2.0) return lerp(c1, c2, x - 1.0);
+        if (x < 3.0) return lerp(c2, c3, x - 2.0);
+        if (x < 4.0) return lerp(c3, c4, x - 3.0);
+        return lerp(c4, c5, x - 4.0);
+    }
+    // Green phosphor that saturates to white at the hot end.
+    return lerp(float3(0.0, 0.03, 0.0), float3(0.35, 1.0, 0.3), t) + smoothstep(0.85, 1.0, t) * float3(0.5, 0.0, 0.5);
+}
+
+// Display-encoded (sRGB) sensor image -> the target: vignette, sight
+// overlay and the output encoding, as the normal display path does.
+float4 finishSensorImage(float3 display, float2 screenUv, float2 resolution, bool inLens, float2 fromLensCentre,
+                         float lensDistance, float noise)
+{
+    const bool encodedOutput = settings.applyGamma > 0.5 && settings.tonemapper < 0.5;
+    float3 color = encodedOutput ? display : pow(max(display, 0.0), 2.2);
+    if (settings.vignette > 0.0 && !inLens)
+    {
+        const float2 fromCentre = (screenUv - 0.5) * float2(resolution.x / resolution.y, 1.0);
+        const float falloff = saturate(1.0 - dot(fromCentre, fromCentre) * settings.vignette);
+        color *= encodedOutput ? pow(falloff, 2.0 / 2.2) : falloff * falloff;
+    }
+    if (settings.scopeMagnification > 0.0)
+        color = applyScope(color, fromLensCentre, lensDistance, 1.0 / resolution.y);
+    if (settings.applyGamma > 0.5 && !encodedOutput)
+        color = pow(color, float3(1.0 / 2.2));
+    return float4(saturate(color + (noise - 0.5) / 255.0), 1.0);
+}
+
+// Gen-3 image intensifier: amplified scene luminance through a saturating
+// tube, photon scintillation that grows as the scene gets darker, halos
+// around bright lights and a phosphor colour. `scene` is linear HDR.
+float3 nightVisionImage(float3 scene, float3 bloom, float exposure, float2 pixel, float2 screenUv, float2 resolution)
+{
+    const float gain = exp2(settings.sensorParam0);
+    const float3 amplified = (scene + bloom * (settings.bloom + settings.sensorParam1)) * exposure * gain;
+    // Tubes respond to near infrared too: weight red up, as foliage and
+    // skin reflect it strongly.
+    const float photons = dot(amplified, float3(0.45, 0.45, 0.10));
+    float signal = 1.0 - exp(-photons * 1.4);
+    // Scintillation: shot noise is relatively strongest in the dark.
+    const float grain = thermalHash(pixel + settings.sensorTime * float2(31.0, 17.0)) - 0.5;
+    const float sparkle = step(0.9985, thermalHash(pixel * 1.37 + settings.sensorTime * float2(7.0, 43.0)));
+    signal += settings.sensorNoise * (grain * (0.05 + 0.25 * (1.0 - signal)) + sparkle * 0.35);
+    signal = saturate(signal);
+    // Phosphor: P43 green or P45 white, both with a dark floor that is never black.
+    const float3 phosphor = settings.sensorMode < 5.5 ? float3(0.42, 1.0, 0.32) : float3(0.86, 0.94, 1.0);
+    float3 display = lerp(phosphor * 0.035, phosphor, pow(signal, 0.8)) + smoothstep(0.92, 1.0, signal) * 0.25;
+    // The round field of view of a monocular tube, with its soft rim.
+    if (settings.sensorParam2 > 0.0)
+    {
+        const float2 fromCentre = (screenUv - 0.5) * float2(resolution.x / resolution.y, 1.0);
+        const float radius = length(fromCentre);
+        const float tube = 1.0 - smoothstep(0.44, 0.47, radius);
+        const float edge = lerp(1.0, smoothstep(0.47, 0.25, radius) * 0.35 + 0.65, settings.sensorParam2);
+        display *= lerp(1.0, tube * edge, settings.sensorParam2);
+    }
+    return display;
+}
+
+// Temperature (C) the imager reads at `uv`, with digital detail enhancement:
+// the local contrast against a small blur is amplified, which also draws
+// the faint halo real uncooled sensors show around hot objects.
+float thermalSample(float2 uv, float2 texel, bool enhance)
+{
+    const float centre = hdrImage.SampleLevel(uv, 0.0).g - ThermalEncodeOffset;
+    if (!enhance || settings.sensorParam2 <= 0.0)
+        return centre;
+    float blur = 0.0;
+    [unroll] for (int y = -1; y <= 1; ++y)
+        [unroll] for (int x = -1; x <= 1; ++x)
+            blur += hdrImage.SampleLevel(uv + float2(x, y) * texel * 2.0, 0.0).g;
+    blur = blur / 9.0 - ThermalEncodeOffset;
+    return centre + (centre - blur) * settings.sensorParam2;
+}
+
 [shader("fragment")]
 TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
 {
@@ -378,9 +496,11 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     const float2 uv = lensPicture ? input.uv : cropUv;
     const int2 pixel = int2(uv * resolution);
 
+    const bool thermal = settings.sensorMode > 0.5 && settings.sensorMode < 4.5;
+    const bool nightVision = settings.sensorMode > 4.5;
     float2 motionUv = 0.0;
     float motionPixels = 0.0;
-    if (settings.sharpness > 0.0 || settings.motionBlur > 0.0)
+    if (!thermal && !nightVision && (settings.sharpness > 0.0 || settings.motionBlur > 0.0))
     {
         uint velocityWidth, velocityHeight;
         velocityImage.GetDimensions(velocityWidth, velocityHeight);
@@ -391,7 +511,23 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     float3 scene;
     // Motion below two pixels is mostly TAA jitter and is left sharp.
     const float blurPixels = motionPixels * settings.motionBlur;
-    if (!inLens && settings.motionBlur > 0.0 && blurPixels > 2.0)
+    if (thermal)
+    {
+        // Imager output: temperatures mapped to the palette; no exposure,
+        // bloom, grading or lens blur. The sight's own image is a thermal
+        // view too (its frame data carries the same mode).
+        const float celsius = lensPicture ? sampleScopePicture(fromLensCentre / settings.scopeRadius).g - ThermalEncodeOffset
+                                          : thermalSample(uv, texel, true);
+        float level = (celsius - settings.sensorParam0) / max(settings.sensorParam1 - settings.sensorParam0, 0.5);
+        // Uncooled microbolometer noise: temporal grain and fixed column bands.
+        const float grain = thermalHash(input.position.xy + settings.sensorTime * float2(17.0, 59.0)) - 0.5;
+        const float column = thermalHash(float2(floor(input.position.x), 7.0)) - 0.5;
+        level += (grain * 0.06 + column * 0.015) * settings.sensorNoise;
+        output.color = finishSensorImage(thermalPalette(level, settings.sensorMode), input.uv, resolution, inLens,
+                                         fromLensCentre, lensDistance, noise);
+        return output;
+    }
+    else if (!inLens && settings.motionBlur > 0.0 && blurPixels > 2.0)
     {
         // Cap the streak so a camera cut cannot smear the whole frame.
         const float maxStreakPixels = 48.0;
@@ -417,6 +553,14 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     float exposure = exp2(settings.exposure);
     if (settings.autoExposure > 0.5)
         exposure *= MiddleGrey / max(exposureImage.Load(int3(0, 0, 0)).r, 1.0e-6);
+    if (nightVision)
+    {
+        output.color = finishSensorImage(
+            nightVisionImage(scene, bloomImage.SampleLevel(cropUv, 0.0).rgb, exposure, input.position.xy, input.uv,
+                             resolution),
+            input.uv, resolution, inLens, fromLensCentre, lensDistance, noise);
+        return output;
+    }
     float3 color = (scene + bloomImage.SampleLevel(cropUv, 0.0).rgb * settings.bloom) * exposure;
     color = grade(color);
     const bool manualGamma = settings.applyGamma > 0.5;

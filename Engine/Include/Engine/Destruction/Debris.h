@@ -48,6 +48,23 @@ struct FragmentBurst final {
 /** Throws a burst of fragments; the oldest live fragments of that shape are reused when the pool is full. */
 void emitFragments(Scene& scene, const FragmentBurst& burst);
 
+// --- Dust ---------------------------------------------------------------------
+// Soft, billowing particle puffs (Scene::emitParticleBurst: the renderer's
+// GPU dust system). Their colour follows the material that was hit.
+
+/** How much dust a material gives off (concrete and brick: 1, wood: 0.5, glass and metal: little). */
+[[nodiscard]] float dustAmount(DebrisShape shape) noexcept;
+
+/** Dust kicked out of a bullet impact, leaving the surface along `normal`. `strength` scales the puff. */
+void emitImpactDust(Scene& scene, const Vec3& point, const Vec3& normal, const Vec3& shot, const Color& surface,
+                    float strength = 1.0F);
+
+/** Dust shaken loose where a piece breaks out of a structure (`size`: its edge, metres). */
+void emitBreakDust(Scene& scene, const Vec3& centre, float size, const Color& surface, float strength = 1.0F);
+
+/** The cloud of a blast: a rising core and a skirt rolling out along the ground. */
+void emitBlastDust(Scene& scene, const Vec3& centre, float radius);
+
 struct FragmentStats final {
     int active{};
     int pooled{};

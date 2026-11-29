@@ -18,6 +18,8 @@ struct Particle {
     Color color;
     // initial size, final size, total lifetime, authored opacity
     Vec4 spawnData;
+    // flipbook: first frame, last frame (played over the life), unused, unused
+    Vec4 flipbookRange;
 };
 
 struct ParticleFrameData {
@@ -33,7 +35,18 @@ struct ParticleFrameData {
     float _pad3 = 0.0F;
     float deltaTime = 0.0F;
     float _pad4[3]{};
+    /** xyz: unit vector towards the sun, w: its intensity (0: no sun). */
+    Vec4 toSunIntensity{0.0F, 1.0F, 0.0F, 0.0F};
+    Vec4 sunColor{1.0F, 1.0F, 1.0F, 1.0F};
+    /** rgb: ambient light on the particles, w: time in seconds (noise drift). */
+    Vec4 ambientTime{0.2F, 0.2F, 0.2F, 0.0F};
+    Vec4 cameraForward{0.0F, 0.0F, -1.0F, 0.0F};
+    /** Flipbook atlas: columns, rows, first frame, last frame. Set by the ParticleSystem that draws. */
+    Vec4 flipbookGrid{5.0F, 5.0F, 0.0F, 24.0F};
+    /** brightness, emission, ambient influence, 1 when a texture is bound (0: a soft puff). */
+    Vec4 flipbookStyle{1.0F, 4.0F, 0.35F, 0.0F};
 };
+static_assert(sizeof(ParticleFrameData) <= 512, "ParticleSystem gives each view 512 bytes of its arena");
 
 /** World-space axis-aligned obstacle used by the smoke simulation. */
 struct ParticleCollider {
@@ -50,13 +63,16 @@ struct alignas(16) ParticleSimulationData {
     uint32_t maxParticles = 0;
     uint32_t spawnSeed = 0;
     uint32_t colliderCount = 0;
-    float padding[2]{};
+    /** Spawn ball radius (0: the emitter's disc around its position). */
+    float spawnRadius = 0.0F;
+    /** Flipbook frames the spawned particles play: first | last << 16. */
+    uint32_t flipbookFrames = 0;
     float emitterPositionMinLife[4]{};
     float minVelocityMinSize[4]{};
     float maxVelocity[4]{};
     float color[4]{};
     float maxLifeMaxSize[4]{};
-    float smokeDynamics[4]{}; // buoyancy, drag, turbulence, collision radius
+    float smokeDynamics[4]{}; // buoyancy, drag, turbulence, collision radius (of the cloud dynamics)
 };
 
 static_assert(sizeof(ParticleSimulationData) == 128);
@@ -75,16 +91,36 @@ class ParticleSystem {
 
     void setEmitter(const ParticleEmitter& emitter) {
         emitter_ = emitter;
+        dynamics_.flipbook = dustFlipbook(); // plain emitters draw the smoke part of the atlas
     }
 
-    void setEmitter(const SmokeEmitter& emitter) {
+    void setEmitter(const FlipbookEmitter& emitter) {
         emitter_ = static_cast<ParticleEmitter>(emitter);
-        smoke_ = emitter;
+        dynamics_ = emitter;
     }
+
+    /** The flipbook this system draws (what the next frames play). */
+    [[nodiscard]] const FlipbookSettings& flipbook() const noexcept {
+        return dynamics_.flipbook;
+    }
+
+    /**
+     * Binds the atlas that the billboards sample (a 1x1 white texture while the
+     * flipbook has none). Rewrites every descriptor set: call it when no frame
+     * in flight uses this system (after creation, or after a device wait).
+     */
+    void setFlipbookTexture(VkImageView view, VkSampler sampler, bool hasTexture);
 
     void setColliders(const std::vector<ParticleCollider>& colliders) {
         colliders_ = colliders;
     }
+
+    /** One-off bursts spawned by the next update() (at most MaxBurstsPerFrame; extra ones are dropped). */
+    void queueBurst(const ParticleBurst& burst) {
+        if (pendingBursts_.size() < MaxBurstsPerFrame && burst.count != 0)
+            pendingBursts_.push_back(burst);
+    }
+    static constexpr uint32_t MaxBurstsPerFrame = 64;
 
     /** Records the GPU simulation and makes its writes visible to rendering. */
     void recordCompute(VkCommandBuffer commandBuffer, VkPipeline pipeline, VkPipelineLayout pipelineLayout,
@@ -140,8 +176,13 @@ class ParticleSystem {
     std::array<std::array<VkDescriptorSet, FramesInFlight>, RenderTargets> descriptorSets_{};
     uint32_t maxParticles_ = 0;
     ParticleEmitter emitter_{};
-    SmokeEmitter smoke_;
+    /** Dynamics (buoyancy, drag, turbulence, collisions) and the flipbook of the emitter. */
+    FlipbookEmitter dynamics_;
+    bool flipbookBound_ = false;
     ParticleSimulationData simulation_{};
+    std::vector<ParticleBurst> pendingBursts_;
+    /** Spawn-only dispatches recorded before the simulation (one per burst). */
+    std::vector<ParticleSimulationData> burstSpawns_;
     std::array<std::array<void*, FramesInFlight>, RenderTargets> frameMapped_{};
     std::array<VkBuffer, FramesInFlight> smallArenaBuffers_{};
     std::array<VmaAllocation, FramesInFlight> smallArenaAllocations_{};

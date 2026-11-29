@@ -15,6 +15,7 @@ import Common.VertexFrame;
 import Common.ReflectionFallback;
 import Common.ReflectionProbes;
 import Common.SceneData;
+import Common.Thermal;
 import Common.ShadowSampling;
 import Common.Displacement;
 import Common.HiZTrace;
@@ -644,6 +645,23 @@ GlassFragmentOutput fragmentMain(GlassFragmentInput input)
         emissive *= materialTextures[NonUniformResourceIndex(material.extensionTextureIndices.x)]
                         .Sample(materialTextureUv(material, 7, input.texCoord, input.texCoord1)).rgb;
     color += emissive;
+    if (thermalActive(frame))
+    {
+        // Window glass is opaque to long-wave IR: it shows its own (air)
+        // temperature and mirrors the cold sky, never what lies behind it.
+        ThermalSurface thermal;
+        thermal.albedo = 0.5;
+        thermal.metallic = 0.0;
+        thermal.roughness = 0.0;
+        thermal.normal = normal;
+        thermal.viewDirection = normalize(frame.cameraPosition.xyz - input.worldPosition);
+        thermal.sunExposure = 0.0;
+        thermal.emission = emissive;
+        thermal.wetness = 0.0;
+        thermal.offset = 0.0;
+        thermal.signature = 0.0;
+        color = thermalEncode(thermalSurfaceTemperature(frame, thermal));
+    }
     if (coverage < 1.0)
         color = lerp(sceneColor.SampleLevel(pixelUv, 0.0).rgb, color, coverage);
 

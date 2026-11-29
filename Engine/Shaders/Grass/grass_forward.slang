@@ -3,6 +3,7 @@
 import Common.SceneData;
 import Common.VertexFrame;
 import Common.ShadowSampling;
+import Common.Thermal;
 import Grass.GrassPackedData;
 import Grass.GrassDeformation;
 
@@ -122,6 +123,22 @@ GrassFragmentOutput fragmentMain(FragmentInput input)
     output.color = frame.shadowDebugView != SHADOW_DEBUG_OFF
         ? float4(shadowDebugColor(frame.shadowDebugView, shadowDebug), 1.0)
         : float4(albedo.rgb * (0.20 + diffuse * frame.lightDirectionIntensity.w * visibility * frame.lightColor.rgb), 1.0);
+    if (thermalActive(frame))
+    {
+        // Transpiring blades sit a little below the air temperature.
+        ThermalSurface thermal;
+        thermal.albedo = albedo.rgb;
+        thermal.metallic = 0.0;
+        thermal.roughness = 1.0;
+        thermal.normal = normal;
+        thermal.viewDirection = normalize(frame.cameraPosition.xyz - input.worldPosition);
+        thermal.sunExposure = saturate(dot(normal, lightDirection)) * visibility * 0.35;
+        thermal.emission = 0.0;
+        thermal.wetness = saturate(frame.wetnessParams.x);
+        thermal.offset = frame.thermalParams2.z;
+        thermal.signature = 0.0;
+        output.color = float4(thermalEncode(thermalSurfaceTemperature(frame, thermal)), 1.0);
+    }
 #if FORWARD_OUTPUT_VELOCITY
     output.velocity = (input.currentNdc - input.previousClip.xy / input.previousClip.w) * 0.5;
 #endif

@@ -100,6 +100,8 @@ struct Chunk final {
     bool transient{};
     /** A sub-fracture of this chunk is being computed. */
     bool splitting{};
+    /** Out of the solver, waiting in StructureState::pendingBreaks to drop. */
+    bool pendingBreak{};
 };
 
 void releaseGeometry(Chunk& chunk) {
@@ -234,6 +236,9 @@ struct StructureState final {
     int maxParticles{1024};
     int fallingStartsThisFrame{};
     int groundProbesThisFrame{};
+    /** Round-robin cursor of the check for chunk objects other code destroyed. */
+    std::size_t livenessStructure{};
+    std::size_t livenessChunk{};
     int fallingStartsOutsideUpdate{};
     bool updating{};
     std::mt19937 random{0xdec0deU};
@@ -275,8 +280,19 @@ glm::quat cachedRotation(const Registry& registry, const Entity entity) {
  * world-space setters update the whole scene's transforms on every call.
  */
 void placeRoot(const Actor& actor, const glm::vec3& position, const glm::quat& rotation) {
-    actor.setPosition(Vec3{position});
-    actor.setRotation(eulerDegrees(rotation));
+    if (actor.hasRigidbody()) {
+        // A dynamic body takes its pose through PhysX commands.
+        actor.setPosition(Vec3{position});
+        actor.setRotation(eulerDegrees(rotation));
+        return;
+    }
+    // One transform edit instead of two (each is a change-log entry and a
+    // renderer transform update): particle debris moves a thousand pieces a frame.
+    const Vec3 euler = eulerDegrees(rotation);
+    actor.modifyTransform([&](Transform& transform) {
+        transform.position = Vec3{position};
+        transform.rotation = euler;
+    });
 }
 
 /** Pose of a parentless object straight from its local transform (no scene-wide transform update). */
@@ -496,11 +512,19 @@ void hideInMerged(Scene& scene, Structure& structure, const Chunk& chunk) {
     Mesh& mesh = *structure.mergedMesh;
     if (chunk.firstVertex + chunk.vertexCount > mesh.vertices.size())
         return;
+    // Where its triangles were: the collapsed range no longer covers them,
+    // and the shadow cache must forget them there.
+    glm::vec3 low{std::numeric_limits<float>::max()};
+    glm::vec3 high{std::numeric_limits<float>::lowest()};
+    for (std::uint32_t v = chunk.firstVertex; v < chunk.firstVertex + chunk.vertexCount; ++v) {
+        low = glm::min(low, mesh.vertices[v].position.native());
+        high = glm::max(high, mesh.vertices[v].position.native());
+    }
     const Vertex pad = mesh.vertices[chunk.firstVertex];
     std::fill_n(mesh.vertices.begin() + chunk.firstVertex, chunk.vertexCount, pad);
     mesh.markGeometryChanged();
     if (const Entity entity = scene.findEntity(structure.merged); entity != NullEntity)
-        scene.requestMeshGeometryUpload(entity, chunk.firstVertex, chunk.vertexCount);
+        scene.requestMeshGeometryUpload(entity, chunk.firstVertex, chunk.vertexCount, AABB{Vec3{low}, Vec3{high}});
 }
 
 /** A chunk leaving its place is drawn on its own from now on. */
@@ -657,6 +681,9 @@ void breakOff(Scene& scene, StructureState& state, const std::size_t s, const st
     if (chunk.state != ChunkState::InPlace)
         return;
     structure.graph.remove(static_cast<std::uint32_t>(c));
+    // Dust shaken out of the joint it leaves (a collapse crumbles in a haze).
+    emitBreakDust(scene, Vec3{chunk.home}, std::cbrt(std::max(chunk.volume, 0.0F)), structure.surface.pbr.baseColor,
+                  dustAmount(structure.model.debrisShape));
     // Debris starts with fresh health: it takes more to shatter it.
     chunk.health = chunk.maxHealth;
     startFalling(scene, state, s, c, kick);
@@ -674,6 +701,7 @@ int collapseStructure(StructureState& state, const std::size_t s) {
         // Out of the solver now; the body drops a moment later, so a
         // collapse crumbles instead of moving as one block.
         structure.graph.remove(c);
+        structure.chunks[c].pendingBreak = true;
         state.pendingBreaks.push_back(
             {.structure = s,
              .chunk = c,
@@ -683,9 +711,9 @@ int collapseStructure(StructureState& state, const std::size_t s) {
     return static_cast<int>(falling.size());
 }
 
+/** Waiting to drop after a collapse (O(1): a flag, not a scan of pendingBreaks). */
 bool scheduled(const StructureState& state, const std::size_t s, const std::size_t c) {
-    return std::ranges::any_of(state.pendingBreaks,
-                               [&](const PendingBreak& pending) { return pending.structure == s && pending.chunk == c; });
+    return state.structures[s].chunks[c].pendingBreak;
 }
 
 void finishGraph(Structure& structure, std::vector<StructuralChunk> nodes, std::vector<StructuralBond> bonds,
@@ -1677,6 +1705,51 @@ int finishFractures(Scene& scene, StructureState& state, const bool wait) {
     return broken;
 }
 
+/**
+ * Chunk objects destroyed by other code (scripts, the editor) leave their
+ * structure. A few hundred live chunks are checked per frame, round robin:
+ * a lookup for every chunk of every structure each frame is wasted work in a
+ * city of destructibles, and a destroyed actor is harmless for a moment
+ * (everything that touches a chunk's actor checks that it still exists).
+ */
+void detectRemovedChunks(Scene& scene, StructureState& state) {
+    GE_PROFILE_SCOPE("Destruction Liveness");
+    constexpr int MaxLivenessChecksPerFrame = 512;
+    std::size_t total = 0;
+    for (const Structure& structure : state.structures)
+        total += structure.chunks.size();
+    int budget = MaxLivenessChecksPerFrame;
+    for (std::size_t visited = 0; visited < total && budget > 0;) {
+        if (state.livenessStructure >= state.structures.size()) {
+            state.livenessStructure = 0;
+            state.livenessChunk = 0;
+        }
+        Structure& structure = state.structures[state.livenessStructure];
+        if (state.livenessChunk >= structure.chunks.size()) {
+            ++state.livenessStructure;
+            state.livenessChunk = 0;
+            continue;
+        }
+        const std::size_t c = state.livenessChunk++;
+        ++visited;
+        Chunk& chunk = structure.chunks[c];
+        if (chunk.state == ChunkState::Gone)
+            continue;
+        --budget;
+        if (scene.find(chunk.actor) != nullptr)
+            continue;
+        if (chunk.state == ChunkState::InPlace)
+            structure.graph.remove(static_cast<std::uint32_t>(c));
+        if (!chunk.rendered)
+            hideInMerged(scene, structure, chunk);
+        state.chunkOfActor.erase(chunk.actor);
+        chunk.state = ChunkState::Gone;
+        releaseGeometry(chunk);
+        chunk.actor = NullObjectId;
+        state.dirty = true;
+    }
+}
+
 } // namespace
 
 namespace Detail {
@@ -1710,23 +1783,7 @@ void updateStructures(Scene& scene, const float deltaTime) {
         return;
     }
     static_cast<void>(finishFractures(scene, state, false));
-    // Objects destroyed by other code.
-    for (Structure& structure : state.structures) {
-        for (std::size_t c = 0; c < structure.chunks.size(); ++c) {
-            Chunk& chunk = structure.chunks[c];
-            if (chunk.state == ChunkState::Gone || scene.find(chunk.actor) != nullptr)
-                continue;
-            if (chunk.state == ChunkState::InPlace)
-                structure.graph.remove(static_cast<std::uint32_t>(c));
-            if (!chunk.rendered)
-                hideInMerged(scene, structure, chunk);
-            state.chunkOfActor.erase(chunk.actor);
-            chunk.state = ChunkState::Gone;
-            releaseGeometry(chunk);
-            chunk.actor = NullObjectId;
-            state.dirty = true;
-        }
-    }
+    detectRemovedChunks(scene, state);
     std::vector<PendingBreak> waiting;
     for (PendingBreak& pending : state.pendingBreaks) {
         pending.delay -= dt;
@@ -1736,6 +1793,7 @@ void updateStructures(Scene& scene, const float deltaTime) {
         }
         Structure& structure = state.structures[pending.structure];
         Chunk& chunk = structure.chunks[pending.chunk];
+        chunk.pendingBreak = false;
         if (chunk.state != ChunkState::InPlace)
             continue;
         // Already out of the graph: breakOff only changes the body.
@@ -1770,6 +1828,14 @@ int blastStructure(Scene& scene, StructureState& state, const std::size_t s, con
                    const ExplosionSettings& settings, bool& hit) {
     const float radius = std::max(settings.radius, 0.01F);
     int broken = 0;
+    // Particle-simulated pieces of this structure by chunk, found once
+    // (a scan of every falling piece per chunk is quadratic in a big blast).
+    std::vector<std::uint32_t> particleOf(state.structures[s].chunks.size(), std::numeric_limits<std::uint32_t>::max());
+    for (std::size_t f = 0; f < state.falling.size(); ++f) {
+        const Falling& falling = state.falling[f];
+        if (falling.structure == s && falling.particle && falling.chunk < particleOf.size())
+            particleOf[falling.chunk] = static_cast<std::uint32_t>(f);
+    }
     for (std::size_t c = 0; c < state.structures[s].chunks.size(); ++c) {
         Chunk& chunk = state.structures[s].chunks[c];
         if (chunk.state == ChunkState::Gone)
@@ -1809,13 +1875,15 @@ int blastStructure(Scene& scene, StructureState& state, const std::size_t s, con
             state.dirty = true;
         } else {
             bool particle = false;
-            for (Falling& falling : state.falling)
-                if (falling.structure == s && falling.chunk == c && falling.particle) {
-                    falling.body.velocity += launch;
-                    falling.body.resting = false;
-                    falling.body.still = 0.0F;
-                    particle = true;
-                }
+            // Pieces split off during this blast are not in the table (none is a particle yet).
+            if (const std::uint32_t f = c < particleOf.size() ? particleOf[c] : std::numeric_limits<std::uint32_t>::max();
+                f < state.falling.size()) {
+                Falling& falling = state.falling[f];
+                falling.body.velocity += launch;
+                falling.body.resting = false;
+                falling.body.still = 0.0F;
+                particle = true;
+            }
             if (!particle)
                 if (Actor actor = scene.findActor(chunk.actor); actor.valid() && actor.hasRigidbody())
                     actor.setVelocity(Vec3{actor.velocity().native() + launch});
@@ -1913,6 +1981,7 @@ DamageResult explosionDamage(Scene& scene, const DamageEvent& event) {
     Registry& registry = SceneAccess::registry(scene);
     StructureState* state = findState(scene);
     scene.updateTransforms(); // once; the loops below read the cache
+    emitBlastDust(scene, Vec3{centre}, radius);
     if (state != nullptr) {
         bool fractureStarted = false;
         for (std::size_t s = 0; s < state->structures.size(); ++s) {

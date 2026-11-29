@@ -18,13 +18,16 @@
 #include "Engine/Core/Camera.h"
 #include "Engine/Core/Transform.h"
 #include "Engine/ECS/Components/CameraComponent.h"
+#include "Engine/ECS/Components/AIComponents.h"
 #include "Engine/ECS/Components/CharacterControllerComponent.h"
+#include "Engine/ECS/Components/DecalComponent.h"
 #include "Engine/ECS/Components/DestructibleComponent.h"
+#include "Engine/ECS/Components/ThermalSignatureComponent.h"
 #include "Engine/ECS/Components/ColliderComponent.h"
 #include "Engine/ECS/Components/ProceduralCloudComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
 #include "Engine/ECS/Components/ScriptComponent.h"
-#include "Engine/ECS/Components/SmokeEmitterComponent.h"
+#include "Engine/ECS/Components/FlipbookEmitterComponent.h"
 #include "Engine/ECS/Components/TerrainGrassComponent.h"
 #include "Engine/ECS/Components/WaterBodyComponent.h"
 #include "Engine/ECS/Components/WindComponent.h"
@@ -749,17 +752,305 @@ bool ComponentsPanel::draw(Engine::ScenePreset& scene, Engine::Assets::Content& 
             }
         }
     }
-    if (scene.editor().valid(selected) && scene.editor().has<Engine::SmokeEmitterComponent>(selected)) {
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::DecalComponent>(selected)) {
         bool remove = false;
-        const bool open = drawRemovableComponentHeader("Smoke Emitter", "smoke-emitter", remove);
+        const bool open = drawRemovableComponentHeader("Decal", "decal", remove);
         if (remove) {
-            scene.editor().remove<Engine::SmokeEmitterComponent>(selected);
+            scene.editor().remove<Engine::DecalComponent>(selected);
+        } else if (open) {
+            auto decal = scene.editor().read<Engine::DecalComponent>(selected);
+            bool changed = ImGui::Checkbox("Enabled##decal", &decal.enabled);
+            constexpr std::array<const char*, 6> shapes{"Texture", "Bullet hole", "Scorch", "Blood", "Dirt", "Crack"};
+            int shape = static_cast<int>(decal.shape);
+            if (ImGui::Combo("Shape##decal", &shape, shapes.data(), static_cast<int>(shapes.size()))) {
+                decal.shape = static_cast<Engine::DecalShape>(shape);
+                changed = true;
+            }
+            const auto pathField = [&](const char* label, const char* hint, std::string& value) {
+                char buffer[512]{};
+                std::snprintf(buffer, sizeof(buffer), "%s", value.c_str());
+                if (ImGui::InputTextWithHint(label, hint, buffer, sizeof(buffer), ImGuiInputTextFlags_EnterReturnsTrue)) {
+                    value = std::filesystem::path{buffer}.lexically_normal().generic_string();
+                    changed = true;
+                }
+            };
+            if (decal.shape == Engine::DecalShape::Texture) {
+                pathField("Albedo##decal", "Decals/poster.png", decal.albedoTexture);
+                pathField("Normal map##decal", "Decals/poster_n.png", decal.normalTexture);
+                ImGui::TextDisabled("Paths relative to Assets. Press Enter to apply.");
+            }
+            float color[3] = {decal.color.x(), decal.color.y(), decal.color.z()};
+            if (ImGui::ColorEdit3("Tint##decal", color)) {
+                decal.color = Engine::Vec3{color[0], color[1], color[2]};
+                changed = true;
+            }
+            changed |= ImGui::SliderFloat("Opacity##decal", &decal.opacity, 0.0F, 1.0F);
+            changed |= ImGui::SliderFloat("Roughness##decal", &decal.roughness, 0.045F, 1.0F);
+            changed |= ImGui::SliderFloat("Metallic##decal", &decal.metallic, 0.0F, 1.0F);
+            changed |= ImGui::SliderFloat("Relief##decal", &decal.normalStrength, 0.0F, 3.0F);
+            float emissive[3] = {decal.emissiveColor.x(), decal.emissiveColor.y(), decal.emissiveColor.z()};
+            if (ImGui::ColorEdit3("Emission##decal", emissive)) {
+                decal.emissiveColor = Engine::Vec3{emissive[0], emissive[1], emissive[2]};
+                changed = true;
+            }
+            changed |= ImGui::DragFloat("Emission intensity##decal", &decal.emissiveIntensity, 0.05F, 0.0F, 100.0F);
+            changed |= ImGui::SliderFloat("Angle fade##decal", &decal.angleFade, -1.0F, 0.95F);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Cosine to the decal's +Y below which surfaces are not painted.");
+            changed |= ImGui::SliderFloat("Edge fade##decal", &decal.edgeFade, 0.0F, 1.0F);
+            changed |= ImGui::DragInt("Sort order##decal", &decal.sortOrder, 0.1F, -100, 100);
+            int seed = static_cast<int>(decal.seed);
+            if (ImGui::DragInt("Variation seed##decal", &seed, 1.0F, 0, 65520)) {
+                decal.seed = static_cast<std::uint32_t>(std::max(seed, 0));
+                changed = true;
+            }
+            const auto channel = [&](const char* label, const Engine::DecalChannel bit) {
+                bool value = (decal.channels & bit) != 0U;
+                if (ImGui::Checkbox(label, &value)) {
+                    decal.channels = static_cast<std::uint8_t>(value ? decal.channels | bit : decal.channels & ~bit);
+                    changed = true;
+                }
+            };
+            channel("Albedo##decal-channel", Engine::DecalChannelAlbedo);
+            ImGui::SameLine();
+            channel("Normal##decal-channel", Engine::DecalChannelNormal);
+            ImGui::SameLine();
+            channel("Rough/Metal##decal-channel", Engine::DecalChannelRoughnessMetallic);
+            ImGui::SameLine();
+            channel("Emission##decal-channel", Engine::DecalChannelEmissive);
+            ImGui::TextDisabled("The entity's scale is the box size; the decal faces local +Y.");
+            if (changed)
+                scene.editor().patch<Engine::DecalComponent>(selected, [&](auto& component) { component = decal; });
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::AIAgentComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("AI Agent", "ai-agent", remove);
+        if (remove) {
+            scene.editor().remove<Engine::AIAgentComponent>(selected);
+        } else if (open) {
+            auto value = scene.editor().read<Engine::AIAgentComponent>(selected);
+            ImGui::TextDisabled("Runs in Play. Needs a NavMesh (built automatically around agents).");
+            bool changed = ImGui::Checkbox("Enabled##ai", &value.enabled);
+            int faction = value.faction;
+            if (ImGui::Combo("Faction##ai", &faction, "Neutral\0Player\0Enemy\0Civilian\0Ally\0\0")) {
+                value.faction = static_cast<std::uint8_t>(faction);
+                changed = true;
+            }
+            int archetype = static_cast<int>(value.archetype);
+            if (ImGui::Combo("Archetype##ai", &archetype, "Soldier\0Sentry\0Civilian\0Sniper\0\0")) {
+                value.archetype = static_cast<Engine::AIArchetype>(archetype);
+                changed = true;
+            }
+            int role = static_cast<int>(value.role);
+            if (ImGui::Combo("Squad Role##ai", &role, "Auto\0Rifleman\0Assault\0Support\0Flanker\0Marksman\0Leader\0\0")) {
+                value.role = static_cast<Engine::AIRolePreference>(role);
+                changed = true;
+            }
+            int squad = static_cast<int>(value.squad);
+            if (ImGui::DragInt("Squad##ai", &squad, 0.2F, 0, 100000)) {
+                value.squad = static_cast<std::uint32_t>(std::max(0, squad));
+                changed = true;
+            }
+            char route[128];
+            std::snprintf(route, sizeof(route), "%s", value.patrolRoute.c_str());
+            if (ImGui::InputText("Patrol Route##ai", route, sizeof(route))) {
+                value.patrolRoute = route;
+                changed = true;
+            }
+            ImGui::TextDisabled("Name of an actor with an AI Patrol Route.");
+            ImGui::Separator();
+            ImGui::TextDisabled("Movement");
+            changed |= ImGui::DragFloat("Walk##ai", &value.walkSpeed, 0.05F, 0.2F, 6.0F, "%.2f m/s");
+            changed |= ImGui::DragFloat("Run##ai", &value.runSpeed, 0.05F, 0.5F, 10.0F, "%.2f m/s");
+            changed |= ImGui::DragFloat("Turn Rate##ai", &value.turnRate, 5.0F, 30.0F, 1440.0F, "%.0f deg/s");
+            changed |= ImGui::DragFloat("Acceleration##ai", &value.acceleration, 0.1F, 1.0F, 60.0F, "%.1f m/s2");
+            ImGui::Separator();
+            ImGui::TextDisabled("Senses");
+            changed |= ImGui::DragFloat("Sight Range##ai", &value.sightRange, 0.5F, 5.0F, 400.0F, "%.0f m");
+            changed |= ImGui::SliderFloat("Field Of View##ai", &value.fieldOfView, 30.0F, 240.0F, "%.0f deg");
+            changed |= ImGui::DragFloat("Eye Height##ai", &value.eyeHeight, 0.01F, 0.3F, 3.0F, "%.2f m");
+            changed |= ImGui::SliderFloat("Hearing##ai", &value.hearing, 0.0F, 3.0F, "%.2fx");
+            changed |= ImGui::DragFloat("Reaction Time##ai", &value.reactionTime, 0.01F, 0.05F, 5.0F, "%.2f s");
+            changed |= ImGui::DragFloat("Memory##ai", &value.memorySeconds, 0.5F, 2.0F, 300.0F, "%.0f s");
+            ImGui::Separator();
+            ImGui::TextDisabled("Combat");
+            changed |= ImGui::DragFloat("Health##ai", &value.health, 1.0F, 1.0F, 10000.0F, "%.0f");
+            changed |= ImGui::SliderFloat("Accuracy##ai", &value.accuracy, 0.0F, 1.0F);
+            changed |= ImGui::DragFloat("Damage##ai", &value.damage, 0.5F, 0.0F, 500.0F, "%.1f");
+            changed |= ImGui::DragFloat("Fire Rate##ai", &value.fireRate, 0.1F, 0.5F, 30.0F, "%.1f /s");
+            changed |= ImGui::DragInt("Burst Size##ai", &value.burstSize, 0.1F, 1, 30);
+            changed |= ImGui::DragFloat("Weapon Range##ai", &value.weaponRange, 0.5F, 5.0F, 600.0F, "%.0f m");
+            changed |= ImGui::SliderFloat("Aggression##ai", &value.aggression, 0.0F, 1.0F);
+            changed |= ImGui::SliderFloat("Courage##ai", &value.courage, 0.0F, 1.0F);
+            value.walkSpeed = std::max(0.1F, value.walkSpeed);
+            value.runSpeed = std::max(value.walkSpeed, value.runSpeed);
+            value.burstSize = std::max(1, value.burstSize);
+            if (changed)
+                scene.editor().patch<Engine::AIAgentComponent>(selected, [&](auto& component) { component = value; });
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::AIPerceivableComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("AI Perceivable", "ai-perceivable", remove);
+        if (remove) {
+            scene.editor().remove<Engine::AIPerceivableComponent>(selected);
+        } else if (open) {
+            auto value = scene.editor().read<Engine::AIPerceivableComponent>(selected);
+            bool changed = ImGui::Checkbox("Enabled##perceivable", &value.enabled);
+            int faction = value.faction;
+            if (ImGui::Combo("Faction##perceivable", &faction, "Neutral\0Player\0Enemy\0Civilian\0Ally\0\0")) {
+                value.faction = static_cast<std::uint8_t>(faction);
+                changed = true;
+            }
+            changed |= ImGui::SliderFloat("Visibility##perceivable", &value.visibility, 0.1F, 2.0F, "%.2fx");
+            ImGui::TextDisabled("Camouflage: 0.5 is seen from half the distance.");
+            changed |= ImGui::SliderFloat("Noise##perceivable", &value.noise, 0.0F, 3.0F, "%.2fx");
+            changed |= ImGui::DragFloat("Aim Height##perceivable", &value.aimHeight, 0.01F, 0.1F, 3.0F, "%.2f m");
+            changed |= ImGui::DragFloat("Head Height##perceivable", &value.headHeight, 0.01F, 0.1F, 3.0F, "%.2f m");
+            changed |= ImGui::DragFloat("Priority##perceivable", &value.priority, 0.05F, 0.1F, 10.0F, "%.2f");
+            if (changed)
+                scene.editor().patch<Engine::AIPerceivableComponent>(selected,
+                                                                     [&](auto& component) { component = value; });
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::AIPatrolRouteComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("AI Patrol Route", "ai-patrol", remove);
+        if (remove) {
+            scene.editor().remove<Engine::AIPatrolRouteComponent>(selected);
+        } else if (open) {
+            auto value = scene.editor().read<Engine::AIPatrolRouteComponent>(selected);
+            bool changed = ImGui::Checkbox("Loop##patrol", &value.loop);
+            changed |= ImGui::Checkbox("Ping Pong##patrol", &value.pingPong);
+            changed |= ImGui::Checkbox("Jog##patrol", &value.run);
+            changed |= ImGui::DragFloat("Wait##patrol", &value.waitSeconds, 0.1F, 0.0F, 120.0F, "%.1f s");
+            ImGui::TextDisabled("Agents reference this actor by name (AI Agent > Patrol Route). World positions:");
+            int removeIndex = -1;
+            for (std::size_t i = 0; i < value.points.size(); ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                float xyz[3] = {value.points[i].x(), value.points[i].y(), value.points[i].z()};
+                ImGui::SetNextItemWidth(-60.0F);
+                if (ImGui::DragFloat3("##point", xyz, 0.1F)) {
+                    value.points[i] = Engine::Vec3{xyz[0], xyz[1], xyz[2]};
+                    changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Remove"))
+                    removeIndex = static_cast<int>(i);
+                ImGui::PopID();
+            }
+            if (removeIndex >= 0) {
+                value.points.erase(value.points.begin() + removeIndex);
+                changed = true;
+            }
+            if (ImGui::Button("Add Point##patrol")) {
+                const Engine::Vec3 origin = scene.editor().read<Engine::Transform>(selected).position;
+                const Engine::Vec3 last = value.points.empty() ? origin : value.points.back();
+                value.points.push_back(Engine::Vec3{last.x() + 4.0F, last.y(), last.z()});
+                changed = true;
+            }
+            if (changed)
+                scene.editor().patch<Engine::AIPatrolRouteComponent>(selected,
+                                                                     [&](auto& component) { component = value; });
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::NavMeshSurfaceComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("NavMesh Surface", "navmesh-surface", remove);
+        if (remove) {
+            scene.editor().remove<Engine::NavMeshSurfaceComponent>(selected);
+        } else if (open) {
+            auto value = scene.editor().read<Engine::NavMeshSurfaceComponent>(selected);
+            bool changed = ImGui::Checkbox("Enabled##navsurface", &value.enabled);
+            int coverage = static_cast<int>(value.coverage);
+            if (ImGui::Combo("Coverage##navsurface", &coverage, "Around Actors\0Whole Scene\0\0")) {
+                value.coverage = static_cast<Engine::NavMeshCoverage>(coverage);
+                changed = true;
+            }
+            ImGui::TextDisabled("Around Actors streams tiles near agents and players (open worlds).");
+            changed |= ImGui::DragFloat("Stream Radius##navsurface", &value.streamRadius, 1.0F, 20.0F, 2000.0F, "%.0f m");
+            changed |= ImGui::Checkbox("Rebuild On Change##navsurface", &value.trackChanges);
+            changed |= ImGui::Checkbox("Generate Cover##navsurface", &value.generateCover);
+            ImGui::Separator();
+            ImGui::TextDisabled("Agent");
+            auto& n = value.settings;
+            changed |= ImGui::DragFloat("Radius##navsurface", &n.agentRadius, 0.01F, 0.1F, 2.0F, "%.2f m");
+            changed |= ImGui::DragFloat("Height##navsurface", &n.agentHeight, 0.01F, 0.5F, 4.0F, "%.2f m");
+            changed |= ImGui::DragFloat("Step Height##navsurface", &n.agentClimb, 0.01F, 0.0F, 1.5F, "%.2f m");
+            changed |= ImGui::SliderFloat("Max Slope##navsurface", &n.agentMaxSlope, 5.0F, 80.0F, "%.0f deg");
+            ImGui::Separator();
+            ImGui::TextDisabled("Voxelisation (changing these rebuilds the mesh)");
+            changed |= ImGui::DragFloat("Cell Size##navsurface", &n.cellSize, 0.01F, 0.1F, 1.0F, "%.2f m");
+            changed |= ImGui::DragFloat("Cell Height##navsurface", &n.cellHeight, 0.01F, 0.05F, 0.5F, "%.2f m");
+            changed |= ImGui::DragInt("Tile Cells##navsurface", &n.tileCells, 1.0F, 16, 256);
+            changed |= ImGui::DragFloat("Height Error##navsurface", &n.maxHeightError, 0.01F, 0.02F, 1.0F, "%.2f m");
+            n.agentRadius = std::max(0.1F, n.agentRadius);
+            n.cellSize = std::max(0.1F, n.cellSize);
+            n.cellHeight = std::max(0.05F, n.cellHeight);
+            n.tileCells = std::clamp(n.tileCells, 16, 256);
+            if (changed)
+                scene.editor().patch<Engine::NavMeshSurfaceComponent>(selected,
+                                                                      [&](auto& component) { component = value; });
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::NavMeshLinkComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("NavMesh Link", "navmesh-link", remove);
+        if (remove) {
+            scene.editor().remove<Engine::NavMeshLinkComponent>(selected);
+        } else if (open) {
+            auto value = scene.editor().read<Engine::NavMeshLinkComponent>(selected);
+            bool changed = ImGui::Checkbox("Enabled##navlink", &value.enabled);
+            int kind = static_cast<int>(value.kind);
+            if (ImGui::Combo("Kind##navlink", &kind, "Jump\0Climb\0Vault\0Drop\0Door\0Custom\0\0")) {
+                value.kind = static_cast<Engine::AI::OffMeshKind>(kind);
+                changed = true;
+            }
+            float start[3] = {value.start.x(), value.start.y(), value.start.z()};
+            float end[3] = {value.end.x(), value.end.y(), value.end.z()};
+            if (ImGui::DragFloat3("Start (local)##navlink", start, 0.05F)) {
+                value.start = Engine::Vec3{start[0], start[1], start[2]};
+                changed = true;
+            }
+            if (ImGui::DragFloat3("End (local)##navlink", end, 0.05F)) {
+                value.end = Engine::Vec3{end[0], end[1], end[2]};
+                changed = true;
+            }
+            changed |= ImGui::DragFloat("Snap Radius##navlink", &value.radius, 0.01F, 0.1F, 3.0F, "%.2f m");
+            changed |= ImGui::Checkbox("Bidirectional##navlink", &value.bidirectional);
+            if (changed)
+                scene.editor().patch<Engine::NavMeshLinkComponent>(selected,
+                                                                   [&](auto& component) { component = value; });
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::ThermalSignatureComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("Thermal Signature", "thermal-signature", remove);
+        if (remove) {
+            scene.editor().remove<Engine::ThermalSignatureComponent>(selected);
+        } else if (open) {
+            auto thermal = scene.editor().read<Engine::ThermalSignatureComponent>(selected);
+            bool changed = ImGui::Checkbox("Enabled##thermal", &thermal.enabled);
+            changed |= ImGui::DragFloat("Temperature##thermal", &thermal.temperature, 0.25F, -50.0F, 600.0F, "%.1f C");
+            changed |= ImGui::SliderFloat("Intensity##thermal", &thermal.intensity, 0.0F, 1.0F);
+            ImGui::TextDisabled("Person ~33 C, engine ~80 C, fired barrel 60-200 C.");
+            if (changed)
+                scene.editor().patch<Engine::ThermalSignatureComponent>(selected,
+                                                                        [&](auto& component) { component = thermal; });
+        }
+    }
+    if (scene.editor().valid(selected) && scene.editor().has<Engine::FlipbookEmitterComponent>(selected)) {
+        bool remove = false;
+        const bool open = drawRemovableComponentHeader("Flipbook Emitter", "flipbook-emitter", remove);
+        if (remove) {
+            scene.editor().remove<Engine::FlipbookEmitterComponent>(selected);
         } else if (open) {
             // Keep the UI editing a temporary copy. The component is committed
             // once, after all controls have been drawn, so observers receive one
             // coherent change notification per frame.
             const auto readScene = scene.editor();
-            const auto& source = readScene.read<Engine::SmokeEmitterComponent>(selected).emitter;
+            const auto& source = readScene.read<Engine::FlipbookEmitterComponent>(selected).emitter;
             auto emitter = source;
 
             bool changed = false;
@@ -786,6 +1077,45 @@ bool ComponentsPanel::draw(Engine::ScenePreset& scene, Engine::Assets::Content& 
                 drawParticleFloat("Turbulence", "##smoke-turbulence", &emitter.turbulence, 0.02F, 0.0F, 10.0F, "%.2F");
             changed |= drawParticleFloat("Collision Radius", "##smoke-collision-radius", &emitter.collisionRadius,
                                          0.005F, 0.0F, 2.0F, "%.3F");
+
+            // The flipbook: an atlas in the project's Assets folder and the frames that play.
+            {
+                auto& flipbook = emitter.flipbook;
+                char texture[256]{};
+                std::snprintf(texture, sizeof(texture), "%s", flipbook.texture.c_str());
+                ImGui::TextDisabled("Flipbook Texture");
+                ImGui::SetNextItemWidth(-1.0F);
+                if (ImGui::InputTextWithHint("##flipbook-texture", "Explosion01_5x5.tga", texture, sizeof(texture),
+                                             ImGuiInputTextFlags_EnterReturnsTrue)) {
+                    flipbook.texture = texture;
+                    changed = true;
+                }
+                int grid[2] = {static_cast<int>(flipbook.columns), static_cast<int>(flipbook.rows)};
+                ImGui::TextDisabled("Columns / Rows");
+                ImGui::SetNextItemWidth(-1.0F);
+                if (ImGui::DragInt2("##flipbook-grid", grid, 0.1F, 1, 32)) {
+                    flipbook.columns = static_cast<std::uint32_t>(std::max(grid[0], 1));
+                    flipbook.rows = static_cast<std::uint32_t>(std::max(grid[1], 1));
+                    changed = true;
+                }
+                int frames[2] = {static_cast<int>(flipbook.firstFrame), static_cast<int>(flipbook.lastFrame)};
+                ImGui::TextDisabled("First / Last Frame");
+                ImGui::SetNextItemWidth(-1.0F);
+                if (ImGui::DragInt2("##flipbook-frames", frames, 0.1F, 0, 1023)) {
+                    flipbook.firstFrame = static_cast<std::uint32_t>(std::max(frames[0], 0));
+                    flipbook.lastFrame = static_cast<std::uint32_t>(std::max(frames[1], 0));
+                    changed = true;
+                }
+                changed |= drawParticleFloat("Brightness", "##flipbook-brightness", &flipbook.brightness, 0.01F, 0.0F,
+                                             10.0F, "%.2F");
+                changed |= drawParticleFloat("Fire Emission", "##flipbook-emission", &flipbook.emission, 0.05F, 0.0F,
+                                             50.0F, "%.2F");
+                changed |= drawParticleFloat("Ambient Influence", "##flipbook-ambient", &flipbook.ambientInfluence, 0.01F,
+                                             0.0F, 1.0F, "%.2F");
+                const std::uint32_t frameLimit = std::max(flipbook.columns * flipbook.rows, 1U) - 1U;
+                flipbook.lastFrame = std::min(std::max(flipbook.lastFrame, flipbook.firstFrame), frameLimit);
+                flipbook.firstFrame = std::min(flipbook.firstFrame, flipbook.lastFrame);
+            }
 
             float minVelocity[3] = {emitter.minVelocity.x(), emitter.minVelocity.y(), emitter.minVelocity.z()};
             float maxVelocity[3] = {emitter.maxVelocity.x(), emitter.maxVelocity.y(), emitter.maxVelocity.z()};
@@ -818,7 +1148,7 @@ bool ComponentsPanel::draw(Engine::ScenePreset& scene, Engine::Assets::Content& 
             emitter.collisionRadius = std::max(0.0F, emitter.collisionRadius);
 
             if (changed) {
-                scene.editor().patch<Engine::SmokeEmitterComponent>(
+                scene.editor().patch<Engine::FlipbookEmitterComponent>(
                     selected, [&](auto& component) { component.emitter = emitter; });
             }
         }

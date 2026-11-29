@@ -10,9 +10,10 @@ add_executable(GamEngineTests
     ${PROJECT_SOURCE_DIR}/Engine/Source/Core/Camera.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Core/TaskScheduler.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Core/Time.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Project.cpp
     ${PROJECT_SOURCE_DIR}/Engine/Source/ECS/ComponentId.cpp
     ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Geometry/Terrain.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Geometry/ProceduralCloud.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Geometry/Meshlet.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Culling/MeshletCulling.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/GPUSceneDatabase.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Lighting/EnvironmentBaker.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Lighting/LightProfiles.cpp
-    ${PROJECT_SOURCE_DIR}/Engine/Source/UI/Canvas.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/UI/RectTransform.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/UI/UIBatch.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/UI/Vulkan/UIFontAtlas.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/UI/Vulkan/UIFontAtlasRuntime.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Scripting/ScriptRegistry.cpp)
+    ${PROJECT_SOURCE_DIR}/Engine/Source/UI/Canvas.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/UI/RectTransform.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/UI/UIBatch.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/UI/Vulkan/UIFontAtlas.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/UI/Vulkan/UIFontAtlasRuntime.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Scripting/ScriptRegistry.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Scripting/ScriptEvents.cpp)
 target_sources(GamEngineTests PRIVATE ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Lighting/ReflectionProbeCapture.cpp)
 target_sources(GamEngineTests PRIVATE VsmPagePolicyTests.cpp VsmFeedbackCacheTests.cpp)
+target_sources(GamEngineTests PRIVATE DecalTests.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/Renderer/Decals/DecalFrame.cpp)
 
 # CSG carving is dependency-free geometry: test it without the renderer.
 add_executable(MeshCarveTests MeshCarveTests.cpp DestructionTests.cpp FractureMemoryTests.cpp
@@ -22,6 +23,16 @@ add_executable(MeshCarveTests MeshCarveTests.cpp DestructionTests.cpp FractureMe
 target_link_libraries(MeshCarveTests PRIVATE GTest::gtest_main)
 target_include_directories(MeshCarveTests PRIVATE "${PROJECT_SOURCE_DIR}/Engine/Include" ${GLM_INCLUDE_DIR})
 gameengine_enable_warnings(MeshCarveTests)
+
+# The AI core (navmesh, path following, behaviour trees, perception, tactics) is dependency free.
+add_executable(NavMeshTests NavMeshTests.cpp AITests.cpp
+    ${PROJECT_SOURCE_DIR}/Engine/Source/AI/NavMesh.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/AI/NavMeshBuilder.cpp
+    ${PROJECT_SOURCE_DIR}/Engine/Source/AI/Navigation.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/AI/Perception.cpp
+    ${PROJECT_SOURCE_DIR}/Engine/Source/AI/Tactics.cpp)
+target_link_libraries(NavMeshTests PRIVATE GTest::gtest_main)
+target_include_directories(NavMeshTests PRIVATE "${PROJECT_SOURCE_DIR}/Engine/Include" ${GLM_INCLUDE_DIR})
+gameengine_enable_warnings(NavMeshTests)
+gameengine_enable_sanitizers(NavMeshTests)
 
 add_executable(VsmPageCacheTests VsmPageCacheTests.cpp)
 target_link_libraries(VsmPageCacheTests PRIVATE Engine GTest::gtest_main)
@@ -50,7 +61,7 @@ target_include_directories(RenderGraphTests PRIVATE "${PROJECT_SOURCE_DIR}/Engin
 gameengine_enable_warnings(RenderGraphTests)
 gameengine_enable_sanitizers(RenderGraphTests)
 
-add_executable(PhysicsMeshTests PhysicsMeshTests.cpp MeshLodTests.cpp PhysXPhysicsTests.cpp DestructionSceneTests.cpp DestructionMaterialTests.cpp TextureCookerTests.cpp ScriptSystemTests.cpp ConsoleTests.cpp GlobalIlluminationBenchmark.cpp BistroBenchmark.cpp CameraControllerTests.cpp)
+add_executable(PhysicsMeshTests PhysicsMeshTests.cpp AISceneTests.cpp TerrainWorldTests.cpp MeshLodTests.cpp PhysXPhysicsTests.cpp DestructionSceneTests.cpp DestructionMaterialTests.cpp TextureCookerTests.cpp ScriptSystemTests.cpp ConsoleTests.cpp GlobalIlluminationBenchmark.cpp BistroBenchmark.cpp CameraControllerTests.cpp)
 target_link_libraries(PhysicsMeshTests PRIVATE Engine GTest::gtest_main)
 gameengine_enable_warnings(PhysicsMeshTests)
 gameengine_enable_sanitizers(PhysicsMeshTests)
@@ -130,6 +141,7 @@ gameengine_enable_sanitizers(TransformPerformanceTests)
 gtest_discover_tests(TransformPerformanceTests)
 
 gtest_discover_tests(GamEngineTests)
+gtest_discover_tests(NavMeshTests)
 gtest_discover_tests(TaskSchedulerTests)
 gtest_discover_tests(RenderGraphTests)
 gtest_discover_tests(PhysicsMeshTests)

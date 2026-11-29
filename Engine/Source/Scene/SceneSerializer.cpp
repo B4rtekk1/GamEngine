@@ -9,10 +9,14 @@
 #include "Engine/ECS/Components/ReflectionProbeComponent.h"
 #include "Engine/ECS/Components/CharacterControllerComponent.h"
 #include "Engine/ECS/Components/DestructibleComponent.h"
+#include "Engine/ECS/Components/DecalComponent.h"
+#include "Engine/AI/AISerialization.h"
+#include "Engine/ECS/Components/ThermalSignatureComponent.h"
 #include "Engine/ECS/Components/RigidbodyComponent.h"
 #include "Engine/ECS/Components/ScriptComponent.h"
-#include "Engine/ECS/Components/SmokeEmitterComponent.h"
+#include "Engine/ECS/Components/FlipbookEmitterComponent.h"
 #include "Engine/ECS/Components/TerrainComponent.h"
+#include "Engine/ECS/Components/TerrainStreamerComponent.h"
 #include "Engine/ECS/Components/TerrainGrassComponent.h"
 #include "Engine/ECS/Components/WaterBodyComponent.h"
 #include "Engine/ECS/Components/WaterShapeComponent.h"
@@ -107,6 +111,8 @@ constexpr std::uint32_t GlassRestoredFormatVersion = 35;
 constexpr std::uint32_t MaterialSpecularFormatVersion = 36;
 // Point and spot lights end with their photometric profile and IES path.
 constexpr std::uint32_t LightProfileFormatVersion = 37;
+// Projected decals (DECAL) and thermal-vision heat (THERMAL_SIGNATURE).
+constexpr std::uint32_t DecalFormatVersion = 38;
 constexpr std::uint32_t TerrainDataVersion = 1;
 constexpr std::array<char, 8> TerrainDataMagic{'G', 'E', 'T', 'E', 'R', 'R', '1', '\0'};
 
@@ -545,7 +551,7 @@ void writeParticleEmitter(std::ostream& output, const Particles::ParticleEmitter
     writeFloat(output, emitter.spawnRate);
 }
 
-void writeSmokeEmitter(std::ostream& output, const Particles::SmokeEmitter& emitter) {
+void writeFlipbookEmitter(std::ostream& output, const Particles::FlipbookEmitter& emitter) {
     writeParticleEmitter(output, emitter);
     output << ' ';
     writeFloat(output, emitter.buoyancy);
@@ -555,6 +561,14 @@ void writeSmokeEmitter(std::ostream& output, const Particles::SmokeEmitter& emit
     writeFloat(output, emitter.turbulence);
     output << ' ';
     writeFloat(output, emitter.collisionRadius);
+    const Particles::FlipbookSettings& flipbook = emitter.flipbook;
+    output << ' ' << std::quoted(flipbook.texture) << ' ' << flipbook.columns << ' ' << flipbook.rows << ' '
+           << flipbook.firstFrame << ' ' << flipbook.lastFrame << ' ';
+    writeFloat(output, flipbook.brightness);
+    output << ' ';
+    writeFloat(output, flipbook.emission);
+    output << ' ';
+    writeFloat(output, flipbook.ambientInfluence);
 }
 
 void writeCollider(std::ostream& output, const ColliderComponent& collider) {
@@ -688,8 +702,9 @@ Particles::ParticleEmitter readParticleEmitter(std::istream& input) {
     return emitter;
 }
 
-Particles::SmokeEmitter readSmokeEmitter(std::istream& input) {
-    Particles::SmokeEmitter emitter;
+/** `legacy`: a SMOKE_EMITTER of before flipbooks existed (dynamics only; the default atlas plays). */
+Particles::FlipbookEmitter readFlipbookEmitter(std::istream& input, const bool legacy = false) {
+    Particles::FlipbookEmitter emitter;
     static_cast<Particles::ParticleEmitter&>(emitter) = readParticleEmitter(input);
     emitter.buoyancy = readFloat(input, "smoke buoyancy");
     emitter.drag = readFloat(input, "smoke drag");
@@ -697,6 +712,30 @@ Particles::SmokeEmitter readSmokeEmitter(std::istream& input) {
     emitter.collisionRadius = readFloat(input, "smoke collision radius");
     if (emitter.buoyancy < 0.0F || emitter.drag < 0.0F || emitter.turbulence < 0.0F || emitter.collisionRadius < 0.0F) {
         invalidScene("smoke emitter settings are invalid");
+    }
+    if (legacy) {
+        // Procedural puffs were small and numerous; the flipbook defaults draw big, few clouds.
+        const Particles::FlipbookEmitter defaults;
+        emitter.minSize = defaults.minSize;
+        emitter.maxSize = defaults.maxSize;
+        emitter.spawnRate = std::min(emitter.spawnRate, defaults.spawnRate);
+        emitter.minLifeTime = defaults.minLifeTime;
+        emitter.maxLifeTime = defaults.maxLifeTime;
+        emitter.color = defaults.color;
+        return emitter;
+    }
+    Particles::FlipbookSettings& flipbook = emitter.flipbook;
+    if (!(input >> std::quoted(flipbook.texture) >> flipbook.columns >> flipbook.rows >> flipbook.firstFrame >>
+          flipbook.lastFrame)) {
+        invalidScene("flipbook emitter settings are invalid");
+    }
+    flipbook.brightness = readFloat(input, "flipbook brightness");
+    flipbook.emission = readFloat(input, "flipbook emission");
+    flipbook.ambientInfluence = readFloat(input, "flipbook ambient influence");
+    if (flipbook.columns == 0 || flipbook.rows == 0 || flipbook.columns > 32 || flipbook.rows > 32 ||
+        flipbook.lastFrame < flipbook.firstFrame || flipbook.lastFrame >= flipbook.columns * flipbook.rows ||
+        flipbook.brightness < 0.0F || flipbook.emission < 0.0F || flipbook.ambientInfluence < 0.0F) {
+        invalidScene("flipbook emitter settings are invalid");
     }
     return emitter;
 }
@@ -981,7 +1020,11 @@ void writeTerrainGrass(std::ostream& output, const TerrainGrassComponent& grass,
 std::vector<Entity> sortedEntities(const Registry& registry) {
     std::vector<Entity> entities;
     entities.reserve(registry.size());
-    registry.view<>([&entities](const Entity entity) { entities.push_back(entity); });
+    // Streamed terrain tiles are rebuilt from their world at runtime.
+    registry.view<>([&](const Entity entity) {
+        if (!registry.has<TerrainTileComponent>(entity))
+            entities.push_back(entity);
+    });
     std::ranges::sort(entities);
     return entities;
 }
@@ -1790,6 +1833,21 @@ void SceneSerializer::save(const Registry& registry, std::ostream& output, const
             }
             serialized << (destructible.anchorToGround ? 1 : 0) << ' ' << (destructible.persistent ? 1 : 0) << '\n';
         }
+        AI::writeComponents(serialized, registry, entity);
+        if (registry.has<TerrainStreamerComponent>(entity)) {
+            const auto& streamer = registry.get<TerrainStreamerComponent>(entity);
+            serialized << "TERRAIN_STREAMER " << std::quoted(streamer.world.generic_string()) << ' '
+                       << (streamer.enabled ? 1 : 0) << ' ';
+            for (const float value : {streamer.loadRadius, streamer.unloadMargin, streamer.colliderRadius,
+                                      streamer.lodDistances[0], streamer.lodDistances[1], streamer.lodDistances[2],
+                                      streamer.lodDistances[3], streamer.lodDistances[4], streamer.skirtDepth}) {
+                writeFloat(serialized, value);
+                serialized << ' ';
+            }
+            serialized << streamer.colliderStep << ' ' << streamer.tilesPerFrame << ' ' << streamer.maxJobs << ' ';
+            writeFloat(serialized, streamer.propRadius);
+            serialized << ' ' << streamer.propsPerFrame << ' ' << streamer.shadowMinLod << '\n';
+        }
         if (registry.has<TerrainComponent>(entity)) {
             if (terrainData) {
                 writeTerrainBinary(serialized, *terrainData, registry.get<TerrainComponent>(entity));
@@ -1918,6 +1976,32 @@ void SceneSerializer::save(const Registry& registry, std::ostream& output, const
             serialized << ' ' << probe.priority << ' ' << static_cast<int>(probe.enabled) << ' '
                        << static_cast<int>(probe.boxProjection) << '\n';
         }
+        if (registry.has<DecalComponent>(entity)) {
+            const auto& decal = registry.get<DecalComponent>(entity);
+            serialized << "DECAL " << static_cast<unsigned>(decal.shape) << ' ' << std::quoted(decal.albedoTexture)
+                       << ' ' << std::quoted(decal.normalTexture) << ' ';
+            writeVec3(serialized, decal.color);
+            for (const float value : {decal.opacity, decal.roughness, decal.metallic, decal.normalStrength}) {
+                serialized << ' ';
+                writeFloat(serialized, value);
+            }
+            serialized << ' ';
+            writeVec3(serialized, decal.emissiveColor);
+            for (const float value : {decal.emissiveIntensity, decal.angleFade, decal.edgeFade}) {
+                serialized << ' ';
+                writeFloat(serialized, value);
+            }
+            serialized << ' ' << decal.sortOrder << ' ' << decal.seed << ' ' << static_cast<unsigned>(decal.channels)
+                       << ' ' << static_cast<int>(decal.enabled) << '\n';
+        }
+        if (registry.has<ThermalSignatureComponent>(entity)) {
+            const auto& thermal = registry.get<ThermalSignatureComponent>(entity);
+            serialized << "THERMAL_SIGNATURE ";
+            writeFloat(serialized, thermal.temperature);
+            serialized << ' ';
+            writeFloat(serialized, thermal.intensity);
+            serialized << ' ' << static_cast<int>(thermal.enabled) << '\n';
+        }
         if (registry.has<WindComponent>(entity)) {
             const auto& wind = registry.get<WindComponent>(entity);
             serialized << "WIND_V2 ";
@@ -1951,9 +2035,9 @@ void SceneSerializer::save(const Registry& registry, std::ostream& output, const
             writeParticleEmitter(serialized, registry.get<ParticleEmitterComponent>(entity).emitter);
             serialized << '\n';
         }
-        if (registry.has<SmokeEmitterComponent>(entity)) {
-            serialized << "SMOKE_EMITTER ";
-            writeSmokeEmitter(serialized, registry.get<SmokeEmitterComponent>(entity).emitter);
+        if (registry.has<FlipbookEmitterComponent>(entity)) {
+            serialized << "FLIPBOOK_EMITTER ";
+            writeFlipbookEmitter(serialized, registry.get<FlipbookEmitterComponent>(entity).emitter);
             serialized << '\n';
         }
         if (registry.has<ProceduralCloudComponent>(entity)) {
@@ -2054,7 +2138,8 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
         version != WaterExecutionPolicyFormatVersion && version != WaterExecutionTierFormatVersion && version != 26 &&
         version != 27 && version != 28 && version != 29 && version != 30 && version != 31 && version != 32 &&
         version != 33 && version != GlassRemovedFormatVersion && version != GlassRestoredFormatVersion &&
-        version != MaterialSpecularFormatVersion && version != FormatVersion) {
+        version != MaterialSpecularFormatVersion && version != LightProfileFormatVersion &&
+        version != FormatVersion) {
         invalidScene("unsupported format version " + std::to_string(version));
     }
     auto* terrainData = static_cast<std::istream*>(input.pword(terrainDataStreamSlot()));
@@ -2251,6 +2336,8 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
         bool hasRenderer = false;
         bool hasLight = false;
         bool hasReflectionProbe = false;
+        bool hasDecal = false;
+        bool hasThermalSignature = false;
         bool hasWind = false;
         bool hasCamera = false;
         bool hasScript = false;
@@ -2258,7 +2345,7 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
         // that owns the rendered color. They are never written again.
         std::optional<Color> legacyColorPicker;
         bool hasParticleEmitter = false;
-        bool hasSmokeEmitter = false;
+        bool hasFlipbookEmitter = false;
         bool hasProceduralCloud = false;
         bool hasCollider = false;
         bool hasRigidbody = false;
@@ -2392,6 +2479,32 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
                     destructible.anchorTolerance < 0.0F || destructible.minDebrisSize < 0.0F)
                     invalidScene("destructible settings are invalid");
                 loaded.add<DestructibleComponent>(entity, destructible);
+            } else if (component == "TERRAIN_STREAMER") {
+                if (loaded.has<TerrainStreamerComponent>(entity))
+                    invalidScene("entity contains more than one TerrainStreamerComponent");
+                TerrainStreamerComponent streamer;
+                std::string world;
+                if (!(input >> std::quoted(world)))
+                    invalidScene("terrain streamer world path is missing");
+                streamer.world = world;
+                streamer.enabled = readBool(input, "terrain streamer enabled flag");
+                streamer.loadRadius = readFloat(input, "terrain streamer load radius");
+                streamer.unloadMargin = readFloat(input, "terrain streamer unload margin");
+                streamer.colliderRadius = readFloat(input, "terrain streamer collider radius");
+                for (float& distance : streamer.lodDistances)
+                    distance = readFloat(input, "terrain streamer LOD distance");
+                streamer.skirtDepth = readFloat(input, "terrain streamer skirt depth");
+                streamer.colliderStep = read<std::uint32_t>(input, "terrain streamer collider step");
+                streamer.tilesPerFrame = read<std::uint32_t>(input, "terrain streamer tiles per frame");
+                streamer.maxJobs = read<std::uint32_t>(input, "terrain streamer job limit");
+                streamer.propRadius = readFloat(input, "terrain streamer prop radius");
+                streamer.propsPerFrame = read<std::uint32_t>(input, "terrain streamer props per frame");
+                streamer.shadowMinLod = read<std::uint32_t>(input, "terrain streamer shadow LOD");
+                if (!(streamer.loadRadius > 0.0F) || streamer.unloadMargin < 0.0F || streamer.colliderRadius < 0.0F ||
+                    streamer.colliderStep == 0 || streamer.tilesPerFrame == 0 || streamer.maxJobs == 0 ||
+                    streamer.propRadius < 0.0F || streamer.propsPerFrame == 0)
+                    invalidScene("terrain streamer settings are invalid");
+                loaded.add<TerrainStreamerComponent>(entity, std::move(streamer));
             } else if (component == "TERRAIN" || component == "TERRAIN_V2" || component == "TERRAIN_BIN") {
                 if (hasTerrain) {
                     invalidScene("entity contains more than one TerrainComponent");
@@ -2679,6 +2792,45 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
                 }
                 loaded.add<ReflectionProbeComponent>(entity, probe);
                 hasReflectionProbe = true;
+            } else if (component == "DECAL") {
+                if (version < DecalFormatVersion || hasDecal)
+                    invalidScene("invalid DecalComponent");
+                const auto shape = read<unsigned>(input, "decal shape");
+                if (shape > static_cast<unsigned>(DecalShape::Crack))
+                    invalidScene("unknown decal shape");
+                DecalComponent decal;
+                decal.shape = static_cast<DecalShape>(shape);
+                if (!(input >> std::quoted(decal.albedoTexture) >> std::quoted(decal.normalTexture)))
+                    invalidScene("could not read decal texture paths");
+                decal.color = readVec3(input, "decal colour");
+                decal.opacity = readFloat(input, "decal opacity");
+                decal.roughness = readFloat(input, "decal roughness");
+                decal.metallic = readFloat(input, "decal metallic");
+                decal.normalStrength = readFloat(input, "decal normal strength");
+                decal.emissiveColor = readVec3(input, "decal emissive colour");
+                decal.emissiveIntensity = readFloat(input, "decal emissive intensity");
+                decal.angleFade = readFloat(input, "decal angle fade");
+                decal.edgeFade = readFloat(input, "decal edge fade");
+                decal.sortOrder = read<std::int32_t>(input, "decal sort order");
+                decal.seed = read<std::uint32_t>(input, "decal seed");
+                const auto channels = read<unsigned>(input, "decal channels");
+                if (channels > DecalChannelAll)
+                    invalidScene("decal channel mask is invalid");
+                decal.channels = static_cast<std::uint8_t>(channels);
+                decal.enabled = readBool(input, "decal enabled flag");
+                loaded.add<DecalComponent>(entity, decal);
+                hasDecal = true;
+            } else if (component == "THERMAL_SIGNATURE") {
+                if (version < DecalFormatVersion || hasThermalSignature)
+                    invalidScene("invalid ThermalSignatureComponent");
+                ThermalSignatureComponent thermal;
+                thermal.temperature = readFloat(input, "thermal temperature");
+                thermal.intensity = readFloat(input, "thermal intensity");
+                thermal.enabled = readBool(input, "thermal enabled flag");
+                loaded.add<ThermalSignatureComponent>(entity, thermal);
+                hasThermalSignature = true;
+            } else if (AI::readComponent(component, input, loaded, entity)) {
+                // AI_AGENT, AI_PERCEIVABLE, AI_PATROL, NAV_SURFACE, NAV_LINK
             } else if (component == "CAMERA") {
                 if (hasCamera) {
                     invalidScene("entity contains more than one CameraComponent");
@@ -2758,12 +2910,13 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
                 loaded.add<ParticleEmitterComponent>(entity, ParticleEmitterComponent{
                                                                  .emitter = readParticleEmitter(input),
                                                              });
-            } else if (component == "SMOKE_EMITTER") {
-                if (hasSmokeEmitter || hasParticleEmitter) {
-                    invalidScene("entity contains an invalid SmokeEmitterComponent");
+            } else if (component == "SMOKE_EMITTER" || component == "FLIPBOOK_EMITTER") {
+                if (hasFlipbookEmitter || hasParticleEmitter) {
+                    invalidScene("entity contains an invalid FlipbookEmitterComponent");
                 }
-                hasSmokeEmitter = true;
-                loaded.add<SmokeEmitterComponent>(entity, SmokeEmitterComponent{.emitter = readSmokeEmitter(input)});
+                hasFlipbookEmitter = true;
+                loaded.add<FlipbookEmitterComponent>(
+                    entity, FlipbookEmitterComponent{.emitter = readFlipbookEmitter(input, component == "SMOKE_EMITTER")});
             } else if (component == "PROCEDURAL_CLOUD") {
                 if (hasProceduralCloud) {
                     invalidScene("entity contains more than one ProceduralCloudComponent");
@@ -2784,8 +2937,8 @@ void SceneSerializer::load(Registry& registry, std::istream& input, std::optiona
             if (hasParticleEmitter) {
                 loaded.get<ParticleEmitterComponent>(entity).emitter.color = *legacyColorPicker;
             }
-            if (hasSmokeEmitter) {
-                loaded.get<SmokeEmitterComponent>(entity).emitter.color = *legacyColorPicker;
+            if (hasFlipbookEmitter) {
+                loaded.get<FlipbookEmitterComponent>(entity).emitter.color = *legacyColorPicker;
             }
         }
         if (hasTerrain) {

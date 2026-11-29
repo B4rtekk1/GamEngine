@@ -1,5 +1,6 @@
 import Common.PbrLighting;
 import Common.SceneData;
+import Common.Thermal;
 import Common.ReflectionFallback;
 import Water.VirtualWaterShared;
 
@@ -291,6 +292,8 @@ float3 shadePixel(uint2 px,uint packedTile){
     if((m.waterTextureIndices.w&2)!=0&&thit&&thickness<10.0){float compression=saturate((1.0-jacobian)*2.5);float focus=min(4.0,1.0/max(abs(jacobian),0.25))-1.0;float receiver=saturate(1.0-thickness/10.0);color+=frame.lightColor.rgb*frame.lightDirectionIntensity.w*compression*focus*receiver*0.025;}
 
     uint foamTier=(q>>4)&3u;if(foamTier>0){float crest=saturate((m.waterFoam.y-jacobian)*3.0);float foam=saturate(max(crest*(foamTier/3.0),persistentFoam)+interaction*0.25);if(m.waterTextureIndices.y>=0){float2 fuv=worldPos.xz*0.08+flowVelocity*frame.windGustFrequencyTime.z*0.6;foam*=materialTextures[NonUniformResourceIndex(m.waterTextureIndices.y)].SampleLevel(fuv,0).r;}color=lerp(color,float3(0.85,0.92,0.94),foam*m.waterFoam.x);}
+    if(thermalActive(frame))
+        return thermalEncode(thermalWaterTemperature(frame,N,V));
     float3 historyColor;
     if(sampleTemporalHistory(px,surf.z,historyColor)){
         const float historyWeight=rhit?settings.temporalBlend:settings.temporalMissBlend;

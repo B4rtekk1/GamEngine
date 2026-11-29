@@ -25,8 +25,11 @@
 
 [[nodiscard]] RenderTopologyKey renderTopologyKeyFor(const Entity entity) const {
     const MeshRenderer& renderer = registry.get<MeshRenderer>(entity);
-    const bool dynamicBody = registry.has<RigidbodyComponent>(entity) &&
-                             registry.get<RigidbodyComponent>(entity).type != RigidbodyType::Static;
+    // Characters (players, AI agents) are moved by the controller, not by the rigid-body solver, but
+    // their meshes move every frame just the same.
+    const bool dynamicBody = (registry.has<RigidbodyComponent>(entity) &&
+                              registry.get<RigidbodyComponent>(entity).type != RigidbodyType::Static) ||
+                             registry.has<CharacterControllerComponent>(entity);
     return {
         .mesh = renderer.mesh.resource().get(),
         .pipeline = renderer.material.shaderProgram ^ (static_cast<std::uint64_t>(renderer.material.shader) << 48U),
@@ -56,6 +59,7 @@ void captureRenderTopologyBaseline() {
     }
     pendingIncrementalRecords.clear();
     pendingRemovedShadowBounds.clear();
+    pendingRemovedSingleCasterShadowBounds.clear();
     pendingIncrementalBlasBatches.clear();
     renderableTombstones = 0;
     ++staticSceneTopologyRevision;
@@ -98,7 +102,8 @@ void tombstoneRenderable(const Entity entity) {
         if (record.batchIndex < instanceBatches.size()) {
             InstanceBatch& batch = instanceBatches[record.batchIndex];
             if (batch.castShadow && record.lastWorldRevision != std::numeric_limits<std::uint64_t>::max())
-                pendingRemovedShadowBounds.push_back(record.worldBounds);
+                (batch.instanceCount == 1 ? pendingRemovedSingleCasterShadowBounds : pendingRemovedShadowBounds)
+                    .push_back(record.worldBounds);
             auto& members = sceneGpu.batchRenderableIndices[record.batchIndex];
             std::erase(members, index);
             if (members.empty()) {
@@ -213,8 +218,9 @@ void appendRenderable(const Entity entity) {
     resource->bounds = metadata.bounds;
 
     const glm::mat4 model = registry.get<Transform>(entity).worldMatrix().native();
-    const bool dynamicInstance = registry.has<RigidbodyComponent>(entity) &&
-                                 registry.get<RigidbodyComponent>(entity).type != RigidbodyType::Static;
+    const bool dynamicInstance = (registry.has<RigidbodyComponent>(entity) &&
+                                  registry.get<RigidbodyComponent>(entity).type != RigidbodyType::Static) ||
+                                 registry.has<CharacterControllerComponent>(entity);
     const bool overrideUsesFoliagePipeline =
         renderer.materialOverride &&
         (renderer.material.pbr.doubleSided || renderer.material.pbr.alphaMode == AlphaMode::Mask ||
@@ -249,6 +255,7 @@ void appendRenderable(const Entity entity) {
             .alphaMode = alphaMode,
             .worldBounds = worldBounds,
         });
+        hasShadowCasters |= instanceBatches.back().castShadow;
         sceneGpu.batchRenderableIndices.push_back({recordIndex});
         renderables.push_back({.entity = entity,
                                .geometryLocalBounds = rangeBounds,
@@ -354,25 +361,62 @@ void reclaimRetiredGeometry() {
 }
 
 /**
+ * True when `entity` moves from `before` to `after` by flags alone (shadow
+ * casting, shadow cache mode, dynamic body: a piece of debris starting to
+ * fall or coming to rest) and each of its records is alone in its batch.
+ * Such a change is applied to the records in place: no tombstone, no new
+ * batch, no geometry lookup, and no step towards the compacting rebuild.
+ */
+[[nodiscard]] bool rekeysInPlace(const Entity entity, const RenderTopologyKey& before,
+                                 const RenderTopologyKey& after) const {
+    RenderTopologyKey flagsOnly = before;
+    flagsOnly.castShadow = after.castShadow;
+    flagsOnly.shadowCacheMode = after.shadowCacheMode;
+    flagsOnly.dynamicBody = after.dynamicBody;
+    if (!(flagsOnly == after))
+        return false;
+    const auto found = sceneGpu.renderableIndices.find(entity);
+    if (found == sceneGpu.renderableIndices.end() || found->second.empty())
+        return false;
+    for (const std::size_t index : found->second) {
+        if (index >= renderables.size() || renderables[index].waterOnly)
+            return false;
+        const std::size_t batch = renderables[index].batchIndex;
+        if (batch >= instanceBatches.size() || instanceBatches[batch].instanceCount != 1 ||
+            batch >= sceneGpu.batchRenderableIndices.size() || sceneGpu.batchRenderableIndices[batch].size() != 1)
+            return false;
+    }
+    return true;
+}
+
+/**
  * Applies the topology changes since the last sync as per-entity deltas.
  * Returns false, having changed nothing, when only a full rebuild can.
  */
+/** Why the incremental scene sync gave up (GAMENGINE_SCENE_SYNC_LOG=1 prints the source line). */
+bool syncFallback(const int line) const {
+    static const bool log = std::getenv("GAMENGINE_SCENE_SYNC_LOG") != nullptr;
+    if (log)
+        std::fprintf(stderr, "[scene-sync] incremental sync gave up at renderer_backend_topology.inl:%d\n", line);
+    return false;
+}
+
 bool synchronizeSceneIncrementally() {
     GE_PROFILE_SCOPE("SceneSyncIncremental");
     if (topologyMeshRendererRevision == std::numeric_limits<std::uint64_t>::max() ||
         lastTransformRevision == std::numeric_limits<std::uint64_t>::max())
-        return false;
+        return syncFallback(__LINE__);
     if (registry.unattributedRenderTopologyRevision() != topologyUnattributedRevision ||
         !registry.componentChangeLogCovers<MeshRenderer>(topologyMeshRendererRevision) ||
         !registry.componentChangeLogCovers<RigidbodyComponent>(topologyRigidbodyRevision))
-        return false;
+        return syncFallback(__LINE__);
     if (registry.componentRevision<ParticleEmitterComponent>() != lastParticleEmitterRevision ||
-        registry.componentRevision<SmokeEmitterComponent>() != lastSmokeEmitterRevision)
-        return false;
+        registry.componentRevision<FlipbookEmitterComponent>() != lastFlipbookEmitterRevision)
+        return syncFallback(__LINE__);
     // Grass compacts into the second half of the instance index map, whose
     // base moves with the instance count.
     if (!sceneGpu.grassClusters.empty() || !sceneGpu.grassInstances.empty())
-        return false;
+        return syncFallback(__LINE__);
 
     std::vector<Entity> changed = registry.componentEntitiesChangedSince<MeshRenderer>(topologyMeshRendererRevision);
     {
@@ -385,7 +429,7 @@ bool synchronizeSceneIncrementally() {
     // A bulk edit is cheaper as one rebuild.
     constexpr std::size_t MaxIncrementalEntities = 512;
     if (changed.size() > MaxIncrementalEntities)
-        return false;
+        return syncFallback(__LINE__);
 
     // Plan and validate before touching any state.
     struct Delta final {
@@ -394,53 +438,60 @@ bool synchronizeSceneIncrementally() {
         bool add;
     };
     std::vector<Delta> deltas;
+    std::vector<Entity> rekeys;
     std::size_t addedRecords = 0;
     std::size_t removedRecords = 0;
     std::size_t addedShadowCasters[2]{};
-    std::uint64_t addedVertices = 0;
-    std::uint64_t addedIndices = 0;
     std::unordered_set<const void*> plannedMeshes;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> plannedGeometry; // (vertices, indices), allocation order
     for (const Entity entity : changed) {
         const auto existing = sceneGpu.renderableIndices.find(entity);
         const bool has = existing != sceneGpu.renderableIndices.end();
         if (has) {
             for (const std::size_t index : existing->second)
                 if (renderables[index].waterOnly)
-                    return false;
+                    return syncFallback(__LINE__);
         }
         const bool want = wantsRenderable(entity);
         if (want) {
             if (registry.has<WaterBodyComponent>(entity) || registry.has<TerrainGrassComponent>(entity))
-                return false;
+                return syncFallback(__LINE__);
             const RenderTopologyKey key = renderTopologyKeyFor(entity);
+            const MeshRenderer& renderer = registry.get<MeshRenderer>(entity);
             if (has) {
                 const auto known = renderTopologyKeys.find(entity);
                 if (known != renderTopologyKeys.end() && known->second == key)
                     continue; // Not a topology change: updateRenderableBuffers handles it.
+                if (known != renderTopologyKeys.end() && rekeysInPlace(entity, known->second, key)) {
+                    if (key.castShadow && !known->second.castShadow)
+                        addedShadowCasters[renderer.materialOverride && renderer.material.pbr.doubleSided ? 1 : 0] +=
+                            existing->second.size();
+                    rekeys.push_back(entity);
+                    continue;
+                }
             }
-            const MeshRenderer& renderer = registry.get<MeshRenderer>(entity);
             if (renderer.material.shaderSource != MaterialShaderSource::BuiltIn ||
                 renderer.material.shader == MaterialShader::Water)
-                return false;
+                return syncFallback(__LINE__);
             const auto source = renderer.mesh.source();
             const auto& resource = renderer.mesh.resource();
             if (std::max<std::size_t>(1, source->materials.size()) > materialSlots)
-                return false;
+                return syncFallback(__LINE__);
             // New textures need the bindless texture table rebuilt.
             if (!source->images.empty()) {
                 if (!meshTextureSlots.contains(source.get()))
-                    return false;
+                    return syncFallback(__LINE__);
                 for (std::uint32_t image = 0; image < source->images.size(); ++image)
                     if (!textureGpuResources.contains(TextureId{resource->textureIdentity, image}))
-                        return false;
+                        return syncFallback(__LINE__);
             }
             const auto allocation = geometryHeapAllocations.find(resource.get());
             const bool resident = allocation != geometryHeapAllocations.end() &&
                                   allocation->second.vertexCount == source->vertices.size() &&
                                   allocation->second.indexCount == source->indices.size() + source->lodIndices.size();
             if (!resident && plannedMeshes.insert(resource.get()).second) {
-                addedVertices += source->vertices.size();
-                addedIndices += source->indices.size() + source->lodIndices.size();
+                plannedGeometry.push_back({static_cast<std::uint32_t>(source->vertices.size()),
+                                           static_cast<std::uint32_t>(source->indices.size() + source->lodIndices.size())});
             }
             const std::size_t sections = std::max<std::size_t>(1, resource->metadata.sections.size());
             addedRecords += sections;
@@ -453,7 +504,7 @@ bool synchronizeSceneIncrementally() {
         if (has || want)
             deltas.push_back({entity, has, want});
     }
-    if (deltas.empty()) {
+    if (deltas.empty() && rekeys.empty()) {
         topologyMeshRendererRevision = registry.componentRevision<MeshRenderer>();
         topologyRigidbodyRevision = registry.componentRevision<RigidbodyComponent>();
         return true;
@@ -461,33 +512,59 @@ bool synchronizeSceneIncrementally() {
     // Too many dead slots: compact with a full rebuild.
     const std::size_t tombstoneLimit = std::max<std::size_t>(256, renderables.size() / 4);
     if (renderableTombstones + removedRecords > tombstoneLimit)
-        return false;
+        return syncFallback(__LINE__);
 
     // Capacity: every buffer the new records are written to must already fit.
     const std::size_t records = renderables.size() + addedRecords;
     const std::size_t batches = instanceBatches.size() + addedRecords;
     const std::size_t materialEntries = materials.size() + addedRecords * materialSlots;
     // Conservative: ignore free ranges, assume everything lands at the high water.
+    // Replays the first-fit allocation of incrementalGeometry() on copies of the free lists, so a heap
+    // whose freed ranges (retired LOD meshes, streamed-out tiles) can take the new meshes is not
+    // mistaken for a full one. reclaimRetiredGeometry() runs before the real allocation and only
+    // adds free ranges, so this is conservative.
+    const auto simulatedHighWater = [&](std::vector<GeometryHeapRange> freeRanges, std::uint64_t highWater,
+                                        const bool vertices) {
+        for (const auto& planned : plannedGeometry) {
+            const std::uint32_t count = vertices ? planned.first : planned.second;
+            bool placed = false;
+            for (auto range = freeRanges.begin(); range != freeRanges.end(); ++range) {
+                if (range->count < count)
+                    continue;
+                range->first += count;
+                range->count -= count;
+                if (range->count == 0U)
+                    freeRanges.erase(range);
+                placed = true;
+                break;
+            }
+            if (!placed)
+                highWater += count;
+        }
+        return highWater;
+    };
     if (vertexBuffer.handle() == VK_NULL_HANDLE || indexBuffer.handle() == VK_NULL_HANDLE ||
-        sizeof(GpuVertex) * (geometryHeapVertexHighWater + addedVertices) > vertexBuffer.size() ||
-        sizeof(std::uint32_t) * (geometryHeapIndexHighWater + addedIndices) > indexBuffer.size())
-        return false;
+        sizeof(GpuVertex) * simulatedHighWater(geometryHeapFreeVertices, geometryHeapVertexHighWater, true) >
+            vertexBuffer.size() ||
+        sizeof(std::uint32_t) * simulatedHighWater(geometryHeapFreeIndices, geometryHeapIndexHighWater, false) >
+            indexBuffer.size())
+        return syncFallback(__LINE__);
     for (const Buffer& buffer : instanceBuffers)
         if (buffer.size() < sizeof(RendererInstanceData) * records)
-            return false;
+            return syncFallback(__LINE__);
     if (antialiasingLevel == AntialiasingLevel::TAA)
         for (const Buffer& buffer : previousTransformBuffers)
             if (buffer.size() < sizeof(RendererPreviousTransformData) * records)
-                return false;
+                return syncFallback(__LINE__);
     for (const Buffer& buffer : materialBuffers)
         if (buffer.size() < sizeof(GPUMaterialData) * materialEntries)
-            return false;
+            return syncFallback(__LINE__);
     for (const Buffer& buffer : compactGrassInstanceBuffers)
         if (buffer.size() < sizeof(std::uint32_t) * records)
-            return false;
+            return syncFallback(__LINE__);
     for (const Buffer& buffer : cullingObjectBuffers)
         if (buffer.size() < sizeof(Culling::GPUObjectData) * batches)
-            return false;
+            return syncFallback(__LINE__);
     const std::size_t databaseInstances = sceneGpu.database.instances().size() + addedRecords;
     for (const RenderView* renderView : {&mainView, scopeView.get(), scopeInputView.get()}) {
         if (renderView == nullptr)
@@ -497,7 +574,7 @@ bool synchronizeSceneIncrementally() {
             if (renderView->visibleInstanceBuffers[frame].size() < sizeof(std::uint32_t) * databaseInstances ||
                 renderView->indirectBuffers[frame].size() < indirectBytes ||
                 renderView->foliageIndirectBuffers[frame].size() < indirectBytes)
-                return false;
+                return syncFallback(__LINE__);
         }
     }
     {
@@ -507,7 +584,7 @@ bool synchronizeSceneIncrementally() {
                 std::min<std::size_t>(current.instances[category] + addedShadowCasters[category],
                                       ShadowMap::MaxCasterInstancesPerPage) >
                     shadowPageInstanceCapacity[category])
-                return false;
+                return syncFallback(__LINE__);
     }
 
     // Apply.
@@ -532,6 +609,30 @@ bool synchronizeSceneIncrementally() {
         appendRenderable(delta.entity);
         for (const std::size_t index : sceneGpu.renderableIndices.at(delta.entity))
             staticChange |= !renderables[index].dynamic;
+    }
+    for (const Entity entity : rekeys) {
+        const MeshRenderer& renderer = registry.get<MeshRenderer>(entity);
+        const RenderTopologyKey key = renderTopologyKeyFor(entity);
+        for (const std::size_t index : sceneGpu.renderableIndices.at(entity)) {
+            RenderableRecord& record = renderables[index];
+            InstanceBatch& batch = instanceBatches[record.batchIndex];
+            const bool casts = renderer.castShadow && batch.shaderSlot != GlassProgramSlot;
+            const bool dynamic = key.dynamicBody || renderer.shadowCacheMode == ShadowCacheMode::Dynamic;
+            staticChange |= !record.dynamic || !dynamic;
+            if (batch.castShadow != casts) {
+                // Its pages gain or lose it; it is alone in its batch, so
+                // small-caster culling applies to those pages.
+                if (record.lastWorldRevision != std::numeric_limits<std::uint64_t>::max())
+                    pendingRemovedSingleCasterShadowBounds.push_back(record.worldBounds);
+                if (casts)
+                    pendingIncrementalBlasBatches.push_back(record.batchIndex); // built if it has none yet
+            }
+            record.dynamic = dynamic;
+            batch.castShadow = casts;
+            hasShadowCasters |= casts;
+            batch.shadowCacheMode = renderer.shadowCacheMode;
+        }
+        renderTopologyKeys[entity] = key;
     }
     retireUnreferencedGeometry(releasedMeshes);
 

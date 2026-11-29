@@ -12,6 +12,8 @@ import Common.WetSurface;
 import Weather.RainOcclusionCommon;
 import Common.ScreenSpaceReflection;
 import Common.RayTracedReflectionQueue;
+import Common.Decals;
+import Common.Thermal;
 
 // GENERATED_SHADER_GRAPH_DECLARATIONS
 
@@ -84,6 +86,16 @@ import Common.MeshletDraw;
 // reads keep their registers allocated for every pixel even when skipped.
 #ifndef FORWARD_LOCAL_LIGHT_LOOP
 #define FORWARD_LOCAL_LIGHT_LOOP 1
+#endif
+// 1 applies the projected decals (Common/Decals.slang) before lighting.
+#ifndef FORWARD_DECALS
+#define FORWARD_DECALS 1
+#endif
+// 1 lets thermal vision (Common/Thermal.slang) replace the lit colour with
+// the surface's apparent temperature; it carries one flat per-instance
+// interpolant, the entity's ThermalSignatureComponent.
+#ifndef FORWARD_THERMAL
+#define FORWARD_THERMAL 1
 #endif
 // 1 builds the visibility-buffer resolve (compute entry visibilityResolveMain)
 // instead of the raster stages: each pixel's triangle comes from the
@@ -217,6 +229,10 @@ struct ForwardVertexOutput
     // Object pivot, the centre the card normals are bent around.
     [[vk::location(11)]] nointerpolation float3 instancePivot;
 #endif
+#if FORWARD_THERMAL
+    // RendererInstanceData.scaleBase.w: ThermalSignatureComponent::encoded().
+    [[vk::location(12)]] nointerpolation float thermalSignature;
+#endif
 #if FORWARD_OUTPUT_VELOCITY
     [[vk::location(7)]] noperspective float2 currentNdc;
     [[vk::location(8)]] float4 previousClip;
@@ -279,6 +295,9 @@ ForwardVertexOutput shadeForwardVertex(ForwardVertexInput input, uint visibleInd
     output.materialIndex = materialIndex;
 #if MATERIAL_VARIANT == 5
     output.instancePivot = instance.positionMaterial.xyz;
+#endif
+#if FORWARD_THERMAL
+    output.thermalSignature = instance.scaleBase.w;
 #endif
     output.texCoord = input.texCoord;
     output.texCoord1 = input.texCoord1;
@@ -377,6 +396,9 @@ struct ForwardFragmentInput
 #if MATERIAL_VARIANT == 5
     // Object pivot, the centre the card normals are bent around.
     [[vk::location(11)]] nointerpolation float3 instancePivot;
+#endif
+#if FORWARD_THERMAL
+    [[vk::location(12)]] nointerpolation float thermalSignature;
 #endif
 #if FORWARD_OUTPUT_VELOCITY
     [[vk::location(7)]] noperspective float2 currentNdc;
@@ -682,6 +704,31 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     roughness = clamp(graphSurface.roughness, 0.045, 1.0);
     normal = normalize(graphSurface.normal);
 #endif
+#if FORWARD_DECALS
+    // Projected decals repaint the surface before it is made wet and lit.
+    float3 decalEmissive = 0.0;
+    if (frame.decalGrid.w > 0.5)
+    {
+        // World size of one pixel, which picks the decal texture mip.
+        const float pixelDistance = length(frame.cameraPosition.xyz - input.worldPosition);
+        const float metresPerPixel = pixelDistance * 2.0 /
+            max(abs(frame.projection[1][1]) * frame.clusteredViewportNearFar.y, 1.0);
+        DecalSurface decalSurface;
+        decalSurface.albedo = albedo;
+        decalSurface.roughness = roughness;
+        decalSurface.metallic = metallic;
+        decalSurface.normal = normal;
+        decalSurface.emissive = 0.0;
+        applyDecals(frame, input.worldPosition, geometricNormal, metresPerPixel, decalSurface);
+        albedo = decalSurface.albedo;
+        roughness = clamp(decalSurface.roughness, 0.045, 1.0);
+        metallic = saturate(decalSurface.metallic);
+        normal = decalSurface.normal;
+        decalEmissive = decalSurface.emissive;
+    }
+#endif
+    // Wetness the thermal model sees (evaporative cooling).
+    float thermalWetness = 0.0;
     // Rain wetness. World-space and view independent, so Scene View shows it too.
     if (frame.wetnessParams.x > 0.0)
     {
@@ -702,6 +749,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
             // A soaked rim around every puddle.
             surfaceWet = max(surfaceWet, smoothstep(threshold - 0.22, threshold, mask) * upFacing * wetness);
         }
+        thermalWetness = max(surfaceWet, puddle);
         // Water fills a porous surface's pores and darkens it (Lagarde,
         // "Water drop"); polished and metallic surfaces barely change colour.
         const float porosity = saturate((roughness - 0.15) * 2.0) * (1.0 - metallic);
@@ -1033,6 +1081,9 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
 #ifdef ENGINE_SHADER_GRAPH
     emissive = graphSurface.emission;
 #endif
+#if FORWARD_DECALS
+    emissive += decalEmissive;
+#endif
     float3 fresnelIbl = fresnelSchlickRoughness(nDotV, f0, roughness);
     const bool disableSpecularIbl = frame.pbrDebugView == PBR_DEBUG_NO_SPECULAR_IBL;
     // Multiple-scattering IBL (Fdez-Aguera 2019). FssEss is the split-sum
@@ -1192,6 +1243,35 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
                     : screenSample(screenSpaceGi, input.position.xy /
                           float2(frame.clusteredViewportNearFar.x, frame.clusteredViewportNearFar.y)).rgb;
 
+    // Thermal vision: the apparent temperature replaces the light. Nothing
+    // is queued for the reflection and local-light passes, which would add
+    // light on top of it.
+    bool thermalOverride = false;
+#if FORWARD_THERMAL
+    if (thermalActive(frame))
+    {
+        ThermalSurface thermal;
+        thermal.albedo = albedo;
+        thermal.metallic = metallic;
+        thermal.roughness = roughness;
+        thermal.normal = normal;
+        thermal.viewDirection = viewDirection;
+        thermal.sunExposure = max(dot(geometricNormal, lightDirection), 0.0) * finalVisibility;
+        thermal.emission = emissive;
+        thermal.wetness = thermalWetness;
+#if MATERIAL_VARIANT == 5
+        thermal.offset = frame.thermalParams2.z;
+        // Leaves are thin: they barely store the sun's heat.
+        thermal.sunExposure *= 0.35;
+#else
+        thermal.offset = 0.0;
+#endif
+        thermal.signature = input.thermalSignature;
+        color = thermalEncode(thermalSurfaceTemperature(frame, thermal));
+        thermalOverride = true;
+    }
+#endif
+
     ForwardFragmentOutput output;
     output.color = float4(color, baseColor.a);
 #if FORWARD_OUTPUT_VELOCITY
@@ -1205,7 +1285,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     // adds weight * (1 - confidence) * rt * (traced - fallback).
     {
         const float residual = 1.0 - saturate(screenSpaceReflection.confidence);
-        bool rtQueued = ssrTraced && (frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_RT_REFLECTIONS) != 0u &&
+        bool rtQueued = ssrTraced && !thermalOverride && (frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_RT_REFLECTIONS) != 0u &&
                         residual >= RT_REFLECTION_MIN_RESIDUAL && !IsHelperLane() &&
                         (frame.pbrDebugView < PBR_DEBUG_ALBEDO || frame.pbrDebugView == PBR_DEBUG_REFLECTIONS ||
                          frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE);
@@ -1230,7 +1310,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     // `color` holds specularIbl with the fallback reflection; the trace
     // replaces it by confidence. The reflection pass rebuilds the ray from
     // the depth and the deferred surface's normal and roughness.
-    output.ssrRequested = ssrTraced && (frame.pbrDebugView < PBR_DEBUG_ALBEDO ||
+    output.ssrRequested = ssrTraced && !thermalOverride && (frame.pbrDebugView < PBR_DEBUG_ALBEDO ||
                                         frame.pbrDebugView == PBR_DEBUG_REFLECTIONS ||
                                         frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE);
     output.ssrFallback = resolvedReflection;
@@ -1246,7 +1326,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     if (doubleSided)
         nDotLMode = LocalNDotLWrapped;
 #endif
-    output.localLightData = deferLocalLights
+    output.localLightData = deferLocalLights && !thermalOverride
                                 ? packDeferredLocalSurface(normal, (1.0 - metallic) * albedo / PBR_PI, roughness, f0,
                                                            1.0 / singleScatterAlbedo - 1.0, nDotLMode)
                                 : uint4(0u, 0u, 0u, 0u);
@@ -1318,6 +1398,7 @@ struct VisibilityInstanceTransform
     float3 scale;
     float3 translation;
     uint materialBase;
+    float thermalSignature;
 };
 
 VisibilityInstanceTransform visibilityInstanceTransform(uint visibleInstance)
@@ -1333,6 +1414,7 @@ VisibilityInstanceTransform visibilityInstanceTransform(uint visibleInstance)
     result.scale = instance.scaleBase.xyz;
     result.translation = instance.positionMaterial.xyz;
     result.materialBase = asuint(instance.positionMaterial.w);
+    result.thermalSignature = instance.scaleBase.w;
     return result;
 }
 
@@ -1439,6 +1521,9 @@ void visibilityResolveMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
     input.materialIndex = transform.materialBase + packedMaterial;
 #if MATERIAL_VARIANT == 5
     input.instancePivot = transform.translation;
+#endif
+#if FORWARD_THERMAL
+    input.thermalSignature = transform.thermalSignature;
 #endif
     // Derivative of normalize(n): the change of n without its radial part.
     const float inverseLength = rsqrt(max(dot(input.normal, input.normal), 1e-12));

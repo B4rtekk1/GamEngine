@@ -473,7 +473,8 @@ void writeCullingSet(const std::uint32_t frame, const VkDescriptorImageInfo& hiZ
 // view's own pool, so a secondary view is created and destroyed on its own.
 void createViewCullingResources() {
     const auto objectCount = static_cast<uint32_t>(instanceBatches.size());
-    const auto genericCapacity = std::max(1u, objectCount + objectCount / 2u + 1u);
+    // 2x + 1024: streamed worlds add and drop thousands of objects; every shortfall is a full rebuild.
+    const auto genericCapacity = std::max(1u, objectCount * 2u + 1024u);
     const auto passCapacity = genericCapacity;
     const std::uint32_t meshletCapacity = meshletVisibleCapacity;
     const VkExtent2D extent = viewExtent();
@@ -523,7 +524,7 @@ void createViewCullingResources() {
             device, sizeof(Culling::MeshletCullUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, vulkanDevice.allocator());
         // Headroom for instances added by incremental topology syncs.
         const std::size_t visibleInstanceCount = sceneGpu.database.instances().size();
-        std::vector<std::uint32_t> emptyVisibleInstances(visibleInstanceCount + visibleInstanceCount / 4U + 1024U);
+        std::vector<std::uint32_t> emptyVisibleInstances(visibleInstanceCount * 2U + 2048U);
         view->visibleInstanceBuffers[frame].createDeviceLocal(
             vulkanDevice.physical(), device, emptyVisibleInstances.data(),
             sizeof(std::uint32_t) * emptyVisibleInstances.size(),
@@ -990,7 +991,8 @@ void createCullingResources() {
     // Generic descriptors remain valid in a grass-only scene, but
     // their backing allocations need one inert element. Their draw
     // counts stay zero because objectCount itself remains zero.
-    const auto genericCapacity = std::max(1u, objectCount + objectCount / 2u + 1u);
+    // 2x + 1024: streamed worlds add and drop thousands of objects; every shortfall is a full rebuild.
+    const auto genericCapacity = std::max(1u, objectCount * 2u + 1024u);
     // Passes and indirect draws require a non-zero physical capacity.
     // Runtime culling still receives objectCount, which may be zero.
     const auto passCapacity = genericCapacity;
@@ -999,10 +1001,11 @@ void createCullingResources() {
     const ShadowPageRequirements shadowRequired = shadowPageRequirements();
     for (std::size_t category = 0; category < 2; ++category) {
         const std::uint32_t casters = shadowRequired.casters[category];
-        shadowPageCasterCapacity[category] = casters + casters / 2U + 1U;
+        // 2x + 128: streamed worlds add casters continuously; each shortfall is a full scene rebuild.
+        shadowPageCasterCapacity[category] = casters * 2U + 128U;
         const std::uint32_t instances = shadowRequired.instances[category];
         shadowPageInstanceCapacity[category] =
-            std::min<std::uint32_t>(instances + instances / 2U + 1U, ShadowMap::MaxCasterInstancesPerPage);
+            std::min<std::uint32_t>(instances * 2U + 128U, ShadowMap::MaxCasterInstancesPerPage);
     }
     const auto shadowPassCapacity = shadowPageCasterCapacity[0];
     const auto shadowTwoSidedPassCapacity = shadowPageCasterCapacity[1];
@@ -2511,15 +2514,33 @@ void createCommandBuffers() {
 std::uint32_t updateVirtualShadowClipmaps(const Vec3& cameraPosition,
                                           std::array<Mat4, ShadowMap::ClipLevelCount>& matrices,
                                           Vec3& previousCameraPosition, Vec3& previousLightDirection,
-                                          bool& valid) const {
+                                          bool& valid) {
     const DirectionalLight light = directionalLight();
     std::uint32_t updateMask = 0;
 
+    // The clipmaps' depth range and the coarsest level follow the scene
+    // bounds, and any change to them changes every level's matrix: the whole
+    // page cache is then redrawn. Debris spreading after a blast refits the
+    // bounds on every topology rebuild, so the clipmaps use a padded copy
+    // that only moves once the scene leaves it (or shrinks a lot).
+    {
+        const glm::vec3 centre = sceneCenter.native();
+        const glm::vec3 offset = glm::abs(centre - vsmSceneCenter.native());
+        const float reach = std::max({offset.x, offset.y, offset.z}) + sceneRadius;
+        if (!vsmSceneBoundsValid || reach > vsmSceneRadius || sceneRadius < vsmSceneRadius * 0.25F) {
+            vsmSceneCenter = sceneCenter;
+            vsmSceneRadius = std::max(sceneRadius * 1.25F, 1.0F);
+            vsmSceneBoundsValid = true;
+        }
+    }
+    const Vec3 fitCenter = vsmSceneCenter;
+    const float fitRadius = vsmSceneRadius;
+
     constexpr std::array<float, 6> baseExtents{6.0F, 12.0F, 24.0F, 48.0F, 96.0F, 192.0F};
-    // sceneRadius is the largest AABB half-extent, not a sphere radius.
+    // fitRadius is the largest AABB half-extent, not a sphere radius.
     // Enclose its diagonal for every light orientation. The final level
     // is scene-centred and fits in the permanently requested 10x10 tiles.
-    const float sceneBoundingRadius = sceneRadius * std::sqrt(3.0F);
+    const float sceneBoundingRadius = fitRadius * std::sqrt(3.0F);
     const float farExtent = std::max(324.0F, sceneBoundingRadius * ShadowMap::FallbackExtentScale);
     const Vec3 direction = light.direction.normalized();
     Vec3 up{0.0F, 1.0F, 0.0F};
@@ -2530,7 +2551,7 @@ std::uint32_t updateVirtualShadowClipmaps(const Vec3& cameraPosition,
 
     for (std::uint32_t level = 0; level < ShadowMap::ClipLevelCount; ++level) {
         const float extent = level < baseExtents.size() ? baseExtents[level] : farExtent;
-        const Vec3 clipCenter = level + 1 == ShadowMap::ClipLevelCount ? sceneCenter : cameraPosition;
+        const Vec3 clipCenter = level + 1 == ShadowMap::ClipLevelCount ? fitCenter : cameraPosition;
         // Page-sized snapping makes the virtual address space stable
         // while the camera moves inside a page. Cached physical pages
         // therefore survive ordinary sub-page camera motion.
@@ -2539,8 +2560,8 @@ std::uint32_t updateVirtualShadowClipmaps(const Vec3& cameraPosition,
         const float snappedY = std::round(dot(clipCenter, lightUp) / worldUnitsPerPage) * worldUnitsPerPage;
         // Keep depth encoding independent of the camera so pages can
         // be remapped when the clipmap scrolls without being redrawn.
-        const float alongLight = dot(sceneCenter, direction);
-        const float lightDistance = sceneRadius * 2.0F + extent;
+        const float alongLight = dot(fitCenter, direction);
+        const float lightDistance = fitRadius * 2.0F + extent;
         // Construct the basis directly. lookAt(target - direction * d,
         // target) loses precision when subtracting large world positions,
         // changing the depth/basis during what should be a pure scroll.
@@ -2551,7 +2572,7 @@ std::uint32_t updateVirtualShadowClipmaps(const Vec3& cameraPosition,
         view[3] = {-snappedX, -snappedY, alongLight - lightDistance, 1.0F};
         const Mat4 lightView{view};
         const Mat4 lightProjection =
-            Mat4::scale(Mat4::ortho(-extent, extent, -extent, extent, 0.1F, sceneRadius * 4.0F + extent * 2.0F),
+            Mat4::scale(Mat4::ortho(-extent, extent, -extent, extent, 0.1F, fitRadius * 4.0F + extent * 2.0F),
                         Vec3{1.0F, -1.0F, 1.0F});
         const Mat4 next = lightProjection * lightView;
         // Matrix work is tiny compared with rerasterization. Update all

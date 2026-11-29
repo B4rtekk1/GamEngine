@@ -108,4 +108,50 @@ TEST(VsmPagePolicyTests, ContinuousAnimationRefreshesEveryTileWithSmallBudget) {
         }
     }
 }
+
+TEST(VsmPagePolicyTests, DirtySpanCoversOnlyTheFootprint) {
+    constexpr float texel = 1.0F / 8192.0F;
+    std::int32_t first{}, last{};
+    // Well inside page 5 (of 32): only that page.
+    vsmDirtyPageSpan(5.2F / 32.0F, 5.6F / 32.0F, 32, texel, first, last);
+    EXPECT_EQ(first, 5);
+    EXPECT_EQ(last, 5);
+    // Across a page edge: both pages, nothing more.
+    vsmDirtyPageSpan(5.9F / 32.0F, 6.1F / 32.0F, 32, texel, first, last);
+    EXPECT_EQ(first, 5);
+    EXPECT_EQ(last, 6);
+    // Within a texel of the edge: the margin takes the neighbour too.
+    vsmDirtyPageSpan(6.0F / 32.0F + 0.25F * texel, 6.5F / 32.0F, 32, texel, first, last);
+    EXPECT_EQ(first, 5);
+    EXPECT_EQ(last, 6);
+}
+
+TEST(VsmPagePolicyTests, DirtySpanClampsToTheClipmap) {
+    std::int32_t first{}, last{};
+    vsmDirtyPageSpan(-0.5F, 1.5F, 32, 1.0F / 8192.0F, first, last);
+    EXPECT_EQ(first, 0);
+    EXPECT_EQ(last, 31);
+    vsmDirtyPageSpan(1.0F, 1.0F, 32, 0.0F, first, last);
+    EXPECT_EQ(first, 31);
+    EXPECT_EQ(last, 31);
+}
+
+TEST(VsmPagePolicyTests, FineLevelsRefreshEveryFrame) {
+    for (std::uint32_t level = 0; level < 2; ++level)
+        EXPECT_FALSE(vsmRefreshThrottled(level, 2, 101, 100));
+}
+
+TEST(VsmPagePolicyTests, CoarseLevelsRefreshAtAReducedRate) {
+    // Level 2: every 2 frames, level 3: every 4, level 4 and coarser: every 8.
+    EXPECT_TRUE(vsmRefreshThrottled(2, 2, 101, 100));
+    EXPECT_FALSE(vsmRefreshThrottled(2, 2, 102, 100));
+    EXPECT_TRUE(vsmRefreshThrottled(3, 2, 103, 100));
+    EXPECT_FALSE(vsmRefreshThrottled(3, 2, 104, 100));
+    for (std::uint32_t level = 4; level < 7; ++level) {
+        EXPECT_TRUE(vsmRefreshThrottled(level, 2, 107, 100));
+        EXPECT_FALSE(vsmRefreshThrottled(level, 2, 108, 100));
+    }
+    // A page that has not been rendered for long is never held back.
+    EXPECT_FALSE(vsmRefreshThrottled(6, 2, 1000, 0));
+}
 } // namespace Engine

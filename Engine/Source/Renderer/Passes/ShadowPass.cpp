@@ -95,7 +95,7 @@ void ShadowPass::create(
         }
 
         // This is a compact list, not an array indexed by binding number.
-        VkDescriptorSetLayoutBinding bindings[33]{};
+        VkDescriptorSetLayoutBinding bindings[36]{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         bindings[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
@@ -167,6 +167,14 @@ void ShadowPass::create(
              {RtReflectionRequestBinding, RtReflectionQueueBinding, RtReflectionClaimBinding})
             bindings[binding] = {binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
                                  VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        // Projected decals, applied by Forward before lighting; see setDecals().
+        bindings[DecalBinding] = {DecalBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                  VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[DecalTextureBinding] = {DecalTextureBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                         DecalTextureCount, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+                                         nullptr};
+        bindings[DecalGridBinding] = {DecalGridBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         // The DDGI ray generation shader binds this set directly to shade hits
         // with the frame data, materials, their textures and the sky.
         if (rayTracingStages_)
@@ -196,9 +204,10 @@ void ShadowPass::create(
         // IBL and material samplers, two UBOs and nine SSBOs.
         const VkDescriptorPoolSize poolSizes[] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-             frameCount * 6U * (MaxMaterialTextures + 17U + ReflectionProbeManager::TextureDescriptorCount)},
+             frameCount * 6U *
+                 (MaxMaterialTextures + 17U + ReflectionProbeManager::TextureDescriptorCount + DecalTextureCount)},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, frameCount * 6U * 2U},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 6U * 13U},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, frameCount * 6U * 15U},
         };
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.maxSets = frameCount * 6;
@@ -754,6 +763,28 @@ void ShadowPass::setRainOcclusion(const std::uint32_t frameIndex, const VkDescri
     }
 }
 
+void ShadowPass::setDecals(const std::uint32_t frameIndex, const VkBuffer decals, const VkBuffer grid,
+                           const std::span<const VkDescriptorImageInfo> textures) const {
+    if (textures.size() != DecalTextureCount)
+        throw std::invalid_argument("ShadowPass::setDecals expects DecalTextureCount images");
+    const VkDescriptorBufferInfo decalInfo{decals, 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo gridInfo{grid, 0, VK_WHOLE_SIZE};
+    // Every set shares the layout; valid resources keep any pipeline that
+    // statically declares the bindings safe.
+    for (const auto* sets : {&descriptorSets_, &grassDescriptorSets_, &grassVelocityDescriptorSets_,
+                             &grassShadowDescriptorSets_, &shadowDescriptorSets_, &shadowTwoSidedDescriptorSets_}) {
+        const std::array<VkWriteDescriptorSet, 3> writes{{
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets->at(frameIndex), DecalBinding, 0, 1,
+             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &decalInfo, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets->at(frameIndex), DecalTextureBinding, 0,
+             DecalTextureCount, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, textures.data(), nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets->at(frameIndex), DecalGridBinding, 0, 1,
+             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gridInfo, nullptr},
+        }};
+        vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+}
+
 void ShadowPass::setSsgiTexture(const std::uint32_t frameIndex, const VkDescriptorImageInfo& texture) const {
     const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                      nullptr,
@@ -1248,6 +1279,10 @@ void ShadowPass::invalidateCache() noexcept {
     pageUpdatesPending_ = false;
 }
 
+// gpu_culling.slang hard-codes the small-caster threshold in clip units.
+static_assert(ShadowMap::VirtualResolution == 8192, "Update SMALL_CASTER_CLIP_EXTENT in gpu_culling.slang");
+static_assert(ShadowPass::SmallCasterTexels == 2.0F, "Update SMALL_CASTER_CLIP_EXTENT in gpu_culling.slang");
+
 void ShadowPass::preparePages(const std::array<Mat4, ShadowMap::ClipLevelCount>& clipMatrices,
                               const Mat4& cameraViewProjection, const std::span<const Culling::GPUObjectData> objects,
                               const std::span<const Culling::GPUObjectData> dirtyObjects,
@@ -1287,6 +1322,7 @@ void ShadowPass::preparePages(const std::array<Mat4, ShadowMap::ClipLevelCount>&
             const glm::mat4 model = gpuMatrix(object.model);
             const glm::vec3 extent = maximum - minimum;
             const bool animated = object.localAabbMin.w == AnimatedDirtyBoundsFlag;
+            const bool smallCasterCullable = object.localAabbMax.w == SmallCasterCullableFlag;
             for (std::uint32_t level = 0; level < ShadowMap::ClipLevelCount; ++level) {
                 if (requireCachedMatrix && !cachedClipMatricesValid_[level])
                     continue;
@@ -1315,18 +1351,23 @@ void ShadowPass::preparePages(const std::array<Mat4, ShadowMap::ClipLevelCount>&
                 }
                 if (maximumUv.x <= 0.0F || maximumUv.y <= 0.0F || minimumUv.x >= 1.0F || minimumUv.y >= 1.0F)
                     continue;
-                const std::int32_t minimumX = std::clamp(
-                    static_cast<std::int32_t>(std::floor(std::clamp(minimumUv.x, 0.0F, 1.0F) * pageCount)) - 1, 0,
-                    pageCount - 1);
-                const std::int32_t minimumY = std::clamp(
-                    static_cast<std::int32_t>(std::floor(std::clamp(minimumUv.y, 0.0F, 1.0F) * pageCount)) - 1, 0,
-                    pageCount - 1);
-                const std::int32_t maximumX = std::clamp(
-                    static_cast<std::int32_t>(std::floor(std::clamp(maximumUv.x, 0.0F, 1.0F) * pageCount)) + 1, 0,
-                    pageCount - 1);
-                const std::int32_t maximumY = std::clamp(
-                    static_cast<std::int32_t>(std::floor(std::clamp(maximumUv.y, 0.0F, 1.0F) * pageCount)) + 1, 0,
-                    pageCount - 1);
+                // The GPU skips such a caster on this level (same test on
+                // its unpadded box, which this world box encloses; the 0.9
+                // keeps rounding on the conservative side).
+                if (smallCasterCullable &&
+                    std::max(maximumUv.x - minimumUv.x, maximumUv.y - minimumUv.y) *
+                            static_cast<float>(ShadowMap::VirtualResolution) <
+                        SmallCasterTexels * 0.9F)
+                    continue;
+                // Only the pages the caster's footprint touches hold its
+                // depth (pages are rasterized without a border and casters
+                // are not offset in light space). One texel of margin covers
+                // rounding; a whole page on each side used to make every
+                // moving caster redraw 9+ pages per clip level.
+                constexpr float margin = 1.0F / static_cast<float>(ShadowMap::VirtualResolution);
+                std::int32_t minimumX{}, maximumX{}, minimumY{}, maximumY{};
+                vsmDirtyPageSpan(minimumUv.x, maximumUv.x, pageCount, margin, minimumX, maximumX);
+                vsmDirtyPageSpan(minimumUv.y, maximumUv.y, pageCount, margin, minimumY, maximumY);
                 for (std::int32_t y = minimumY; y <= maximumY; ++y) {
                     for (std::int32_t x = minimumX; x <= maximumX; ++x) {
                         const std::uint32_t key =
@@ -1675,6 +1716,11 @@ void ShadowPass::preparePages(const std::array<Mat4, ShadowMap::ClipLevelCount>&
     for (const auto physical : dirtyPages) {
         if (pagesToRender_.size() >= maxPageUpdates)
             break;
+        const PhysicalPage& page = physicalPages_[physical];
+        if (vsmRefreshThrottled(page.level, FirstThrottledRefreshLevel, cacheClock_, page.lastRendered)) {
+            pageUpdatesPending_ = true; // still dirty: refreshed a few frames later
+            continue;
+        }
         pagesToRender_.push_back(physical);
         scheduled[physical] = true;
         ++cacheStatistics_.refreshedPages;

@@ -40,8 +40,14 @@ struct ImpactSettings final {
     float freshShade = 1.12F;
     /** Brightness of the bullet's own channel at the bottom of the crater. */
     float coreShade = 0.2F;
-    /** Fragments thrown out of every impact (purely visual, no physics). */
-    int chipsPerHit = 6;
+    /**
+     * Polygon chips thrown out of every impact (purely visual, no physics;
+     * also enables the material's own fragments on destructibles). 0: off,
+     * impacts give off dust instead.
+     */
+    int chipsPerHit = 0;
+    /** Scale of the dust puff of every impact (0: none). */
+    float dust = 1.0F;
     /**
      * Textured meshes would re-upload their textures on every carve (the
      * renderer keys textures by mesh resource). Off until that is shared.

@@ -56,6 +56,34 @@ inline bool vsmPageEvictable(std::uint64_t lastUsed, std::uint64_t cacheClock) n
     return cacheClock >= lastUsed && cacheClock - lastUsed >= VsmMinimumEvictionAge;
 }
 
+// Virtual pages [first, last] along one axis that a caster spanning
+// [low, high] (clip-map UV) can have written. Pages are rasterized without a
+// border and casters are not offset in light space, so only the footprint
+// plus `margin` (a texel, for rounding) is stale when it changes.
+inline void vsmDirtyPageSpan(const float low, const float high, const std::int32_t pagesPerAxis, const float margin,
+                             std::int32_t& first, std::int32_t& last) noexcept {
+    const auto page = [&](const float uv) {
+        const float clamped = uv < 0.0F ? 0.0F : (uv > 1.0F ? 1.0F : uv);
+        const auto index = static_cast<std::int32_t>(std::floor(clamped * static_cast<float>(pagesPerAxis)));
+        return index < 0 ? 0 : (index > pagesPerAxis - 1 ? pagesPerAxis - 1 : index);
+    };
+    first = page(low - margin);
+    last = page(high + margin);
+}
+
+// Dirty pages of coarse levels (>= firstThrottledLevel) are refreshed at most
+// every 2^min(level - firstThrottledLevel + 1, 3) frames. They stay dirty
+// until refreshed, so the final state always lands; continuous motion just
+// redraws the large, expensive coarse pages less often.
+inline bool vsmRefreshThrottled(const std::uint32_t level, const std::uint32_t firstThrottledLevel,
+                                const std::uint64_t cacheClock, const std::uint64_t lastRendered) noexcept {
+    if (level < firstThrottledLevel || cacheClock < lastRendered)
+        return false;
+    const std::uint32_t step = level - firstThrottledLevel + 1U;
+    const std::uint64_t period = std::uint64_t{1} << (step < 3U ? step : 3U);
+    return cacheClock - lastRendered < period;
+}
+
 inline bool vsmRefreshBefore(std::uint32_t left, std::uint32_t right, std::uint64_t leftRendered,
                              std::uint64_t rightRendered, std::uint32_t leftLevel, std::uint32_t rightLevel) noexcept {
     if (leftRendered != rightRendered)
