@@ -1227,7 +1227,7 @@ drawEditorMenuBar(Engine::ScenePreset& scene, Engine::Renderer& renderer, Engine
             thermalChanged |= ImGui::Checkbox("Enabled##thermal", &thermal.enabled);
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
                 ImGui::SetTooltip("Long-wave IR view of the Game View and the sight. Not saved with the scene.");
-            constexpr std::array<const char*, 4> paletteLabels{"White hot", "Black hot", "Ironbow", "Green hot"};
+            constexpr std::array<const char*, 5> paletteLabels{"White hot", "Black hot", "Ironbow", "Green hot", "Rainbow"};
             int palette = static_cast<int>(thermal.palette);
             if (ImGui::Combo("Palette##thermal", &palette, paletteLabels.data(), static_cast<int>(paletteLabels.size()))) {
                 thermal.palette = static_cast<Engine::ThermalPalette>(palette);
@@ -1237,6 +1237,15 @@ drawEditorMenuBar(Engine::ScenePreset& scene, Engine::Renderer& renderer, Engine
                                                      -50.0F, 600.0F, "%.1f C", "%.1f C");
             thermalChanged |= ImGui::SliderFloat("Noise##thermal", &thermal.noise, 0.0F, 1.0F);
             thermalChanged |= ImGui::SliderFloat("Detail enhancement##thermal", &thermal.detailEnhancement, 0.0F, 2.0F);
+            thermalChanged |= ImGui::SliderFloat("Sensor lines##thermal", &thermal.sensorLines, 0.0F, 1080.0F,
+                                                 "%.0f (0 = native)");
+            thermalChanged |= ImGui::SliderFloat("Zoom (narrow FOV)##thermal", &thermal.zoom, 1.0F, 4.0F, "%.2fx");
+            constexpr std::array<const char*, 4> frameLabels{"None", "Rectangle", "Round", "Goggles"};
+            int frameShape = static_cast<int>(thermal.frame);
+            if (ImGui::Combo("Frame##thermal", &frameShape, frameLabels.data(), static_cast<int>(frameLabels.size()))) {
+                thermal.frame = static_cast<Engine::ThermalFrame>(frameShape);
+                thermalChanged = true;
+            }
             ImGui::Separator();
             thermalChanged |= ImGui::SliderFloat("Air##thermal", &thermal.ambientTemperature, -40.0F, 50.0F, "%.1f C");
             thermalChanged |= ImGui::SliderFloat("Sky##thermal", &thermal.skyTemperature, -70.0F, 20.0F, "%.1f C");
@@ -1274,6 +1283,8 @@ drawEditorMenuBar(Engine::ScenePreset& scene, Engine::Renderer& renderer, Engine
             nightChanged |= ImGui::SliderFloat("Halo##night-vision", &nightVision.halo, 0.0F, 2.0F);
             nightChanged |= ImGui::SliderFloat("Noise##night-vision", &nightVision.noise, 0.0F, 1.0F);
             nightChanged |= ImGui::SliderFloat("Tube mask##night-vision", &nightVision.tubeMask, 0.0F, 1.0F);
+            nightChanged |= ImGui::Checkbox("Goggles##night-vision", &nightVision.goggles);
+            nightChanged |= ImGui::SliderFloat("Zoom (narrow FOV)##night-vision", &nightVision.zoom, 1.0F, 4.0F, "%.2fx");
             ImGui::PopItemWidth();
             if (nightChanged)
                 renderer.setNightVisionSettings(nightVision);

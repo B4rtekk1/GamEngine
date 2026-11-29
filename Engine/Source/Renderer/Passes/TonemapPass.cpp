@@ -44,8 +44,8 @@ struct TonemapSettings {
     // Lens centre from the screen centre, in screen heights (x right, y down).
     float scopeCentreX;
     float scopeCentreY;
-    // Imaging sensor (see aces_tonemap.slang): 0 off, 1..4 thermal palette,
-    // 5/6 night vision phosphor; then the mode's parameters and noise phase.
+    // Imaging sensor (see aces_tonemap.slang): 0 off, 1..5 thermal palette,
+    // 6/7 night vision phosphor; then the mode's parameters and noise phase.
     float sensorMode;
     float sensorParam0;
     float sensorParam1;
@@ -436,12 +436,42 @@ void TonemapPass::draw(const VkCommandBuffer commandBuffer, const VkImageView ta
         sensor.sensorParam1 = std::max(thermal_.rangeMax, thermal_.rangeMin + 0.5F);
         sensor.sensorNoise = std::clamp(thermal_.noise, 0.0F, 1.0F);
         sensor.sensorParam2 = std::clamp(thermal_.detailEnhancement, 0.0F, 2.0F);
+        if (thermal_.frame == ThermalFrame::Goggles) {
+            // The main image stays ordinary; the sight fields describe the two
+            // displays instead (scopeReticle 2 marks goggles in the shader).
+            sensor.scopeMagnification = 0.0F;
+            sensor.scopeReticle = 2.0F;
+            sensor.scopeRadius = ThermalGogglesRadius;
+            sensor.scopeEyeOffsetX = ThermalGogglesSeparation;
+            sensor.scopeEyeOffsetY = std::max(thermal_.sensorLines, 0.0F);
+            sensor.scopePicture = scopePicture_ ? 1.0F : 0.0F;
+            sensor.scopeCentreX = 0.0F;
+            sensor.scopeCentreY = 0.0F;
+        } else {
+            // Fields the thermal path does not otherwise use (aces_tonemap.slang).
+            sensor.focusDistance = std::max(thermal_.sensorLines, 0.0F);
+            sensor.aperture = std::max(thermal_.zoom, 1.0F);
+            sensor.maxBlurPixels = static_cast<float>(thermal_.frame);
+        }
     } else if (nightVision_.enabled) {
-        sensor.sensorMode = nightVision_.phosphor == NightVisionPhosphor::Green ? 5.0F : 6.0F;
+        sensor.sensorMode = nightVision_.phosphor == NightVisionPhosphor::Green ? 6.0F : 7.0F;
         sensor.sensorParam0 = std::clamp(nightVision_.gain, 0.0F, 10.0F);
         sensor.sensorParam1 = std::clamp(nightVision_.halo, 0.0F, 2.0F);
         sensor.sensorNoise = std::clamp(nightVision_.noise, 0.0F, 1.0F);
         sensor.sensorParam2 = std::clamp(nightVision_.tubeMask, 0.0F, 1.0F);
+        if (nightVision_.goggles) {
+            // Same layout as the thermal goggles; the tubes are the displays,
+            // so the monocular mask is off.
+            sensor.sensorParam2 = 0.0F;
+            sensor.scopeMagnification = 0.0F;
+            sensor.scopeReticle = 2.0F;
+            sensor.scopeRadius = ThermalGogglesRadius;
+            sensor.scopeEyeOffsetX = ThermalGogglesSeparation;
+            sensor.scopeEyeOffsetY = 0.0F;
+            sensor.scopePicture = scopePicture_ ? 1.0F : 0.0F;
+            sensor.scopeCentreX = 0.0F;
+            sensor.scopeCentreY = 0.0F;
+        }
     }
     vkCmdPushConstants(commandBuffer, pipeline_.layout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sensor), &sensor);
     const VkViewport viewport{0.0F, 0.0F, static_cast<float>(extent.width), static_cast<float>(extent.height),

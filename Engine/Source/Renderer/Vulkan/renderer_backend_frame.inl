@@ -864,9 +864,45 @@ static constexpr float ScopeOverscan = 1.06F;
 // Lens-sized edge of the scope view: the lens covers 2 * radius of the
 // screen height, times ScopeOverlay::resolutionScale, plus the overscan. The
 // scope view has its own TAA, so no supersampling.
+// Thermal goggles show their image through the sight's second render: the
+// main view stays an ordinary picture around the housing.
+[[nodiscard]] bool thermalGogglesActive() const noexcept {
+    return thermalActiveThisFrame && thermalVisionSettings.frame == ThermalFrame::Goggles;
+}
+
+// Night-vision goggles (thermal vision takes precedence): the main view stays
+// ordinary and the intensified picture is made from the lens view.
+[[nodiscard]] bool nightGogglesActive() const noexcept {
+    const bool editorView = editorUiActive && sceneViewportActive;
+    return !thermalActiveThisFrame && nightVisionSettings.enabled && nightVisionSettings.goggles && !editorView;
+}
+
+// What the renderer treats as the optical sight this frame: the goggles' lens
+// while they are on, otherwise what gameplay set.
+[[nodiscard]] ScopeOverlay effectiveScope() const {
+    if (!thermalGogglesActive() && !nightGogglesActive())
+        return scene.scope();
+    ScopeOverlay goggles{};
+    goggles.enabled = true;
+    goggles.magnification =
+        std::max(thermalGogglesActive() ? thermalVisionSettings.zoom : nightVisionSettings.zoom, 1.01F);
+    goggles.radius = ThermalGogglesRadius;
+    goggles.reticle = false;
+    goggles.resolutionScale = ScopeOverlay::ResolutionHigh;
+    return goggles;
+}
+
+[[nodiscard]] ScopeRenderSettings effectiveScopeRenderSettings() const {
+    ScopeRenderSettings settings = scopeRenderSettings;
+    if (thermalGogglesActive() || nightGogglesActive())
+        settings.mode = ScopeRenderMode::Full;
+    return settings;
+}
+
 [[nodiscard]] VkExtent2D scopeViewTargetExtent() const noexcept {
-    const float diameter = std::clamp(scene.scope().radius * 2.0F, 0.02F, 1.0F) *
-                           std::clamp(scene.scope().resolutionScale, 0.5F, 1.0F) * ScopeOverscan *
+    const ScopeOverlay scope = effectiveScope();
+    const float diameter = std::clamp(scope.radius * 2.0F, 0.02F, 1.0F) *
+                           std::clamp(scope.resolutionScale, 0.5F, 1.0F) * ScopeOverscan *
                            static_cast<float>(swapchain.extent().height);
     const auto edge = static_cast<std::uint32_t>(std::clamp(std::round(diameter / 8.0F) * 8.0F, 64.0F, 4096.0F));
     return {edge, edge};
@@ -877,7 +913,7 @@ static constexpr float ScopeOverscan = 1.06F;
 // tan(halfFov) * 2 * radius / magnification * ScopeOverscan.
 void updateScopeCamera() {
     constexpr float DegreesToRadians = 3.14159265358979F / 180.0F;
-    const ScopeOverlay& scope = scene.scope();
+    const ScopeOverlay scope = effectiveScope();
     const auto& component = sceneFrameDataCache.primaryCameraComponent;
     const float lensHalfTan = std::tan(component.fieldOfView * 0.5F * DegreesToRadians) *
                               std::clamp(scope.radius * 2.0F, 0.02F, 1.0F) / std::max(scope.magnification, 1.0F) *
@@ -895,7 +931,7 @@ void updateScopeCamera() {
 // view's screen, from its centre in screen heights (x right, y down): the
 // lens is drawn there, so its picture continues the scene around it.
 [[nodiscard]] std::array<float, 2> scopeLensCentre() const {
-    const ScopeOverlay& scope = scene.scope();
+    const ScopeOverlay scope = effectiveScope();
     const std::optional<Camera>& main = cameraController.camera();
     if ((scope.aimYaw == 0.0F && scope.aimPitch == 0.0F) || !main ||
         sceneFrameDataCache.data.primaryCamera == NullEntity)
@@ -1114,7 +1150,7 @@ void ensureNeuralScope(const ScopeRenderMode mode, const VkExtent2D lens) {
 // while gameplay aims through a scope in the Game View, and give them this
 // frame's camera.
 void prepareScopeView() {
-    const ScopeOverlay& scope = scene.scope();
+    const ScopeOverlay scope = effectiveScope();
     const bool renderGameViewport = !editorUiActive || !sceneViewportActive;
     // MSAA renders into multisampled targets the scope's single-sample
     // pipeline does not have; the lens then keeps the digital zoom.
@@ -1127,7 +1163,7 @@ void prepareScopeView() {
         scopeCameraCut = true;
         return;
     }
-    const ScopeRenderSettings settings = scopeRenderSettings;
+    const ScopeRenderSettings settings = effectiveScopeRenderSettings();
     const bool neural = settings.mode != ScopeRenderMode::Full;
     const bool wantFull = !neural || settings.trainingCapture;
     const bool wantInput = neural || settings.trainingCapture;
@@ -1178,7 +1214,7 @@ void prepareScopeView() {
 
 // True when the tonemap has a scope picture for this frame.
 [[nodiscard]] bool scopePictureReady() const noexcept {
-    return scopeRenderSettings.mode == ScopeRenderMode::Full ? scopeViewReady : scopeInputViewReady;
+    return effectiveScopeRenderSettings().mode == ScopeRenderMode::Full ? scopeViewReady : scopeInputViewReady;
 }
 
 // Lays out this frame slot's read-back buffer for the images the active
@@ -5156,13 +5192,14 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
     // Inside the lens the tonemap samples the scope view rendered above;
     // without it the lens magnifies this view (digital fallback).
     const std::array<float, 2> lensCentre = scopeLensCentre();
-    tonemapPass.setScope(renderGameViewport ? scene.scope() : ScopeOverlay{}, renderGameViewport && scopePictureReady(),
+    tonemapPass.setScope(renderGameViewport ? effectiveScope() : ScopeOverlay{}, renderGameViewport && scopePictureReady(),
                          lensCentre[0], lensCentre[1]);
     tonemapPass.setThermalVision(thermalActiveThisFrame ? thermalVisionSettings : ThermalVisionSettings{});
     tonemapPass.setNightVision(renderGameViewport ? nightVisionSettings : NightVisionSettings{});
     // A thermal frame holds temperatures, not light: metering it would leave
     // the exposure seconds off once thermal vision is switched off again.
-    if (renderGameViewport && postProcessSettings.autoExposure && !thermalActiveThisFrame) {
+    if (renderGameViewport && postProcessSettings.autoExposure &&
+        (!thermalActiveThisFrame || thermalGogglesActive())) {
         view->frameGraph.addPass(
             "Auto exposure", RenderGraph::Queue::Graphics,
             [&](RenderGraph::PassBuilder& builder) {

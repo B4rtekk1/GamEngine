@@ -482,7 +482,9 @@ void applySurfaceUniforms(UniformBufferObject& data) const {
 
 // Thermal vision for the Game View and the sight (Common/Thermal.slang).
 void applyThermalUniforms(UniformBufferObject& data) const {
-    if (!thermalActiveThisFrame) {
+    // Goggles keep the main view an ordinary picture; only the lens view is thermal.
+    const bool goggles = thermalVisionSettings.frame == ThermalFrame::Goggles;
+    if (!thermalActiveThisFrame || (goggles && view == &mainView)) {
         data.thermalParams = glm::vec4{0.0F};
         data.thermalParams2 = glm::vec4{0.0F};
         return;

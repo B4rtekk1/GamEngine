@@ -252,6 +252,8 @@ void Renderer::setThermalVisionSettings(const ThermalVisionSettings& settings) n
     clamped.rangeMax = std::clamp(clamped.rangeMax, clamped.rangeMin + 0.5F, 650.0F);
     clamped.noise = std::clamp(clamped.noise, 0.0F, 1.0F);
     clamped.detailEnhancement = std::clamp(clamped.detailEnhancement, 0.0F, 2.0F);
+    clamped.sensorLines = clamped.sensorLines <= 0.0F ? 0.0F : std::clamp(clamped.sensorLines, 60.0F, 2160.0F);
+    clamped.zoom = std::clamp(clamped.zoom, 1.0F, 8.0F);
     thermalVisionSettings_ = clamped;
     if (backend_)
         backend_->thermalVisionSettings = clamped;
@@ -265,6 +267,7 @@ void Renderer::setNightVisionSettings(const NightVisionSettings& settings) noexc
     clamped.halo = std::clamp(clamped.halo, 0.0F, 2.0F);
     clamped.noise = std::clamp(clamped.noise, 0.0F, 1.0F);
     clamped.tubeMask = std::clamp(clamped.tubeMask, 0.0F, 1.0F);
+    clamped.zoom = std::clamp(clamped.zoom, 1.0F, 8.0F);
     nightVisionSettings_ = clamped;
     if (backend_)
         backend_->nightVisionSettings = clamped;

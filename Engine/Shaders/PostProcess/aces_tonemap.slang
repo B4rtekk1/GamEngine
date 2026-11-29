@@ -80,10 +80,13 @@ struct TonemapSettings
     float scopeCentreX;
     float scopeCentreY;
     // Imaging sensor that replaces the display transform. sensorMode: 0 off;
-    // 1..4 thermal vision (Common/Thermal.slang encodes the source) with the
-    // white hot, black hot, ironbow or green hot palette; 5 / 6 night vision
+    // 1..5 thermal vision (Common/Thermal.slang encodes the source) with the
+    // white hot, black hot, ironbow, green hot or rainbow palette; 6 / 7 night vision
     // (image intensifier) with a green or white phosphor.
-    // Thermal: param0/param1 the displayed range (C), param2 detail enhancement.
+    // Thermal: param0/param1 the displayed range (C), param2 detail enhancement;
+    // it also reuses focusDistance as the imager's vertical lines (0 = native),
+    // aperture as the zoom that narrows the field of view and maxBlurPixels as
+    // the frame shape (0 none, 1 rounded rectangle, 2 circle).
     // Night vision: param0 gain (EV), param1 halo strength, param2 tube mask.
     float sensorMode;
     float sensorParam0;
@@ -398,8 +401,20 @@ float3 thermalPalette(float t, float palette)
         if (x < 4.0) return lerp(c3, c4, x - 3.0);
         return lerp(c4, c5, x - 4.0);
     }
-    // Green phosphor that saturates to white at the hot end.
-    return lerp(float3(0.0, 0.03, 0.0), float3(0.35, 1.0, 0.3), t) + smoothstep(0.85, 1.0, t) * float3(0.5, 0.0, 0.5);
+    if (palette < 4.5)
+        // Green phosphor that saturates to white at the hot end.
+        return lerp(float3(0.0, 0.03, 0.0), float3(0.35, 1.0, 0.3), t) + smoothstep(0.85, 1.0, t) * float3(0.5, 0.0, 0.5);
+    // Rainbow: cold blue, green, yellow, hot red.
+    const float3 r0 = float3(0.0, 0.02, 0.45);
+    const float3 r1 = float3(0.0, 0.25, 1.0);
+    const float3 r2 = float3(0.0, 0.85, 0.25);
+    const float3 r3 = float3(1.0, 0.92, 0.0);
+    const float3 r4 = float3(1.0, 0.05, 0.0);
+    const float x = t * 4.0;
+    if (x < 1.0) return lerp(r0, r1, x);
+    if (x < 2.0) return lerp(r1, r2, x - 1.0);
+    if (x < 3.0) return lerp(r2, r3, x - 2.0);
+    return lerp(r3, r4, x - 3.0);
 }
 
 // Display-encoded (sRGB) sensor image -> the target: vignette, sight
@@ -417,6 +432,25 @@ float4 finishSensorImage(float3 display, float2 screenUv, float2 resolution, boo
     }
     if (settings.scopeMagnification > 0.0)
         color = applyScope(color, fromLensCentre, lensDistance, 1.0 / resolution.y);
+    // Eyepiece / display opening of a thermal optic.
+    if (settings.sensorMode > 0.5 && settings.sensorMode < 5.5 && !inLens && settings.maxBlurPixels > 0.5)
+    {
+        const float2 p = (screenUv - 0.5) * float2(resolution.x / resolution.y, 1.0);
+        float distance;
+        if (settings.maxBlurPixels < 1.5)
+        {
+            // Rounded rectangle inset from the screen edge.
+            const float2 halfSize = float2(0.5 * resolution.x / resolution.y, 0.5) * 0.9;
+            const float corner = 0.12;
+            const float2 q = abs(p) - (halfSize - corner);
+            distance = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - corner;
+        }
+        else
+        {
+            distance = length(p) - 0.46;
+        }
+        color *= 1.0 - smoothstep(-0.004, 0.004, distance);
+    }
     if (settings.applyGamma > 0.5 && !encodedOutput)
         color = pow(color, float3(1.0 / 2.2));
     return float4(saturate(color + (noise - 0.5) / 255.0), 1.0);
@@ -439,7 +473,7 @@ float3 nightVisionImage(float3 scene, float3 bloom, float exposure, float2 pixel
     signal += settings.sensorNoise * (grain * (0.05 + 0.25 * (1.0 - signal)) + sparkle * 0.35);
     signal = saturate(signal);
     // Phosphor: P43 green or P45 white, both with a dark floor that is never black.
-    const float3 phosphor = settings.sensorMode < 5.5 ? float3(0.42, 1.0, 0.32) : float3(0.86, 0.94, 1.0);
+    const float3 phosphor = settings.sensorMode < 6.5 ? float3(0.42, 1.0, 0.32) : float3(0.86, 0.94, 1.0);
     float3 display = lerp(phosphor * 0.035, phosphor, pow(signal, 0.8)) + smoothstep(0.92, 1.0, signal) * 0.25;
     // The round field of view of a monocular tube, with its soft rim.
     if (settings.sensorParam2 > 0.0)
@@ -496,8 +530,63 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     const float2 uv = lensPicture ? input.uv : cropUv;
     const int2 pixel = int2(uv * resolution);
 
-    const bool thermal = settings.sensorMode > 0.5 && settings.sensorMode < 4.5;
-    const bool nightVision = settings.sensorMode > 4.5;
+    // Thermal goggles (scopeReticle 2): two round thermal displays in a black,
+    // concave housing; everything outside the housing is the ordinary picture.
+    const bool goggles = settings.scopeReticle > 1.5 && settings.sensorMode > 0.5;
+    if (goggles && settings.scopePicture > 0.5)
+    {
+        const float2 p = (input.uv - 0.5) * float2(aspect, 1.0);
+        const float radius = settings.scopeRadius;
+        const float separation = settings.scopeEyeOffsetX;
+        const float2 halfSize = float2(separation + radius + 0.05, radius + 0.05);
+        // Top and bottom edges bow inwards towards the middle (concave).
+        const float xn = saturate(abs(p.x) / halfSize.x);
+        const float2 edge = abs(p) - float2(halfSize.x, halfSize.y - 0.04 * (1.0 - xn * xn));
+        const float corner = 0.06;
+        const float2 q = edge + corner;
+        const float housing = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - corner;
+        if (housing < 0.0)
+        {
+            float3 display = float3(0.0, 0.0, 0.0);
+            const float2 local = p - float2(p.x < 0.0 ? -separation : separation, 0.0);
+            const float distance = length(local);
+            if (distance < radius)
+            {
+                float2 offset = local / radius;
+                // The imager's pixel grid: `lines` across the display's diameter.
+                if (settings.scopeEyeOffsetY > 0.5)
+                {
+                    const float cells = 0.5 * settings.scopeEyeOffsetY;
+                    offset = (floor(offset * cells) + 0.5) / cells;
+                }
+                if (settings.sensorMode > 5.5)
+                {
+                    // Image intensifier fed by the lens view's lit scene.
+                    float lensExposure = exp2(settings.exposure);
+                    if (settings.autoExposure > 0.5)
+                        lensExposure *= MiddleGrey / max(exposureImage.Load(int3(0, 0, 0)).r, 1.0e-6);
+                    display = nightVisionImage(sampleScopePicture(offset), float3(0.0, 0.0, 0.0), lensExposure,
+                                               input.position.xy, input.uv, resolution);
+                }
+                else
+                {
+                    const float celsius = sampleScopePicture(offset).g - ThermalEncodeOffset;
+                    float level = (celsius - settings.sensorParam0) / max(settings.sensorParam1 - settings.sensorParam0, 0.5);
+                    const float grain = thermalHash(input.position.xy + settings.sensorTime * float2(17.0, 59.0)) - 0.5;
+                    const float column = thermalHash(float2(floor(input.position.x), 7.0)) - 0.5;
+                    level += (grain * 0.06 + column * 0.015) * settings.sensorNoise;
+                    display = thermalPalette(level, settings.sensorMode);
+                }
+                // Eyepiece falloff and a soft edge.
+                const float edgeFade = 1.0 - smoothstep(radius - 0.004, radius, distance);
+                display *= edgeFade * (1.0 - 0.4 * smoothstep(0.7, 1.0, distance / radius));
+            }
+            output.color = finishSensorImage(display, input.uv, resolution, true, float2(0.0, 0.0), 0.0, noise);
+            return output;
+        }
+    }
+    const bool thermal = !goggles && settings.sensorMode > 0.5 && settings.sensorMode < 5.5;
+    const bool nightVision = !goggles && settings.sensorMode > 5.5;
     float2 motionUv = 0.0;
     float motionPixels = 0.0;
     if (!thermal && !nightVision && (settings.sharpness > 0.0 || settings.motionBlur > 0.0))
@@ -516,8 +605,22 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
         // Imager output: temperatures mapped to the palette; no exposure,
         // bloom, grading or lens blur. The sight's own image is a thermal
         // view too (its frame data carries the same mode).
-        const float celsius = lensPicture ? sampleScopePicture(fromLensCentre / settings.scopeRadius).g - ThermalEncodeOffset
-                                          : thermalSample(uv, texel, true);
+        // The imager samples a coarse grid and sees a narrower cone than the
+        // camera: snap to its pixels, then zoom about the centre. The lens
+        // of a sight is its own optic and keeps the scope's field of view.
+        float2 sensorUv = input.uv;
+        float2 lensSample = fromLensCentre;
+        if (settings.focusDistance > 0.5)
+        {
+            const float lines = settings.focusDistance;
+            sensorUv = (floor(sensorUv * float2(lines * aspect, lines)) + 0.5) / float2(lines * aspect, lines);
+            lensSample = (floor(lensSample * lines) + 0.5) / lines;
+        }
+        if (!inLens)
+            sensorUv = 0.5 + (sensorUv - 0.5) / max(settings.aperture, 1.0);
+        const float2 thermalUv = inLens ? uv : sensorUv;
+        const float celsius = lensPicture ? sampleScopePicture(lensSample / settings.scopeRadius).g - ThermalEncodeOffset
+                                          : thermalSample(thermalUv, texel, true);
         float level = (celsius - settings.sensorParam0) / max(settings.sensorParam1 - settings.sensorParam0, 0.5);
         // Uncooled microbolometer noise: temporal grain and fixed column bands.
         const float grain = thermalHash(input.position.xy + settings.sensorTime * float2(17.0, 59.0)) - 0.5;

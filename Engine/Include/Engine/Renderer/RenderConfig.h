@@ -427,7 +427,29 @@ enum class ThermalPalette : std::uint8_t {
     Ironbow,
     /** White-hot on a green phosphor, like image-intensifier sights. */
     GreenHot,
+    /** Rainbow: cold blue, green, yellow, hot red. */
+    Rainbow,
 };
+
+/** Opening that frames a thermal image; the rest of the screen is black. */
+enum class ThermalFrame : std::uint8_t {
+    /** No frame: the image fills the screen. */
+    None,
+    /** Rounded rectangle, as the display of goggles or a handheld imager. */
+    Rectangle,
+    /** Circular eyepiece of a monocular or a sight. */
+    Round,
+    /**
+     * Binocular goggles: two round displays in a black, concave housing; the
+     * scene around the housing keeps its ordinary picture. The thermal image
+     * comes from a second render of the scene (the sight's lens view).
+     */
+    Goggles,
+};
+
+/** Layout of the thermal and night-vision goggles, in screen heights from the screen centre. */
+inline constexpr float ThermalGogglesRadius = 0.38F;
+inline constexpr float ThermalGogglesSeparation = 0.40F;
 
 /**
  * Thermal (long-wave IR) vision for the Game View and the optical sight.
@@ -459,6 +481,20 @@ struct ThermalVisionSettings final {
     float noise = 0.35F;
     /** Digital detail enhancement: local contrast boost of edges, 0..2. */
     float detailEnhancement = 0.6F;
+    /**
+     * Imager resolution in vertical lines (a 640x480 core has 480; 0 keeps the
+     * display resolution). The picture is sampled on that grid, so detail
+     * the sensor cannot resolve is lost as it is on a real camera.
+     */
+    float sensorLines = 480.0F;
+    /**
+     * Narrowing of the field of view against the camera, >= 1: a thermal
+     * optic sees only a cone of a few tens of degrees. 1.6 turns a 90 degree
+     * view into about 62 degrees.
+     */
+    float zoom = 1.6F;
+    /** Shape of the eyepiece / display opening that cuts the field of view. */
+    ThermalFrame frame = ThermalFrame::Goggles;
     bool operator==(const ThermalVisionSettings&) const noexcept = default;
 };
 
@@ -487,6 +523,15 @@ struct NightVisionSettings final {
     float noise = 0.5F;
     /** Round monocular field of view, 0 (full screen) to 1 (black outside the tube). */
     float tubeMask = 1.0F;
+    /**
+     * Binocular goggles (see ThermalFrame::Goggles): two round tubes in a black,
+     * concave housing, the ordinary picture around it. The amplified image
+     * comes from a second render of the scene, as the sight's lens does.
+     * False keeps the full-screen (or tubeMask) monocular.
+     */
+    bool goggles = true;
+    /** Narrowing of the field of view in goggle mode, >= 1 (real tubes see about 40 degrees). */
+    float zoom = 1.6F;
     bool operator==(const NightVisionSettings&) const noexcept = default;
 };
 

@@ -181,6 +181,11 @@ int main(int argc, char** argv) {
         Engine::LocalShadowBackend localShadowBackend = Engine::LocalShadowBackend::Auto;
         Engine::ShadowDebugView shadowDebugView = Engine::ShadowDebugView::Off;
         float scopeMagnification = 0.0F;
+        bool thermal = false;
+        bool thermalRaw = false;
+        bool night = false;
+        bool nightRaw = false;
+        Engine::ThermalPalette thermalPalette = Engine::ThermalPalette::WhiteHot;
         float scopeResolution = Engine::ScopeOverlay{}.resolutionScale;
         Engine::ScopeRenderSettings scopeRender{};
         std::array<float, 3> scopeEye{};
@@ -295,6 +300,32 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("--ai-debug requires navmesh, cover, paths or all");
                 continue;
             }
+            if (argument == "--thermal" || argument == "--thermal-raw") {
+                // Thermal vision on; -raw drops the imager limits (full FOV, native resolution, no frame).
+                thermal = true;
+                thermalRaw = argument == "--thermal-raw";
+                continue;
+            }
+            if (argument == "--night" || argument == "--night-raw") {
+                // Night vision on; -raw is the full-screen monocular instead of goggles.
+                night = true;
+                nightRaw = argument == "--night-raw";
+                continue;
+            }
+            if (argument == "--thermal-palette") {
+                // white | black | ironbow | green | rainbow
+                if (++index >= argc)
+                    throw std::runtime_error("--thermal-palette requires a name");
+                const std::string_view value{argv[index]};
+                using Engine::ThermalPalette;
+                thermalPalette = value == "black"     ? ThermalPalette::BlackHot
+                                 : value == "ironbow" ? ThermalPalette::Ironbow
+                                 : value == "green"   ? ThermalPalette::GreenHot
+                                 : value == "rainbow" ? ThermalPalette::Rainbow
+                                                      : ThermalPalette::WhiteHot;
+                thermal = true;
+                continue;
+            }
             if (argument == "--fresh-world") {
                 freshWorld = true;
                 continue;
@@ -399,6 +430,20 @@ int main(int argc, char** argv) {
                                  .screenshotFrame = screenshotFrame}};
         if (!std::filesystem::is_regular_file(scenePath)) {
             throw std::runtime_error("Scene file does not exist: " + scenePath.string());
+        }
+        if (thermal) {
+            Engine::ThermalVisionSettings thermalSettings{.enabled = true, .palette = thermalPalette};
+            if (thermalRaw) {
+                thermalSettings.sensorLines = 0.0F;
+                thermalSettings.zoom = 1.0F;
+                thermalSettings.frame = Engine::ThermalFrame::None;
+            }
+            app.renderer().setThermalVisionSettings(thermalSettings);
+        }
+        if (night) {
+            Engine::NightVisionSettings nightSettings{.enabled = true};
+            nightSettings.goggles = !nightRaw;
+            app.renderer().setNightVisionSettings(nightSettings);
         }
         PluginSystems pluginSystems{plugins};
         pluginSystems.setRenderer(app.renderer());
