@@ -5,12 +5,12 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <windows.h>
+#include <windowsx.h>
 #include <algorithm>
 #include <cmath>
 #include <commctrl.h>
 #include <dwmapi.h>
-#include <windows.h>
-#include <windowsx.h>
 
 namespace {
 [[nodiscard]] UINT windowDpi(const HWND window) {

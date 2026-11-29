@@ -26,6 +26,9 @@
 #include "Engine/Assets/AssetTypes.h"
 #include "Engine/AI/AI.h"
 #include "Engine/Destruction/Destruction.h"
+#include "Engine/Application.h"
+#include "Engine/ECS/Components/TerrainStreamerComponent.h"
+#include "Engine/Terrain/GaeaImporter.h"
 #include "Engine/Terrain/TerrainStreaming.h"
 #include "Engine/Assets/Content.h"
 #include "Engine/Core/Camera.h"
@@ -524,6 +527,7 @@ int main(int argc, char** argv) {
             }
         }
         Engine::Assets::Content content{project.assetRoot()};
+        scene.bindContent(content); // lets runtime systems (terrain streaming) resolve project-relative paths
         content.setErrorHandler([](const std::string& message) { Editor::ConsolePanel::error("Asset: " + message); });
         const auto resolveShaderGraphMaterials = [&](const std::optional<std::filesystem::path>& updatedGraph =
                                                          std::nullopt) {

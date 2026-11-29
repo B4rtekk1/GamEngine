@@ -219,6 +219,110 @@ void drawDetailSettings(Engine::ScenePreset& scene, Engine::Assets::Content& con
 }
 } // namespace
 
+/** Imports a Gaea .exr heightmap as a tiled terrain world under <assets>/terrain/<name>. */
+void drawGaeaImportSection(Engine::ScenePreset& scene, Engine::Assets::Content& content) {
+    static std::filesystem::path droppedFile; // relative to the asset root
+    static std::array<char, 128> name{"gaea_world"};
+    static float worldSize = 1024.0F;
+    static float heightScale = 300.0F;
+    panelSection("Import from Gaea", "Drop a heightmap .exr to turn it into a tile world");
+    for (const auto& file : Engine::Application::takeDroppedFiles()) {
+        std::string extension = file.extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (extension != ".exr")
+            continue;
+        droppedFile = file; // absolute: the import resolves it as is
+        std::snprintf(name.data(), name.size(), "%s", (file.parent_path().filename().string() + "_world").c_str());
+    }
+    assetDropZone("##gaea-file", EditorUI::Icon::Terrain,
+                  droppedFile.empty() ? "Drop a Gaea .exr here" : droppedFile.generic_string().c_str(),
+                  !droppedFile.empty());
+    if (ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(Editor::AssetDragDrop::environmentPayload)) {
+            const auto dropped = Editor::AssetDragDrop::environmentPath(*payload);
+            std::string extension = dropped.extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                           [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (extension == ".exr") {
+                droppedFile = dropped;
+                std::snprintf(name.data(), name.size(), "%s", dropped.parent_path().filename().string().empty()
+                                                                  ? dropped.stem().string().c_str()
+                                                                  : (dropped.parent_path().filename().string() + "_world").c_str());
+            } else {
+                Editor::ConsolePanel::error("Gaea import needs an .exr heightmap, got '" + extension + "'.");
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+    ImGui::TextDisabled("World name");
+    ImGui::SetNextItemWidth(-1.0F);
+    ImGui::InputText("##gaea-name", name.data(), name.size());
+    ImGui::TextDisabled("Terrain size (m)");
+    ImGui::SetNextItemWidth(-1.0F);
+    ImGui::DragFloat("##gaea-size", &worldSize, 8.0F, 16.0F, 65536.0F, "%.0f");
+    ImGui::TextDisabled("Height scale (m)");
+    ImGui::SetNextItemWidth(-1.0F);
+    ImGui::DragFloat("##gaea-height", &heightScale, 1.0F, 1.0F, 20000.0F, "%.0f");
+    static std::string status;
+    static bool statusIsError = false;
+    const auto report = [&](const bool isError, std::string message) {
+        status = std::move(message);
+        statusIsError = isError;
+        if (isError)
+            Editor::ConsolePanel::error(status);
+        else
+            Editor::ConsolePanel::info(status);
+    };
+    if (ImGui::Button("Import", {-1.0F, 0.0F})) {
+        auto root = content.assetRoot();
+        if (root.empty())
+            root = scene.assetRoot();
+        if (droppedFile.empty()) {
+            report(true, "Drop a Gaea .exr from the Asset Manager onto the box first.");
+        } else if (root.empty() || name[0] == '\0') {
+            report(true, "Gaea import needs an open project and a world name.");
+        } else {
+            Engine::TerrainWorld::GaeaImportOptions options;
+            options.worldSize = worldSize;
+            options.heightScale = heightScale;
+            const auto output = root / "terrain" / name.data();
+            std::filesystem::path source = root / droppedFile;
+            if (!std::filesystem::exists(source))
+                source = root.parent_path() / droppedFile;
+            std::string error;
+            const auto manifest = Engine::TerrainWorld::importGaeaTerrain(source, output, options, error);
+            if (manifest) {
+                const std::filesystem::path worldPath = std::filesystem::path{"terrain"} / name.data();
+                Engine::Entity streamerEntity = Engine::NullEntity;
+                scene.editor().view<Engine::TerrainStreamerComponent>(
+                    [&](const Engine::Entity entity, const Engine::TerrainStreamerComponent&) { streamerEntity = entity; });
+                Engine::TerrainStreamerComponent streamer;
+                streamer.world = worldPath;
+                if (streamerEntity != Engine::NullEntity) {
+                    scene.editor().patch<Engine::TerrainStreamerComponent>(
+                        streamerEntity, [&](auto& component) { component = streamer; });
+                } else {
+                    const Engine::Entity created = scene.createGameObject();
+                    scene.editor().patch<Engine::NameComponent>(created,
+                                                                [](auto& component) { component.value = "Terrain World"; });
+                    scene.editor().add<Engine::TerrainStreamerComponent>(created, streamer);
+                }
+                report(false, "Imported " + std::to_string(manifest->tilesX) + " x " + std::to_string(manifest->tilesZ) +
+                                  " tiles into " + output.string() + ". Set a Terrain Streamer's world to \"terrain/" +
+                                  name.data() + "\".");
+            } else {
+                report(true, "Gaea import failed: " + error + " (" + source.string() + ")");
+            }
+        }
+    }
+    if (!status.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, statusIsError ? ImVec4{1.0F, 0.45F, 0.4F, 1.0F} : ImVec4{0.5F, 0.9F, 0.5F, 1.0F});
+        ImGui::TextWrapped("%s", status.c_str());
+        ImGui::PopStyleColor();
+    }
+}
+
 void drawTerrainToolsPanel(Engine::ScenePreset& scene, Engine::Assets::Content& content, const Engine::Entity selected,
                            Engine::Renderer& renderer, TerrainSculptState& state, const bool playing, bool& isOpen) {
     ImGui::SetNextWindowSizeConstraints({285.0F, 300.0F},
@@ -247,6 +351,8 @@ void drawTerrainToolsPanel(Engine::ScenePreset& scene, Engine::Assets::Content& 
         EditorUI::emptyState(EditorUI::Icon::Terrain, playing ? "Unavailable in Play Mode" : "No terrain selected",
                              playing ? "Stop Play Mode to sculpt, paint or place details."
                                      : "Select a terrain object to start sculpting, painting, or placing details.");
+        if (!playing)
+            drawGaeaImportSection(scene, content);
         ImGui::End();
         return;
     }
@@ -305,6 +411,7 @@ void drawTerrainToolsPanel(Engine::ScenePreset& scene, Engine::Assets::Content& 
             renderer.synchronizeScene(scene);
         }
         ImGui::TextWrapped("Choose a tool above, then paint directly in the Scene View.");
+        drawGaeaImportSection(scene, content);
     }
     ImGui::End();
 }

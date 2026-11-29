@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <utility>
 #include <string>
 #include <cstdlib>
 #include <vector>
@@ -347,6 +349,16 @@ void Application::initializeRuntime() {
     impl_->renderer.initializeCore(scene_, impl_->window.get());
 }
 
+namespace {
+std::mutex droppedFilesMutex;
+std::vector<std::filesystem::path> droppedFiles;
+} // namespace
+
+std::vector<std::filesystem::path> Application::takeDroppedFiles() {
+    const std::lock_guard lock{droppedFilesMutex};
+    return std::exchange(droppedFiles, {});
+}
+
 void Application::processEvents() const {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
@@ -356,6 +368,10 @@ void Application::processEvents() const {
             // The capturing click is not gameplay input (no shot fired on
             // the click that grabs the mouse).
             continue;
+        }
+        if (event.type == SDL_EVENT_DROP_FILE && event.drop.data != nullptr) {
+            const std::lock_guard lock{droppedFilesMutex};
+            droppedFiles.emplace_back(std::filesystem::u8path(event.drop.data));
         }
         impl_->renderer.processEvent(&event);
         const bool escape = event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE && !event.key.repeat;
