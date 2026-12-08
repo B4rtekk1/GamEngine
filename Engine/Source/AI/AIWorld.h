@@ -59,7 +59,10 @@ struct TargetInfo final {
     bool agent = false;
     bool crouched = false;
     bool dead = false;
+    bool downed = false;
 };
+
+enum class RescueRole : std::uint8_t { None, Medic, Guard };
 
 enum class CoverPhase : std::uint8_t { None, Moving, Hidden, Peeking, Returning };
 
@@ -112,6 +115,21 @@ struct Agent final {
     // Combat.
     float health = 100.0F;
     bool dead = false;
+
+    // Teamwork: downed state of this agent, and the rescue job it was given.
+    bool downed = false;
+    float downedHealth = 0.0F;
+    float downedUntil = 0.0F; ///< bleed-out time
+    float reviveProgress = 0.0F; ///< seconds of work done on this (downed) agent
+    int timesDowned = 0;
+    ObjectId rescueTarget = 0;
+    RescueRole rescueRole = RescueRole::None;
+    float rescueAssignedAt = -1e9F;
+    float rescueCooldownUntil = 0.0F;
+    float reviveHitAt = -1e9F;
+    glm::vec3 guardGoal{};
+    bool hasGuardGoal = false;
+    float nextGuardQuery = 0.0F;
     float underFireUntil = -1e9F;
     float lastDamageAt = -1e9F;
     ObjectId lastAttacker = 0;
@@ -216,6 +234,7 @@ class AIWorld final {
     std::unordered_map<Entity, glm::vec3> lastPositions;
     std::unordered_map<Entity, float> footstepTimers;
     float nextRoleUpdate = 0.0F;
+    float nextRescueUpdate = 0.0F;
     int raysLeft = 0;
     int pathBudgetLeft = 0;
     std::uint64_t lastImpactSignature = 0;
@@ -245,6 +264,11 @@ class AIWorld final {
     [[nodiscard]] bool rayBlocked(const glm::vec3& from, const glm::vec3& to, ObjectId ignore, ObjectId allowed);
     void damageAgent(Agent& victim, float amount, ObjectId attacker, const glm::vec3& point);
     void killAgent(Agent& victim, ObjectId killer);
+    /** Shoots an agent down instead of killing it (see AIAgentComponent::bleedOutSeconds). */
+    void downAgent(Agent& victim, ObjectId attacker);
+    /** Back on its feet. `helper` may be 0 (scripted). */
+    void reviveAgent(Agent& wounded, ObjectId helper);
+    [[nodiscard]] bool canBeDowned(const Agent& victim) const;
     void setMode(Agent& agent, AgentMode mode);
 
     // ---- navmesh side (AINavigation.cpp) -------------------------------------------------------

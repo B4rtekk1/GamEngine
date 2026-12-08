@@ -51,6 +51,10 @@ void writeComponents(std::ostream& out, const Registry& registry, const Entity e
         for (const float v : {a->weaponRange, a->aggression, a->courage})
             put(out, v);
         out << std::quoted(a->patrolRoute) << '\n';
+        out << "AI_RESCUE " << (a->canRescue ? 1 : 0) << ' ';
+        for (const float v : {a->bleedOutSeconds, a->downedHealth, a->reviveSeconds, a->revivedHealthFraction})
+            put(out, v);
+        out << '\n';
     }
     if (const auto* p = registry.tryGet<AIPerceivableComponent>(entity)) {
         out << "AI_PERCEIVABLE " << (p->enabled ? 1 : 0) << ' ' << static_cast<int>(p->faction) << ' ';
@@ -115,6 +119,15 @@ bool readComponent(const std::string& token, std::istream& in, Registry& registr
         if (registry.has<AIAgentComponent>(entity))
             invalid("entity contains more than one AIAgentComponent");
         registry.add<AIAgentComponent>(entity, a);
+        return true;
+    }
+    if (token == "AI_RESCUE") {
+        auto* a = registry.tryGet<AIAgentComponent>(entity);
+        if (a == nullptr)
+            invalid("AI rescue settings without an AI agent");
+        a->canRescue = takeBool(in, "AI rescue flag");
+        for (float* v : {&a->bleedOutSeconds, &a->downedHealth, &a->reviveSeconds, &a->revivedHealthFraction})
+            *v = takeFinite(in, "AI rescue value");
         return true;
     }
     if (token == "AI_PERCEIVABLE") {

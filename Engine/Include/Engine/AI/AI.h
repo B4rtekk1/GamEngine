@@ -38,7 +38,7 @@ class Scene;
 
 namespace Engine::AI {
 
-enum class AgentMode : std::uint8_t { Idle, Patrol, Investigate, Combat, Search, Flee, Dead };
+enum class AgentMode : std::uint8_t { Idle, Patrol, Investigate, Combat, Search, Flee, Dead, Downed };
 
 enum class Relation : std::uint8_t { Hostile, Neutral, Friendly };
 
@@ -56,6 +56,14 @@ struct AgentView final {
     bool pathSearching = false;
     std::string action; ///< what the behaviour tree is doing ("take cover", "flank", ...)
     std::uint8_t role = 0;
+    /** Downed: seconds until it bleeds out (0 otherwise). */
+    float bleedOutRemaining = 0.0F;
+    /** Downed: revive progress, 0..1. */
+    float reviveProgress = 0.0F;
+    /** Rescuer: the downed squad mate it is going to / reviving (invalid otherwise). */
+    Actor rescueTarget;
+    /** 0 none, 1 medic (revives), 2 guard (covers). */
+    std::uint8_t rescueRole = 0;
 };
 
 struct Stats final {
@@ -96,6 +104,29 @@ struct AIDeathEvent final {
     Actor killer;
 };
 
+/** A squad mate was shot down (not killed): it can still be saved. */
+struct AIDownedEvent final {
+    Actor agent;
+    Actor attacker;
+};
+
+enum class RescuePhase : std::uint8_t {
+    /** A medic was sent for the downed agent (shout "man down!"). */
+    Called,
+    /** The medic is next to the downed agent and working on it. */
+    Reviving,
+    /** The agent is back on its feet. */
+    Revived,
+    /** The medic gave up (too much fire); another may try later. */
+    Abandoned,
+};
+
+struct AIRescueEvent final {
+    Actor wounded;
+    Actor helper;
+    RescuePhase phase = RescuePhase::Called;
+};
+
 struct AIModeChangedEvent final {
     Actor agent;
     AgentMode from = AgentMode::Idle;
@@ -132,6 +163,9 @@ bool damage(Scene& scene, Actor victim, float amount, Actor attacker = {}, Vec3 
 
 /** Forces an agent into combat with `target` (cutscenes, scripted ambushes). */
 void alert(Scene& scene, Actor agent, Actor target);
+
+/** Brings a downed agent back on its feet (scripted heal, a player medic). Returns false if it was not downed. */
+bool revive(Scene& scene, Actor wounded, Actor helper = {});
 
 void setRelation(Scene& scene, std::uint8_t factionA, std::uint8_t factionB, Relation relation);
 [[nodiscard]] Relation relation(const Scene& scene, std::uint8_t factionA, std::uint8_t factionB);

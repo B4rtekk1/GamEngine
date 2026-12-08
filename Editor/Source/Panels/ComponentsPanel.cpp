@@ -883,6 +883,15 @@ bool ComponentsPanel::draw(Engine::ScenePreset& scene, Engine::Assets::Content& 
             changed |= ImGui::DragFloat("Weapon Range##ai", &value.weaponRange, 0.5F, 5.0F, 600.0F, "%.0f m");
             changed |= ImGui::SliderFloat("Aggression##ai", &value.aggression, 0.0F, 1.0F);
             changed |= ImGui::SliderFloat("Courage##ai", &value.courage, 0.0F, 1.0F);
+            ImGui::Separator();
+            ImGui::TextDisabled("Teamwork");
+            changed |= ImGui::Checkbox("Can Rescue##ai", &value.canRescue);
+            changed |= ImGui::DragFloat("Bleed Out##ai", &value.bleedOutSeconds, 0.5F, 0.0F, 300.0F, "%.0f s");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Seconds a downed agent lives without help; 0 = dies at once.\nOnly squad members can be downed (and only while another member stands).");
+            changed |= ImGui::DragFloat("Downed Health##ai", &value.downedHealth, 1.0F, 1.0F, 1000.0F, "%.0f");
+            changed |= ImGui::DragFloat("Revive Time##ai", &value.reviveSeconds, 0.1F, 0.5F, 30.0F, "%.1f s");
+            changed |= ImGui::SliderFloat("Revived Health##ai", &value.revivedHealthFraction, 0.05F, 1.0F);
             value.walkSpeed = std::max(0.1F, value.walkSpeed);
             value.runSpeed = std::max(value.walkSpeed, value.runSpeed);
             value.burstSize = std::max(1, value.burstSize);

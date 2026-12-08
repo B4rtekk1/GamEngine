@@ -703,6 +703,216 @@ Status hold(Ctx& c, const float dt) {
     return Status::Running;
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Teamwork: downed agents, medics and guards
+// ---------------------------------------------------------------------------------------------
+
+bool isDowned(Ctx& c) {
+    return c.agent.downed;
+}
+
+Status downedAction(Ctx& c, const float dt) {
+    Agent& a = c.agent;
+    AIWorld& w = c.world;
+    (void)dt;
+    w.setMode(a, AgentMode::Downed);
+    a.action = "downed";
+    ops::stop(c, true);
+    if (a.lastAttacker != 0)
+        if (const TargetInfo* shooter = w.findTarget(a.lastAttacker))
+            ops::look(c, shooter->position);
+    return Status::Running;
+}
+
+Agent* woundedOf(Ctx& c) {
+    Agent& a = c.agent;
+    if (a.rescueTarget == 0)
+        return nullptr;
+    Agent* wounded = c.world.findAgent(a.rescueTarget);
+    return wounded != nullptr && wounded->downed && !wounded->dead ? wounded : nullptr;
+}
+
+void publishRescue(Ctx& c, const Agent& wounded, const RescuePhase phase) {
+    AIRescueEvent event;
+    event.wounded = c.world.scene.findActor(wounded.id);
+    event.helper = c.world.scene.findActor(c.agent.id);
+    event.phase = phase;
+    EventBus::global().publish(event);
+}
+
+void abandonRescue(Ctx& c, Agent& wounded) {
+    Agent& a = c.agent;
+    wounded.reviveProgress = 0.0F;
+    publishRescue(c, wounded, RescuePhase::Abandoned);
+    a.rescueCooldownUntil = c.world.now + 10.0F;
+    a.rescueTarget = 0;
+    a.rescueRole = RescueRole::None;
+    a.hasGuardGoal = false;
+    a.reviveProgress = 0.0F;
+}
+
+bool hasRescueJob(Ctx& c) {
+    return c.agent.rescueRole != RescueRole::None && woundedOf(c) != nullptr;
+}
+
+/** The medic runs to the downed squad mate and revives it; being shot pauses the work. */
+Status rescueMedic(Ctx& c, const float dt) {
+    Agent& a = c.agent;
+    AIWorld& w = c.world;
+    Agent* wounded = woundedOf(c);
+    if (wounded == nullptr)
+        return Status::Failure;
+    const auto& woundedCfg = w.registry.get<AIAgentComponent>(wounded->entity);
+    w.setMode(a, a.targetId != 0 ? AgentMode::Combat : AgentMode::Investigate);
+    const float distance = flatDistance(a.pos, wounded->pos);
+    // Give the guards a moment to start shooting before running into the open.
+    if (w.now - a.rescueAssignedAt < 0.7F && distance > 3.0F) {
+        a.action = "call for cover";
+        ops::stop(c);
+        return Status::Running;
+    }
+    if (distance > 1.7F) {
+        a.action = "run to wounded";
+        a.reviveProgress = 0.0F;
+        glm::vec3 side = a.pos - wounded->pos;
+        side.y = 0.0F;
+        side = glm::dot(side, side) > 1e-4F ? glm::normalize(side) : glm::vec3(1.0F, 0.0F, 0.0F);
+        const Status status = ops::moveTo(c, wounded->pos + side * 1.1F, c.cfg.runSpeed);
+        if (a.targetVisible)
+            ops::look(c, ops::targetAimPoint(c));
+        if (status == Status::Failure) {
+            abandonRescue(c, *wounded);
+            return Status::Failure;
+        }
+        return Status::Running;
+    }
+    a.action = "revive";
+    ops::stop(c, true);
+    ops::look(c, a.targetVisible ? ops::targetAimPoint(c) : wounded->pos);
+    if (a.reviveProgress <= 0.0F)
+        publishRescue(c, *wounded, RescuePhase::Reviving);
+    if (w.now - a.lastDamageAt < 0.6F) {
+        // Hit while working: stop, and give up when badly hurt.
+        if (ops::healthFraction(c) < 0.3F) {
+            abandonRescue(c, *wounded);
+            return Status::Failure;
+        }
+    } else {
+        a.reviveProgress += dt;
+    }
+    wounded->reviveProgress = a.reviveProgress;
+    if (a.reviveProgress >= std::max(woundedCfg.reviveSeconds, 0.5F)) {
+        const ObjectId helper = a.id;
+        a.rescueTarget = 0;
+        a.rescueRole = RescueRole::None;
+        a.reviveProgress = 0.0F;
+        w.reviveAgent(*wounded, helper);
+        return Status::Success;
+    }
+    return Status::Running;
+}
+
+/** Guards take positions between the wounded and the threat, ahead of cover, and keep the enemy's head down. */
+Status guardWounded(Ctx& c, const float dt) {
+    Agent& a = c.agent;
+    AIWorld& w = c.world;
+    Agent* wounded = woundedOf(c);
+    if (wounded == nullptr)
+        return Status::Failure;
+    glm::vec3 threat{};
+    bool haveThreat = false;
+    if (a.targetId != 0) {
+        threat = a.targetPos;
+        haveThreat = true;
+    } else if (wounded->lastAttacker != 0) {
+        if (const TargetInfo* shooter = w.findTarget(wounded->lastAttacker)) {
+            threat = shooter->position;
+            haveThreat = true;
+        }
+    }
+    a.action = "guard wounded";
+    if (haveThreat)
+        w.setMode(a, a.targetId != 0 ? AgentMode::Combat : AgentMode::Investigate);
+    const float distance = flatDistance(a.pos, wounded->pos);
+    if (!haveThreat) {
+        // Nothing to shoot at: stay close and watch around.
+        if (distance > 5.0F)
+            ops::moveTo(c, wounded->pos, c.cfg.walkSpeed);
+        else {
+            ops::stop(c);
+            glance(c, dt, 90.0F);
+        }
+        return Status::Running;
+    }
+    if ((!a.hasGuardGoal || w.now >= a.nextGuardQuery) && w.nav != nullptr) {
+        a.nextGuardQuery = w.now + 4.0F;
+        const NavPoint origin = locateOnMesh(w, wounded->pos);
+        if (origin.valid()) {
+            glm::vec3 toThreat = threat - wounded->pos;
+            toThreat.y = 0.0F;
+            toThreat = glm::dot(toThreat, toThreat) > 1e-4F ? glm::normalize(toThreat) : glm::vec3(0.0F, 0.0F, -1.0F);
+            std::vector<glm::vec3> taken;
+            for (auto& [entity, other] : w.agents)
+                if (other.get() != &a && other->rescueTarget == a.rescueTarget && other->rescueRole == RescueRole::Guard &&
+                    other->hasGuardGoal)
+                    taken.push_back(other->guardGoal);
+            std::vector<PositionCandidate> candidates;
+            samplePositions(*w.nav, origin, 18.0F, 2.0F, 160, {}, candidates);
+            std::vector<CoverPoint*> nearCover;
+            const std::size_t pick = pickBest(candidates, [&](const PositionCandidate& cand) {
+                glm::vec3 d = cand.point.pos - wounded->pos;
+                d.y = 0.0F;
+                const float length = glm::length(d);
+                if (length < 2.5F || length > 9.0F)
+                    return -1.0F;
+                const float between = glm::dot(d / length, toThreat);
+                if (between < 0.0F || flatDistance(cand.point.pos, threat) < 7.0F)
+                    return -1.0F; // never behind the wounded, never charging the enemy
+                float protection = 0.0F;
+                nearCover.clear();
+                w.cover.query(cand.point.pos, 1.6F, nearCover);
+                for (const CoverPoint* point : nearCover)
+                    protection = std::max(protection, CoverMap::protection(*point, threat));
+                float spread = 0.0F;
+                for (const glm::vec3& other : taken)
+                    if (flatDistance(other, cand.point.pos) < 3.0F)
+                        spread = 0.8F;
+                return std::max(0.05F, 1.0F + between + 1.5F * protection - 0.03F * cand.pathCost - spread);
+            });
+            if (pick != static_cast<std::size_t>(-1)) {
+                a.guardGoal = candidates[pick].point.pos;
+                a.hasGuardGoal = true;
+                a.arrived = false;
+            }
+        }
+    }
+    bool inPlace = !a.hasGuardGoal;
+    if (a.hasGuardGoal) {
+        const Status status = ops::moveTo(c, a.guardGoal, c.cfg.runSpeed);
+        inPlace = status != Status::Running;
+        if (status == Status::Failure)
+            a.hasGuardGoal = false;
+    }
+    if (a.targetVisible)
+        ops::look(c, ops::targetAimPoint(c));
+    else
+        ops::look(c, threat + glm::vec3(0.0F, 1.0F, 0.0F));
+    if (!inPlace)
+        return Status::Running;
+    // In position: cover fire needs no attack token - this is the squad protecting a mate.
+    ops::stop(c, true);
+    if (a.targetVisible && ops::inWeaponRange(c))
+        ops::fire(c, ops::targetAimPoint(c), false);
+    else if (a.targetId != 0 && w.now - a.lastSawTarget < 8.0F && a.targetDist <= c.cfg.weaponRange)
+        ops::fire(c, a.targetPos + glm::vec3(0.0F, 1.0F, 0.0F), true);
+    return Status::Running;
+}
+
+Status rescueAction(Ctx& c, const float dt) {
+    return c.agent.rescueRole == RescueRole::Medic ? rescueMedic(c, dt) : guardWounded(c, dt);
+}
+
 BT::NodePtr<Ctx> combatTree() {
     auto selector = std::make_unique<BT::UtilitySelectorNode<Ctx>>("combat", 0.15F);
     selector->add(coverScore, BT::action<Ctx>("take cover", coverFight));
@@ -724,7 +934,9 @@ BT::Tree<AgentCtx> buildBehavior(const AIArchetype archetype) {
             guard<Ctx>("suspicious?", isSuspicious, action<Ctx>("watch", watch)), action<Ctx>("patrol", patrol)));
     }
     return makeTree<Ctx>(reactiveSelector<Ctx>(
-        "soldier", guard<Ctx>("flee?", shouldFlee, action<Ctx>("flee", flee)),
+        "soldier", guard<Ctx>("downed?", isDowned, action<Ctx>("downed", downedAction)),
+        guard<Ctx>("flee?", shouldFlee, action<Ctx>("flee", flee)),
+        guard<Ctx>("rescue?", hasRescueJob, action<Ctx>("rescue", rescueAction)),
         guard<Ctx>("combat?", inCombat, combatTree()),
         guard<Ctx>("suspicious?", isSuspicious, action<Ctx>("watch", watch)),
         guard<Ctx>("search?", inSearch, action<Ctx>("search", search)),

@@ -332,6 +332,166 @@ TEST(AIScene, SquadSplitsIntoRolesAndLimitsHowManyShootAtOnce) {
     EXPECT_LE(worstShootersPerSecond, 3) << "attack tokens keep the rest from all firing at once";
 }
 
+TEST(AIScene, ASquadMateShotToZeroIsDownedNotDeadWhileSomeoneCanHelp) {
+    Arena arena;
+    AIAgentComponent config;
+    config.squad = 9;
+    const Actor wounded = arena.soldier("Wounded", {0.0F, 0.0F, 0.0F}, config);
+    const Actor mate = arena.soldier("Mate", {6.0F, 0.0F, 0.0F}, config);
+    const Actor shooter = arena.player({0.0F, 0.0F, -30.0F});
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    int downedEvents = 0;
+    const auto sub = EventBus::global().subscribe<AI::AIDownedEvent>([&](const AI::AIDownedEvent& e) {
+        if (e.agent.id() == wounded.id())
+            ++downedEvents;
+    });
+    EXPECT_TRUE(AI::damage(arena.scene, wounded, 500.0F, shooter, {}));
+    const auto view = AI::inspect(arena.scene, wounded);
+    ASSERT_TRUE(view.has_value());
+    EXPECT_EQ(view->mode, AI::AgentMode::Downed);
+    EXPECT_EQ(view->health, 0.0F);
+    EXPECT_GT(view->bleedOutRemaining, 20.0F);
+    EXPECT_EQ(downedEvents, 1);
+
+    // The last one standing has nobody to help it: it dies.
+    EXPECT_TRUE(AI::damage(arena.scene, mate, 500.0F, shooter, {}));
+    EXPECT_EQ(AI::inspect(arena.scene, mate)->mode, AI::AgentMode::Dead);
+}
+
+TEST(AIScene, AgentWithoutAHealthySquadMateDiesAtOnce) {
+    Arena arena;
+    AIAgentComponent config;
+    config.squad = 3;
+    const Actor lone = arena.soldier("Lone", {0.0F, 0.0F, 0.0F}, config);
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    AI::damage(arena.scene, lone, 500.0F);
+    EXPECT_EQ(AI::inspect(arena.scene, lone)->mode, AI::AgentMode::Dead);
+}
+
+TEST(AIScene, AMedicRunsToTheDownedMateAndRevivesIt) {
+    Arena arena;
+    AIAgentComponent config;
+    config.squad = 4;
+    config.reviveSeconds = 2.0F;
+    const Actor wounded = arena.soldier("Wounded", {0.0F, 0.0F, 0.0F}, config);
+    const Actor medic = arena.soldier("Medic", {14.0F, 0.0F, 0.0F}, config);
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    std::vector<AI::RescuePhase> phases;
+    const auto sub = EventBus::global().subscribe<AI::AIRescueEvent>([&](const AI::AIRescueEvent& e) {
+        if (e.wounded.id() == wounded.id())
+            phases.push_back(e.phase);
+    });
+    AI::damage(arena.scene, wounded, 500.0F);
+    ASSERT_EQ(AI::inspect(arena.scene, wounded)->mode, AI::AgentMode::Downed);
+
+    bool sawMedicRole = false;
+    const bool revived = arena.stepUntil(
+        [&] {
+            const auto helper = AI::inspect(arena.scene, medic);
+            sawMedicRole = sawMedicRole || (helper && helper->rescueRole == 1);
+            return AI::inspect(arena.scene, wounded)->mode != AI::AgentMode::Downed;
+        },
+        25.0F);
+    EXPECT_TRUE(revived) << "the medic has to arrive and finish the job before the agent bleeds out";
+    EXPECT_TRUE(sawMedicRole);
+    const auto after = AI::inspect(arena.scene, wounded);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_NE(after->mode, AI::AgentMode::Dead);
+    EXPECT_NEAR(after->health, 40.0F, 0.5F) << "revived with revivedHealthFraction of its health";
+    ASSERT_GE(phases.size(), 3U);
+    EXPECT_EQ(phases.front(), AI::RescuePhase::Called);
+    EXPECT_EQ(phases.back(), AI::RescuePhase::Revived);
+    EXPECT_FALSE(AI::revive(arena.scene, wounded)) << "already on its feet";
+}
+
+TEST(AIScene, ADownedAgentBleedsOutWhenNobodyMayHelp) {
+    Arena arena;
+    AIAgentComponent config;
+    config.squad = 6;
+    config.bleedOutSeconds = 3.0F;
+    config.canRescue = false;
+    const Actor wounded = arena.soldier("Wounded", {0.0F, 0.0F, 0.0F}, config);
+    const Actor mate = arena.soldier("Mate", {5.0F, 0.0F, 0.0F}, config);
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    AI::damage(arena.scene, wounded, 500.0F);
+    ASSERT_EQ(AI::inspect(arena.scene, wounded)->mode, AI::AgentMode::Downed);
+    arena.step(60);
+    EXPECT_EQ(AI::inspect(arena.scene, wounded)->mode, AI::AgentMode::Downed);
+    arena.step(150);
+    EXPECT_EQ(AI::inspect(arena.scene, wounded)->mode, AI::AgentMode::Dead);
+    EXPECT_NE(AI::inspect(arena.scene, mate)->mode, AI::AgentMode::Dead);
+}
+
+TEST(AIScene, SquadMatesCoverTheWoundedWhileTheMedicWorks) {
+    Arena arena(60.0F);
+    arena.wall("Cover", {0.0F, 1.0F, -6.0F}, {4.0F, 1.0F, 0.3F});
+    const Actor enemy = arena.player({0.0F, 0.0F, -35.0F});
+    AIAgentComponent config = deadlyShot();
+    config.squad = 8;
+    config.reviveSeconds = 2.5F;
+    std::vector<Actor> squad;
+    for (int i = 0; i < 3; ++i)
+        squad.push_back(arena.soldier("Soldier " + std::to_string(i), {-4.0F + 4.0F * static_cast<float>(i), 0.0F, 8.0F}, config));
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    for (const Actor& s : squad)
+        AI::alert(arena.scene, s, enemy);
+    arena.step(60 * 3);
+    AI::damage(arena.scene, squad[0], 500.0F, enemy, {});
+    ASSERT_EQ(AI::inspect(arena.scene, squad[0])->mode, AI::AgentMode::Downed);
+
+    bool sawGuard = false;
+    bool sawMedic = false;
+    int shotsWhileRescuing = 0;
+    const auto sub = EventBus::global().subscribe<AI::AIShotEvent>([&](const AI::AIShotEvent& e) {
+        if (e.shooter.id() == squad[1].id() || e.shooter.id() == squad[2].id())
+            ++shotsWhileRescuing;
+    });
+    const bool revived = arena.stepUntil(
+        [&] {
+            for (std::size_t i = 1; i < squad.size(); ++i) {
+                const auto view = AI::inspect(arena.scene, squad[i]);
+                sawGuard = sawGuard || (view && view->rescueRole == 2);
+                sawMedic = sawMedic || (view && view->rescueRole == 1);
+            }
+            return AI::inspect(arena.scene, squad[0])->mode != AI::AgentMode::Downed;
+        },
+        24.0F);
+    EXPECT_TRUE(revived);
+    EXPECT_TRUE(sawMedic);
+    EXPECT_TRUE(sawGuard) << "the third member covers instead of leaving the wounded alone";
+    EXPECT_GT(shotsWhileRescuing, 0) << "covering fire at the threat";
+}
+
+TEST(AIScene, RescueSettingsSurviveASceneRoundTrip) {
+    Scene scene;
+    Actor soldier = scene.createActor("Soldier");
+    AIAgentComponent config;
+    config.squad = 2;
+    config.bleedOutSeconds = 11.0F;
+    config.downedHealth = 40.0F;
+    config.reviveSeconds = 3.5F;
+    config.revivedHealthFraction = 0.6F;
+    config.canRescue = false;
+    scene.editor().add<AIAgentComponent>(scene.findEntity(soldier.id()), config);
+    std::stringstream stream;
+    SceneSerializer::save(scene, stream);
+    Scene loaded;
+    SceneSerializer::load(loaded, stream);
+    const Actor again = loaded.findActor("Soldier");
+    ASSERT_TRUE(again.valid());
+    const auto& restored = loaded.editor().read<AIAgentComponent>(loaded.findEntity(again.id()));
+    EXPECT_EQ(restored.bleedOutSeconds, 11.0F);
+    EXPECT_EQ(restored.downedHealth, 40.0F);
+    EXPECT_EQ(restored.reviveSeconds, 3.5F);
+    EXPECT_EQ(restored.revivedHealthFraction, 0.6F);
+    EXPECT_FALSE(restored.canRescue);
+}
+
 TEST(AIScene, ManyAgentsFitInAFrameBudget) {
     Arena arena(80.0F);
     for (int i = 0; i < 4; ++i)

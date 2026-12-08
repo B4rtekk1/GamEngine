@@ -120,6 +120,15 @@ void AIWorld::damageAgent(Agent& victim, const float amount, const ObjectId atta
     if (victim.dead || amount <= 0.0F)
         return;
     (void)point;
+    if (victim.downed) {
+        // Stray rounds still hurt a downed agent; empty means dead.
+        victim.downedHealth -= amount;
+        victim.lastDamageAt = now;
+        victim.lastAttacker = attacker;
+        if (victim.downedHealth <= 0.0F)
+            killAgent(victim, attacker);
+        return;
+    }
     victim.health -= amount;
     victim.lastDamageAt = now;
     victim.underFireUntil = now + 4.0F;
@@ -135,15 +144,104 @@ void AIWorld::damageAgent(Agent& victim, const float amount, const ObjectId atta
             record.threat += 3.0F;
         }
     }
-    if (victim.health <= 0.0F)
-        killAgent(victim, attacker);
+    if (victim.health <= 0.0F) {
+        if (canBeDowned(victim))
+            downAgent(victim, attacker);
+        else
+            killAgent(victim, attacker);
+    }
+}
+
+bool AIWorld::canBeDowned(const Agent& victim) const {
+    const auto* cfg = registry.tryGet<AIAgentComponent>(victim.entity);
+    if (cfg == nullptr || cfg->bleedOutSeconds <= 0.0F || cfg->squad == 0 || victim.timesDowned >= 2)
+        return false;
+    const SquadInfo* squad = squads.find(cfg->squad);
+    if (squad == nullptr)
+        return false;
+    // Somebody must be left to help it.
+    for (const std::uint64_t memberId : squad->members) {
+        if (memberId == victim.id)
+            continue;
+        const auto it = agentById.find(memberId);
+        if (it == agentById.end())
+            continue;
+        const Agent* member = it->second;
+        if (!member->dead && !member->downed)
+            return true;
+    }
+    return false;
+}
+
+void AIWorld::downAgent(Agent& victim, const ObjectId attacker) {
+    const auto& cfg = registry.get<AIAgentComponent>(victim.entity);
+    victim.downed = true;
+    ++victim.timesDowned;
+    victim.health = 0.0F;
+    victim.downedHealth = std::max(cfg.downedHealth, 1.0F);
+    victim.downedUntil = now + cfg.bleedOutSeconds;
+    victim.reviveProgress = 0.0F;
+    victim.rescueTarget = 0;
+    victim.rescueRole = RescueRole::None;
+    victim.hasGuardGoal = false;
+    victim.lastAttacker = attacker;
+    cover.release(victim.id);
+    tokens.release(victim.id);
+    victim.nav.stop();
+    victim.move.active = false;
+    victim.targetId = 0;
+    victim.targetVisible = false;
+    setMode(victim, AgentMode::Downed);
+    if (auto* input = registry.tryGet<CharacterControllerInput>(victim.entity)) {
+        input->desiredVelocity = Vec3{};
+        input->crouch = true;
+    }
+    AIDownedEvent event;
+    event.agent = scene.findActor(victim.id);
+    event.attacker = scene.findActor(attacker);
+    EventBus::global().publish(event);
+}
+
+void AIWorld::reviveAgent(Agent& wounded, const ObjectId helper) {
+    if (!wounded.downed || wounded.dead)
+        return;
+    const auto& cfg = registry.get<AIAgentComponent>(wounded.entity);
+    wounded.downed = false;
+    wounded.health = std::max(cfg.health * std::clamp(cfg.revivedHealthFraction, 0.05F, 1.0F), 1.0F);
+    wounded.reviveProgress = 0.0F;
+    wounded.underFireUntil = -1e9F;
+    wounded.lastDamageAt = now;
+    wounded.targetId = 0;
+    wounded.nextSense = now;
+    setMode(wounded, AgentMode::Idle);
+    // Whoever worked on it is free again.
+    for (auto& [entity, other] : agents)
+        if (other->rescueTarget == wounded.id) {
+            other->rescueTarget = 0;
+            other->rescueRole = RescueRole::None;
+            other->hasGuardGoal = false;
+            other->reviveProgress = 0.0F;
+        }
+    AIRescueEvent event;
+    event.wounded = scene.findActor(wounded.id);
+    event.helper = scene.findActor(helper);
+    event.phase = RescuePhase::Revived;
+    EventBus::global().publish(event);
 }
 
 void AIWorld::killAgent(Agent& victim, const ObjectId killer) {
     if (victim.dead)
         return;
     victim.dead = true;
+    victim.downed = false;
     victim.health = 0.0F;
+    // Anyone on their way to help it stands down.
+    for (auto& [entity, other] : agents)
+        if (other->rescueTarget == victim.id) {
+            other->rescueTarget = 0;
+            other->rescueRole = RescueRole::None;
+            other->hasGuardGoal = false;
+        }
     cover.release(victim.id);
     tokens.release(victim.id);
     if (const auto* cfg = registry.tryGet<AIAgentComponent>(victim.entity))
@@ -413,8 +511,10 @@ void snapshotTargets(AIWorld& w) {
             stealth *= 1.25F;
         t.stealth = stealth;
         t.noise = noise;
-        if (const Agent* agent = w.agents.contains(entity) ? w.agents[entity].get() : nullptr)
+        if (const Agent* agent = w.agents.contains(entity) ? w.agents[entity].get() : nullptr) {
             t.dead = agent->dead;
+            t.downed = agent->downed;
+        }
         w.targets.push_back(t);
         done.insert(entity);
     };
@@ -585,7 +685,7 @@ void senseAgent(AIWorld& w, Agent& a, AIAgentComponent& cfg) {
     const glm::vec3 forward = a.forward();
 
     for (const TargetInfo& t : w.targets) {
-        if (t.id == a.id || t.dead || !w.hostile(cfg.faction, t.faction))
+        if (t.id == a.id || t.dead || t.downed || !w.hostile(cfg.faction, t.faction))
             continue;
         const float distance = glm::distance(t.position, a.pos);
         float strength = 0.0F;
@@ -682,7 +782,7 @@ void senseAgent(AIWorld& w, Agent& a, AIAgentComponent& cfg) {
     for (const TargetRecord& r : a.memory.records()) {
         if (!r.confirmed || w.now - std::max(r.lastSeenTime, r.lastHeardTime) > cfg.memorySeconds)
             continue;
-        if (const TargetInfo* t = w.findTarget(r.id); t != nullptr && t->dead)
+        if (const TargetInfo* t = w.findTarget(r.id); t != nullptr && (t->dead || t->downed))
             continue;
         if (best == nullptr || r.threat > best->threat)
             best = &r;
@@ -893,7 +993,7 @@ void updateRoles(AIWorld& w) {
         std::vector<Agent*> alive;
         for (const std::uint64_t memberId : squad.members) {
             Agent* member = w.findAgent(memberId);
-            if (member != nullptr && !member->dead)
+            if (member != nullptr && !member->dead && !member->downed)
                 alive.push_back(member);
         }
         for (Agent* member : alive)
@@ -930,6 +1030,127 @@ void updateRoles(AIWorld& w) {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Rescue: a downed squad mate gets a medic and covering guards
+// ---------------------------------------------------------------------------------------------
+
+/** Where the threat to a downed agent is believed to be (squad target, else whoever shot it). */
+bool threatNear(AIWorld& w, const Agent& wounded, glm::vec3& out) {
+    const auto* cfg = w.registry.tryGet<AIAgentComponent>(wounded.entity);
+    if (cfg != nullptr) {
+        if (const SquadInfo* squad = w.squads.find(cfg->squad); squad != nullptr && squad->target != 0 &&
+                                                                  w.now - squad->targetTime < 15.0F) {
+            out = squad->targetPosition;
+            return true;
+        }
+    }
+    if (wounded.lastAttacker != 0)
+        if (const TargetInfo* shooter = w.findTarget(wounded.lastAttacker)) {
+            out = shooter->position;
+            return true;
+        }
+    return false;
+}
+
+void clearJob(Agent& a) {
+    a.rescueTarget = 0;
+    a.rescueRole = RescueRole::None;
+    a.hasGuardGoal = false;
+    a.reviveProgress = 0.0F;
+}
+
+void updateRescue(AIWorld& w) {
+    for (auto& [id, squad] : w.squads.all()) {
+        std::vector<Agent*> downed;
+        std::vector<Agent*> helpers;
+        for (const std::uint64_t memberId : squad.members) {
+            Agent* member = w.findAgent(memberId);
+            if (member == nullptr || member->dead)
+                continue;
+            if (member->downed)
+                downed.push_back(member);
+            else
+                helpers.push_back(member);
+        }
+        // Drop jobs whose subject is gone, healed or somebody else's business now.
+        for (Agent* helper : helpers) {
+            if (helper->rescueTarget == 0)
+                continue;
+            const Agent* subject = w.findAgent(helper->rescueTarget);
+            if (subject == nullptr || subject->dead || !subject->downed || helper->mode == AgentMode::Flee)
+                clearJob(*helper);
+        }
+        if (downed.empty())
+            continue;
+        std::sort(downed.begin(), downed.end(),
+                  [](const Agent* x, const Agent* y) { return x->downedUntil < y->downedUntil; });
+        for (Agent* wounded : downed) {
+            Agent* medic = nullptr;
+            int guards = 0;
+            for (Agent* helper : helpers)
+                if (helper->rescueTarget == wounded->id) {
+                    if (helper->rescueRole == RescueRole::Medic)
+                        medic = helper;
+                    else
+                        ++guards;
+                }
+            const auto isFree = [&](const Agent* helper) {
+                const auto* cfg = w.registry.tryGet<AIAgentComponent>(helper->entity);
+                return cfg != nullptr && helper->rescueRole == RescueRole::None && helper->mode != AgentMode::Flee &&
+                       cfg->archetype != AIArchetype::Sniper && cfg->archetype != AIArchetype::Civilian;
+            };
+            if (medic == nullptr) {
+                Agent* best = nullptr;
+                float bestDistance = 1e9F;
+                for (Agent* helper : helpers) {
+                    if (!isFree(helper) || w.now < helper->rescueCooldownUntil)
+                        continue;
+                    const auto& cfg = w.registry.get<AIAgentComponent>(helper->entity);
+                    const float fraction = helper->health / std::max(cfg.health, 1.0F);
+                    if (!cfg.canRescue || fraction < 0.3F || cfg.courage < 0.15F)
+                        continue;
+                    const float distance = glm::distance(helper->pos, wounded->pos);
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        best = helper;
+                    }
+                }
+                if (best != nullptr) {
+                    best->rescueTarget = wounded->id;
+                    best->rescueRole = RescueRole::Medic;
+                    best->rescueAssignedAt = w.now;
+                    best->reviveProgress = 0.0F;
+                    best->hasGuardGoal = false;
+                    medic = best;
+                    AIRescueEvent event;
+                    event.wounded = w.scene.findActor(wounded->id);
+                    event.helper = w.scene.findActor(best->id);
+                    event.phase = RescuePhase::Called;
+                    EventBus::global().publish(event);
+                }
+            }
+            // The rest cover the medic and the wounded (up to two guards per downed agent).
+            std::vector<Agent*> candidates;
+            for (Agent* helper : helpers)
+                if (isFree(helper))
+                    candidates.push_back(helper);
+            std::sort(candidates.begin(), candidates.end(), [&](const Agent* x, const Agent* y) {
+                return glm::distance(x->pos, wounded->pos) < glm::distance(y->pos, wounded->pos);
+            });
+            for (Agent* helper : candidates) {
+                if (guards >= 2)
+                    break;
+                helper->rescueTarget = wounded->id;
+                helper->rescueRole = RescueRole::Guard;
+                helper->rescueAssignedAt = w.now;
+                helper->hasGuardGoal = false;
+                ++guards;
+            }
+        }
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -961,7 +1182,11 @@ void AIWorld::updateAgents() {
         }
         a.fireCooldown = std::max(0.0F, a.fireCooldown - dt);
         a.burstPause = std::max(0.0F, a.burstPause - dt);
-        if (now >= a.nextSense) {
+        if (a.downed && now >= a.downedUntil) {
+            killAgent(a, 0); // bled out
+            continue;
+        }
+        if (now >= a.nextSense && !a.downed) {
             senseAgent(*this, a, cfg);
             a.nextSense = now + 0.09F + randomFloat(rng, 0.0F, 0.04F);
         }
@@ -979,6 +1204,10 @@ void AIWorld::updateAgents() {
         nextRoleUpdate = now + 1.0F;
         updateRoles(*this);
         tokens.prune(now);
+    }
+    if (now >= nextRescueUpdate) {
+        nextRescueUpdate = now + 0.4F;
+        updateRescue(*this);
     }
     stats.agents = agents.size();
 }

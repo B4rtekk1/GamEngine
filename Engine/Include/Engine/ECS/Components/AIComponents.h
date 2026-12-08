@@ -90,6 +90,19 @@ struct AIAgentComponent final {
     /** Name of an actor carrying an AIPatrolRouteComponent. */
     std::string patrolRoute;
 
+    // Teamwork. A squad mate shot to zero health is *downed*, not dead, as long as another squad
+    // member is still on its feet; the others cover it and a medic revives it.
+    /** Seconds a downed agent lives without help; 0 = dies at once. */
+    float bleedOutSeconds = 25.0F;
+    /** Health pool while downed: hits drain it, empty means dead. */
+    float downedHealth = 25.0F;
+    /** Seconds a rescuer needs next to the downed agent. */
+    float reviveSeconds = 4.0F;
+    /** Health a revived agent gets back, as a fraction of `health`. */
+    float revivedHealthFraction = 0.4F;
+    /** Willing to run to a downed squad mate (false: may only cover it). */
+    bool canRescue = true;
+
     [[nodiscard]] bool operator==(const AIAgentComponent&) const = default;
 };
 

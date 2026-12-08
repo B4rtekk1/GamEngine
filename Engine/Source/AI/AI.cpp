@@ -211,6 +211,17 @@ Relation relation(const Scene& scene, const std::uint8_t factionA, const std::ui
     return world->relationOf(factionA, factionB);
 }
 
+bool revive(Scene& scene, const Actor wounded, const Actor helper) {
+    AIWorld* world = findWorld(scene);
+    if (world == nullptr || !wounded.valid())
+        return false;
+    Agent* agent = world->findAgent(wounded.id());
+    if (agent == nullptr || !agent->downed || agent->dead)
+        return false;
+    world->reviveAgent(*agent, helper.valid() ? helper.id() : 0);
+    return true;
+}
+
 std::optional<AgentView> inspect(Scene& scene, const Actor actor) {
     AIWorld* world = findWorld(scene);
     if (world == nullptr || !actor.valid())
@@ -230,6 +241,13 @@ std::optional<AgentView> inspect(Scene& scene, const Actor actor) {
     view.pathSearching = agent->nav.searching();
     view.action = agent->action;
     view.role = static_cast<std::uint8_t>(agent->role);
+    if (agent->downed) {
+        view.bleedOutRemaining = std::max(0.0F, agent->downedUntil - world->now);
+        const auto& cfg = world->registry.get<AIAgentComponent>(agent->entity);
+        view.reviveProgress = std::clamp(agent->reviveProgress / std::max(cfg.reviveSeconds, 0.5F), 0.0F, 1.0F);
+    }
+    view.rescueTarget = scene.findActor(agent->rescueTarget);
+    view.rescueRole = static_cast<std::uint8_t>(agent->rescueRole);
     return view;
 }
 
