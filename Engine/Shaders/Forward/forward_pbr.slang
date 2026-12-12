@@ -1463,9 +1463,12 @@ void visibilityResolveMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
 
     // Two phases keep few vertices live: the clip positions alone give the
     // barycentrics, then each corner's attributes are accumulated.
-    const float4 clip0 = visibilityClip(transform, visibilityPackedVertex(meshlet, corners.x).position);
-    const float4 clip1 = visibilityClip(transform, visibilityPackedVertex(meshlet, corners.y).position);
-    const float4 clip2 = visibilityClip(transform, visibilityPackedVertex(meshlet, corners.z).position);
+    const float3 localPosition0 = visibilityPackedVertex(meshlet, corners.x).position;
+    const float3 localPosition1 = visibilityPackedVertex(meshlet, corners.y).position;
+    const float3 localPosition2 = visibilityPackedVertex(meshlet, corners.z).position;
+    const float4 clip0 = visibilityClip(transform, localPosition0);
+    const float4 clip1 = visibilityClip(transform, localPosition1);
+    const float4 clip2 = visibilityClip(transform, localPosition2);
     const float2 viewport = float2(width, height);
     const float2 pixelNdc = (float2(pixel) + 0.5) / viewport * 2.0 - 1.0;
     const VisibilityBarycentrics b = visibilityBarycentrics(clip0, clip1, clip2, pixelNdc, viewport);
@@ -1478,7 +1481,9 @@ void visibilityResolveMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
     // space and transformed once: the weights sum to one (their screen
     // derivatives to zero), and normals and tangents transform linearly, as
     // shadeForwardVertex does per vertex before interpolation.
-    float3 localPosition = 0.0;
+    float3 localPosition = b.lambda.x * localPosition0;
+    localPosition += b.lambda.y * localPosition1;
+    localPosition += b.lambda.z * localPosition2;
     float3 localNormal = 0.0;
     float3 localNormalDx = 0.0;
     float3 localNormalDy = 0.0;
@@ -1496,7 +1501,6 @@ void visibilityResolveMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
         const float2 texCoord = unpackMeshletHalf2(packed.texCoord);
         const float2 texCoord1 = unpackMeshletHalf2(packed.texCoord1);
         input.color += weight * unpackMeshletColor(packed.color);
-        localPosition += weight * packed.position;
         localNormal += weight * unitNormal;
         localNormalDx += weightDx * unitNormal;
         localNormalDy += weightDy * unitNormal;

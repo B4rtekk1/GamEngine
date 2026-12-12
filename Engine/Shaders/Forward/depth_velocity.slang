@@ -87,16 +87,18 @@ float3x3 rotation(float4 q) {
 VertexOutput shadeVertex(VertexInput input, uint visibleIndex) {
     RendererInstanceData instance = visibleInstances[visibleIndex];
     uint materialIndex = asuint(instance.positionMaterial.w) + input.materialIndex;
+    const float3 vertexNormal = decodeVertexNormal(input.tangentFrame);
+    const float4 vertexTangent = decodeVertexTangent(input.tangentFrame, vertexNormal);
 #if DEPTH_DISPLACEMENT
     MaterialData material = materials[materialIndex];
     const DisplacedVertex displaced = displaceMaterialVertex(
-        material, input.position, input.normal, input.tangent,
+        material, input.position, vertexNormal, vertexTangent,
         input.texCoord, input.texCoord1);
 #else
     DisplacedVertex displaced;
     displaced.position = input.position;
-    displaced.normal = normalize(input.normal);
-    displaced.tangent = input.tangent;
+    displaced.normal = vertexNormal;
+    displaced.tangent = vertexTangent;
 #endif
     const float3 localPosition = displaced.position;
     float3 world = mul(localPosition * instance.scaleBase.xyz, rotation(instance.rotation)) + instance.positionMaterial.xyz;
@@ -110,7 +112,7 @@ VertexOutput shadeVertex(VertexInput input, uint visibleIndex) {
 #if DEPTH_DISPLACEMENT
     output.baseWorldPosition = mul(input.position * instance.scaleBase.xyz,
                                    rotation(instance.rotation)) + instance.positionMaterial.xyz;
-    output.worldDisplacementDirection = mul(normalize(input.normal) * instance.scaleBase.xyz,
+    output.worldDisplacementDirection = mul(vertexNormal * instance.scaleBase.xyz,
                                             rotation(instance.rotation));
 #endif
 #if DEPTH_OUTPUT_VELOCITY

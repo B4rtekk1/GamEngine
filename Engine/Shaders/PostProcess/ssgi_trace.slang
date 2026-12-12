@@ -145,6 +145,9 @@ void main(uint3 id:SV_DispatchThreadID){
         float3 sliceLight = 0.0;
         for (uint side = 0u; side < 2u; ++side) {
             const float direction = side == 0u ? 1.0 : -1.0;
+            int2 previousSamplePixel = int2(-1, -1);
+            uint previousSectors = 0u;
+            float previousDistance = 0.0;
             float stepIndex = 0.0;
             for (uint step = 0u; step < settings.stepCount; ++step, stepIndex += 1.0) {
                 const float stepNoise = frac(sliceNoise + stepIndex * 0.61803398875);
@@ -152,6 +155,18 @@ void main(uint3 id:SV_DispatchThreadID){
                 const float2 sampleUv = uv + direction * rayUv * (x * x + minSampleDistance);
                 if (any(sampleUv < 0.0) || any(sampleUv > 1.0)) break;
                 const int2 samplePixel = min(int2(sampleUv * halfSize), maxPixel);
+                if (all(samplePixel == previousSamplePixel)) {
+                    // A repeated texel has identical depth, sectors and GI
+                    // contribution. Keep the per-step AO dither, but reuse the
+                    // expensive geometric work from its previous visit.
+                    if (previousDistance < aoRadius &&
+                        saturate(previousDistance * aoFalloffMul + aoFalloffAdd) > frac(stepNoise * 7.31 + 0.5))
+                        aoOccluded |= previousSectors;
+                    continue;
+                }
+                previousSamplePixel = samplePixel;
+                previousSectors = 0u;
+                previousDistance = 0.0;
                 const uint2 sampleGeometry = geometry[samplePixel];
                 const float sampleDepth = asfloat(sampleGeometry.x);
                 if (sampleDepth >= SsgiBackgroundDepth) continue;
@@ -162,12 +177,14 @@ void main(uint3 id:SV_DispatchThreadID){
                 if (distanceSquared < 1e-8) continue;
                 const float inverseDistance = rsqrt(distanceSquared);
                 const float distance = distanceSquared * inverseDistance;
+                previousDistance = distance;
                 const float3 sampleDir = delta * inverseDistance;
                 const float3 backDelta = delta + ssgiSafeNormalize(samplePosition) * settings.thickness;
                 const float2 horizonCos = clamp(float2(dot(sampleDir, viewDir), dot(ssgiSafeNormalize(backDelta), viewDir)),
                                                 -1.0, 1.0);
                 const float2 horizonAngles = direction * float2(ssgiFastAcos(horizonCos.x), ssgiFastAcos(horizonCos.y));
                 const uint sectors = occludedSectors(horizonAngles, normalAngle);
+                previousSectors = sectors;
                 // A sample in the falloff band occludes in proportion to its
                 // weight over frames (TAA resolves the dither).
                 if (distance < aoRadius &&

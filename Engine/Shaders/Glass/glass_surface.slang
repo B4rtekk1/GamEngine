@@ -89,7 +89,9 @@ GlassVertexOutput vertexMain(GlassVertexInput input, uint instanceIndex : SV_Ins
     RendererInstanceData instance = visibleInstances[visibleIndex];
     const uint materialIndex = asuint(instance.positionMaterial.w) + input.materialIndex;
     MaterialData material = materials[materialIndex];
-    const DisplacedVertex displaced = displaceMaterialVertex(material, input.position, input.normal, input.tangent,
+    const float3 vertexNormal = decodeVertexNormal(input.tangentFrame);
+    const float4 vertexTangent = decodeVertexTangent(input.tangentFrame, vertexNormal);
+    const DisplacedVertex displaced = displaceMaterialVertex(material, input.position, vertexNormal, vertexTangent,
                                                              input.texCoord, input.texCoord1);
 
     const float4 q = instance.rotation;
