@@ -1492,7 +1492,7 @@ void visibilityResolveMain(uint3 groupId : SV_GroupID, uint3 threadId : SV_Group
         const float weightDy = k == 0u ? b.ddy.x : k == 1u ? b.ddy.y : b.ddy.z;
         const MeshletPackedVertex packed = visibilityPackedVertex(meshlet, corner);
         const float3 normal = decodeVertexNormal(packed.tangentFrame);
-        const float3 unitNormal = normalize(normal);
+        const float3 unitNormal = normal;
         const float2 texCoord = unpackMeshletHalf2(packed.texCoord);
         const float2 texCoord1 = unpackMeshletHalf2(packed.texCoord1);
         input.color += weight * unpackMeshletColor(packed.color);
