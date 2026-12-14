@@ -606,7 +606,8 @@ void createViewCullingResources() {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, setCount},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, setCount * 20},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, setCount * 2},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(1U, hiZSetCount)},
+        // One per Hi-Z set, plus level 1 of each frame's initialize set.
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(1U, hiZSetCount + (allocateHiZ ? MAX_FRAMES_IN_FLIGHT : 0U))},
     };
     const VkDescriptorPoolCreateInfo poolInfo{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                               .maxSets = setCount,
@@ -1024,7 +1025,16 @@ void createCullingResources() {
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layoutInfo.bindingCount = std::size(copyBindings);
     layoutInfo.pBindings = copyBindings;
-    if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &hiZCopyDescriptorSetLayout) != VK_SUCCESS ||
+    // The copy set writes levels 0 and 1 (hiz_initialize_reduce).
+    constexpr VkDescriptorSetLayoutBinding initializeBindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo initializeLayoutInfo = layoutInfo;
+    initializeLayoutInfo.bindingCount = std::size(initializeBindings);
+    initializeLayoutInfo.pBindings = initializeBindings;
+    if (vkCreateDescriptorSetLayout(device, &initializeLayoutInfo, nullptr, &hiZCopyDescriptorSetLayout) !=
+            VK_SUCCESS ||
         vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &hiZReduceDescriptorSetLayout) != VK_SUCCESS) {
         throw std::runtime_error("Could not create Hi-Z descriptor-set layouts");
     }
@@ -1322,7 +1332,7 @@ void createCullingResources() {
     createLayout(grassPackedScatterDescriptorSetLayout, grassPackedScatterPipelineLayout);
     createLayout(grassPackedFinalizeDescriptorSetLayout, grassPackedFinalizePipelineLayout);
     createLayout(clusteredLightingDescriptorSetLayout, clusteredLightingPipelineLayout);
-    hiZCopyPipeline = createComputePipeline("shaders/hiz_initialize.spv", hiZCopyPipelineLayout);
+    hiZCopyPipeline = createComputePipeline("shaders/hiz_initialize_reduce_max.spv", hiZCopyPipelineLayout);
     hiZReducePipeline = createComputePipeline("shaders/hiz_reduce.spv", hiZReducePipelineLayout);
     vsmPageMarkingPipeline = createComputePipeline("shaders/vsm_page_marking.spv", vsmPageMarkingPipelineLayout);
     vsmPageCompactPipeline = createComputePipeline("shaders/vsm_page_compact.spv", vsmPageCompactPipelineLayout);

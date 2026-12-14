@@ -139,6 +139,18 @@ import Common.MeshletDraw;
 #define screenSample(tex, uv) (tex).Sample(uv)
 #endif
 
+// 0 compiles the PBR debug views out (PBR_DEBUG_VIEW is then the constant
+// final lighting): their selection at the end keeps albedo, normal, AO and
+// the reflection terms alive through the whole program, which costs the
+// visibility resolve registers in every frame that never shows them.
+#ifndef FORWARD_DEBUG_VIEWS
+#define FORWARD_DEBUG_VIEWS 1
+#endif
+#if FORWARD_DEBUG_VIEWS
+#define PBR_DEBUG_VIEW (frame.pbrDebugView)
+#else
+#define PBR_DEBUG_VIEW 0u
+#endif
 static const uint PBR_DEBUG_FINAL_LIGHTING = 0u;
 static const uint PBR_DEBUG_NO_SPECULAR_IBL = 1u;
 static const uint PBR_DEBUG_NO_DIRECT_SPECULAR = 2u;
@@ -674,7 +686,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     // This isolates the invariant baseline: no normal map, Fresnel, IBL,
     // specular, AO, shadows or local lights may affect it. It is deliberately
     // evaluated before material-graph normal overrides and specular AA.
-    if (frame.pbrDebugView == PBR_DEBUG_GEOMETRIC_DIRECT_DIFFUSE)
+    if (PBR_DEBUG_VIEW == PBR_DEBUG_GEOMETRIC_DIRECT_DIFFUSE)
     {
         ForwardFragmentOutput diagnosticOutput;
         const float3 diagnosticLightDirection = normalize(-frame.lightDirectionIntensity.xyz);
@@ -759,23 +771,34 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
         {
             // Standing water: a flat, smooth dielectric layer over the ground.
             float3 waterNormal = geometricNormal;
+            float puddleRoughness = 0.03;
             if (frame.wetnessParams.w > 0.0 && frame.rainParams.x > 0.0)
             {
+                // Ripple level of detail (WetSurface.slang): rings finer than
+                // the pixel fade out and widen the reflection lobe instead.
+                const float rippleDistance = length(frame.cameraPosition.xyz - input.worldPosition);
+                const float ripplePixelAngle =
+                    2.0 / max(abs(frame.projection[1][1]) * frame.clusteredViewportNearFar.y, 1.0);
+                const float rippleFootprint =
+                    wetPixelFootprint(rippleDistance, ripplePixelAngle, dot(geometricNormal, viewDirection));
+                puddleRoughness = sqrt(sqrt(0.03 * 0.03 * 0.03 * 0.03 +
+                                            wetRippleLodAlphaSquared(rippleFootprint, frame.rainParams,
+                                                                     0.16 * frame.wetnessParams.w)));
 #if FORWARD_VISIBILITY_RESOLVE
                 // Precomputed per pixel by visibility_ripples.slang: the
                 // 18-drop sum inlined here cost every resolved pixel the
                 // registers of the ripple loop (~0.4 ms at 1080p on Bistro).
                 const float2 slope = rippleSlopes.Load(int3(int2(input.position.xy), 0));
 #else
-                const float2 slope = wetRippleSlope(input.worldPosition.xz, frame.windGustFrequencyTime.z,
-                                                    frame.rainParams);
+                const float2 slope = wetRippleSlopeLod(input.worldPosition.xz, frame.windGustFrequencyTime.z,
+                                                       frame.rainParams, rippleFootprint);
 #endif
                 waterNormal = normalize(geometricNormal + float3(slope.x, 0.0, slope.y) * 0.16 * frame.wetnessParams.w);
             }
             normal = normalize(lerp(normal, waterNormal, puddle));
             albedo *= lerp(1.0, 0.7, puddle);
             metallic = lerp(metallic, 0.0, puddle);
-            roughness = lerp(roughness, 0.03, puddle);
+            roughness = lerp(roughness, puddleRoughness, puddle);
         }
         roughness = clamp(roughness, 0.03, 1.0);
     }
@@ -850,7 +873,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     const float3 specularEnergyCompensation = 1.0 + f0 * (1.0 / singleScatterAlbedo - 1.0);
     float3 specular = distributionGGX(normal, halfway, roughness) * geometry * fresnel /
                       max(4.0 * nDotV * nDotL, 0.0001) * specularEnergyCompensation;
-    const bool disableDirectSpecular = frame.pbrDebugView == PBR_DEBUG_NO_DIRECT_SPECULAR;
+    const bool disableDirectSpecular = PBR_DEBUG_VIEW == PBR_DEBUG_NO_DIRECT_SPECULAR;
     if (disableDirectSpecular)
         specular = 0.0;
     // The diagnostic removes specular and restores its diffuse energy.  This
@@ -934,7 +957,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
 #if FORWARD_LOCAL_LIGHT_LOOP
     const bool deferLocalLights = FORWARD_DEFERRED_LOCAL != 0 &&
                                   (frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_DEFERRED_LOCAL) != 0u &&
-                                  frame.pbrDebugView == 0u;
+                                  PBR_DEBUG_VIEW == 0u;
 #else
     const bool deferLocalLights = true;
 #endif
@@ -1085,7 +1108,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     emissive += decalEmissive;
 #endif
     float3 fresnelIbl = fresnelSchlickRoughness(nDotV, f0, roughness);
-    const bool disableSpecularIbl = frame.pbrDebugView == PBR_DEBUG_NO_SPECULAR_IBL;
+    const bool disableSpecularIbl = PBR_DEBUG_VIEW == PBR_DEBUG_NO_SPECULAR_IBL;
     // Multiple-scattering IBL (Fdez-Aguera 2019). FssEss is the split-sum
     // single-scattering response; the energy it misses (1 - Ess) returns as
     // a multiply-scattered lobe with the average Fresnel, lit by the
@@ -1157,7 +1180,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     // Scene View has an independent render target and no matching GTAO
     // texture yet. Sampling the Game View result there mixes two unrelated
     // screen spaces and produces hard viewport-aligned seams.
-    const float dynamicAo = frame.screenSpaceEffects != 0u && frame.pbrDebugView != PBR_DEBUG_NO_GTAO
+    const float dynamicAo = frame.screenSpaceEffects != 0u && PBR_DEBUG_VIEW != PBR_DEBUG_NO_GTAO
         ? dynamicAmbientOcclusion(input.position.xy /
             float2(frame.clusteredViewportNearFar.x, frame.clusteredViewportNearFar.y))
         : 1.0;
@@ -1218,24 +1241,24 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
 #endif
 
     // Material channel visualisations (Rendering > Debug views > PBR).
-    if (frame.pbrDebugView == PBR_DEBUG_ALBEDO)
+    if (PBR_DEBUG_VIEW == PBR_DEBUG_ALBEDO)
         color = albedo;
-    else if (frame.pbrDebugView == PBR_DEBUG_NORMALS)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_NORMALS)
         color = normalize(normal) * 0.5 + 0.5;
-    else if (frame.pbrDebugView == PBR_DEBUG_ROUGHNESS)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_ROUGHNESS)
         color = roughness;
-    else if (frame.pbrDebugView == PBR_DEBUG_METALLIC)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_METALLIC)
         color = metallic;
-    else if (frame.pbrDebugView == PBR_DEBUG_AO)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_AO)
         color = min(ao, dynamicAo);
-    else if (frame.pbrDebugView == PBR_DEBUG_REFLECTIONS)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_REFLECTIONS)
         color = resolvedReflection;
-    else if (frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_SSR_CONFIDENCE)
         color = !ssrTraced ? float3(0.0, 0.0, 0.08)
                            : lerp(float3(0.6, 0.0, 0.0), float3(0.0, 1.0, 0.0), screenSpaceReflection.confidence);
-    else if (frame.pbrDebugView == PBR_DEBUG_INDIRECT_DIFFUSE)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_INDIRECT_DIFFUSE)
         color = indirectDiffuse * diffuseAO + bouncedDiffuse;
-    else if (frame.pbrDebugView == PBR_DEBUG_SSGI_BOUNCE)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_SSGI_BOUNCE)
         // Magenta: SSGI did not trace this frame. Otherwise the raw SSGI
         // irradiance before albedo, so dark materials do not hide it.
         color = (frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_SSGI) == 0u
@@ -1287,16 +1310,16 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
         const float residual = 1.0 - saturate(screenSpaceReflection.confidence);
         bool rtQueued = ssrTraced && !thermalOverride && (frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_RT_REFLECTIONS) != 0u &&
                         residual >= RT_REFLECTION_MIN_RESIDUAL && !IsHelperLane() &&
-                        (frame.pbrDebugView < PBR_DEBUG_ALBEDO || frame.pbrDebugView == PBR_DEBUG_REFLECTIONS ||
-                         frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE);
+                        (PBR_DEBUG_VIEW < PBR_DEBUG_ALBEDO || PBR_DEBUG_VIEW == PBR_DEBUG_REFLECTIONS ||
+                         PBR_DEBUG_VIEW == PBR_DEBUG_SSR_CONFIDENCE);
         const uint2 rtPixel = uint2(input.position.xy);
         if (rtQueued)
             rtQueued = claimRtReflectionPixel(rtPixel, uint(frame.clusteredViewportNearFar.x),
                                               frame.temporalSampleIndex + 1u);
         RtReflectionRequest rtRequest;
         rtRequest.pixel = rtPixel;
-        rtRequest.weight = frame.pbrDebugView == PBR_DEBUG_REFLECTIONS ? 1.0
-                           : frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE
+        rtRequest.weight = PBR_DEBUG_VIEW == PBR_DEBUG_REFLECTIONS ? 1.0
+                           : PBR_DEBUG_VIEW == PBR_DEBUG_SSR_CONFIDENCE
                                ? float3(-0.6, 1.0, 0.0)
                                : singleScatterSpecular * (horizon * horizon * specularOcclusion);
         rtRequest.weight *= residual;
@@ -1310,14 +1333,14 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
     // `color` holds specularIbl with the fallback reflection; the trace
     // replaces it by confidence. The reflection pass rebuilds the ray from
     // the depth and the deferred surface's normal and roughness.
-    output.ssrRequested = ssrTraced && !thermalOverride && (frame.pbrDebugView < PBR_DEBUG_ALBEDO ||
-                                        frame.pbrDebugView == PBR_DEBUG_REFLECTIONS ||
-                                        frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE);
+    output.ssrRequested = ssrTraced && !thermalOverride && (PBR_DEBUG_VIEW < PBR_DEBUG_ALBEDO ||
+                                        PBR_DEBUG_VIEW == PBR_DEBUG_REFLECTIONS ||
+                                        PBR_DEBUG_VIEW == PBR_DEBUG_SSR_CONFIDENCE);
     output.ssrFallback = resolvedReflection;
     output.ssrWeight = singleScatterSpecular * (horizon * horizon * specularOcclusion);
-    if (frame.pbrDebugView == PBR_DEBUG_REFLECTIONS)
+    if (PBR_DEBUG_VIEW == PBR_DEBUG_REFLECTIONS)
         output.ssrWeight = 1.0;
-    else if (frame.pbrDebugView == PBR_DEBUG_SSR_CONFIDENCE)
+    else if (PBR_DEBUG_VIEW == PBR_DEBUG_SSR_CONFIDENCE)
         output.ssrWeight = float3(0.0, 1.0, 0.0) - float3(0.6, 0.0, 0.0);
 #endif
 #if FORWARD_DEFERRED_LOCAL

@@ -94,3 +94,65 @@ float2 wetRippleSlope(float2 worldXZ, float time, float4 rainParams, bool skipId
     return wetRippleLayer(p, time, 0.0, density, rate, skipIdle) +
            0.7 * wetRippleLayer(p * 1.7 + 0.37, time * 1.27, 11.0, density, rate, skipIdle);
 }
+
+// Ripple level of detail. The rings repeat every 2 pi / 55 drop cells (about
+// 3.4 cm at the default 0.3 m ripple size), finer than a pixel a few metres
+// down a street at grazing angles; summed there they only alias into
+// sparkle that TAA cannot settle, at the full cost of the drop loop. Each
+// grid fades out while the pixel grows from half its ring wavelength to a
+// whole one, and the slope variance no longer resolved widens the puddle's
+// GGX lobe instead (wetRippleLodAlphaSquared), as specular AA does for
+// normal maps.
+
+// World size of a pixel on the surface: the geometric mean of its two axes,
+// the one along the view stretched by 1 / n.v. `pixelAngle` is the view
+// angle of one pixel, 2 / (projection[1][1] * height).
+float wetPixelFootprint(float distance, float pixelAngle, float nDotV)
+{
+    return distance * pixelAngle * rsqrt(max(abs(nDotV), 0.05));
+}
+
+// 1 while a pixel spans at most half a ring wavelength of a grid with drop
+// cells `cellSize` metres apart, 0 from a whole wavelength on.
+float wetRippleGridFade(float footprint, float cellSize)
+{
+    const float wavelength = cellSize * (6.28318530718 / 55.0);
+    return saturate(2.0 - 2.0 * footprint / wavelength);
+}
+
+// wetRippleSlope with each grid faded by the pixel footprint (metres). With
+// skipIdle a grid that has faded out is not evaluated at all.
+float2 wetRippleSlopeLod(float2 worldXZ, float time, float4 rainParams, float footprint, bool skipIdle = false)
+{
+    const float frequency = max(rainParams.y, 0.0);
+    const float density = saturate((0.25 + 0.75 * rainParams.x) * frequency);
+    const float rate = 1.1 * max(sqrt(frequency), 0.1);
+    const float size = max(rainParams.z, 0.05);
+    const float2 p = worldXZ / size;
+    const float coarse = wetRippleGridFade(footprint, size);
+    const float fine = wetRippleGridFade(footprint, size / 1.7);
+    float2 slope = float2(0.0, 0.0);
+    if (!skipIdle || coarse > 0.0)
+        slope += coarse * wetRippleLayer(p, time, 0.0, density, rate, skipIdle);
+    if (!skipIdle || fine > 0.0)
+        slope += (0.7 * fine) * wetRippleLayer(p * 1.7 + 0.37, time * 1.27, 11.0, density, rate, skipIdle);
+    return slope;
+}
+
+// Mean squared slope of one drop grid at full density, measured over space
+// and time (the rings are sparse: most of the surface is still water).
+static const float WetRippleMeanSquaredSlope = 0.0049;
+
+// GGX alpha^2 to add to a puddle for the ripple slope the pixel no longer
+// resolves; `strength` is the normal scale the slope is applied with
+// (0.16 * wetnessParams.w in forward shading).
+float wetRippleLodAlphaSquared(float footprint, float4 rainParams, float strength)
+{
+    const float frequency = max(rainParams.y, 0.0);
+    const float density = saturate((0.25 + 0.75 * rainParams.x) * frequency);
+    const float size = max(rainParams.z, 0.05);
+    const float coarseLost = 1.0 - wetRippleGridFade(footprint, size);
+    const float fineLost = 1.0 - wetRippleGridFade(footprint, size / 1.7);
+    // The fine grid is summed at 0.7 of the coarse one's amplitude.
+    return WetRippleMeanSquaredSlope * density * strength * strength * (coarseLost * coarseLost + 0.49 * fineLost * fineLost);
+}

@@ -178,7 +178,11 @@ void SsrPass::createPipelines() {
     // source and one storage destination, no push constants.
     reduceSetLayout_ = samplerStorageLayout(device_, 1);
     reducePipelineLayout_ = computeLayout(device_, reduceSetLayout_, 0);
-    initializePipeline_ = computePipeline(device_, *info_.assets, reducePipelineLayout_, "shaders/hiz_initialize.spv");
+    // Levels 0 and 1 in one dispatch (hiz_initialize_reduce, closest surface).
+    initializeSetLayout_ = samplerStorageLayout(device_, 2);
+    initializePipelineLayout_ = computeLayout(device_, initializeSetLayout_, 0);
+    initializePipeline_ =
+        computePipeline(device_, *info_.assets, initializePipelineLayout_, "shaders/hiz_initialize_reduce_min.spv");
     reducePipeline_ = computePipeline(device_, *info_.assets, reducePipelineLayout_, "shaders/glass_depth_reduce.spv");
     snapshotSetLayout_ = samplerStorageLayout(device_, static_cast<std::uint32_t>(snapshotMipViews_.size()));
     snapshotPipelineLayout_ = computeLayout(device_, snapshotSetLayout_, sizeof(SnapshotParams));
@@ -190,11 +194,11 @@ void SsrPass::createDescriptors() {
     const std::uint32_t levelCount = pyramidLastLevel_ + 1;
     const auto snapshotSlots = static_cast<std::uint32_t>(snapshotMipViews_.size());
     const std::array sizes{
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, levelCount + 1U},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, levelCount + snapshotSlots},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, levelCount + 2U},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, levelCount + snapshotSlots + 2U},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = levelCount + 1U;
+    poolInfo.maxSets = levelCount + 2U;
     poolInfo.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
     poolInfo.pPoolSizes = sizes.data();
     if (vkCreateDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_) != VK_SUCCESS)
@@ -202,6 +206,7 @@ void SsrPass::createDescriptors() {
 
     std::vector<VkDescriptorSetLayout> layouts(levelCount, reduceSetLayout_);
     layouts.push_back(snapshotSetLayout_);
+    layouts.push_back(initializeSetLayout_);
     std::vector<VkDescriptorSet> sets(layouts.size());
     VkDescriptorSetAllocateInfo allocateInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocateInfo.descriptorPool = descriptorPool_;
@@ -210,10 +215,11 @@ void SsrPass::createDescriptors() {
     if (vkAllocateDescriptorSets(device_, &allocateInfo, sets.data()) != VK_SUCCESS)
         throw std::runtime_error("Could not allocate the SSR descriptor sets");
     levelSets_.assign(sets.begin(), sets.begin() + levelCount);
-    snapshotSet_ = sets.back();
+    snapshotSet_ = sets[levelCount];
+    initializeSet_ = sets[levelCount + 1];
 
     std::vector<VkDescriptorImageInfo> images;
-    images.reserve(2U * levelCount + 1U + snapshotSlots);
+    images.reserve(2U * levelCount + 1U + snapshotSlots + 3U);
     std::vector<VkWriteDescriptorSet> writes;
     const auto add = [&](const VkSampler sampler, const VkImageView view, const VkImageLayout layout) {
         images.push_back({sampler, view, layout});
@@ -243,6 +249,11 @@ void SsrPass::createDescriptors() {
             first = index;
     }
     write(snapshotSet_, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, first, snapshotSlots);
+    write(initializeSet_, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          add(info_.depthSampler, info_.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL), 1);
+    const std::uint32_t initializeFirst = add(VK_NULL_HANDLE, pyramid_.mipView(0), VK_IMAGE_LAYOUT_GENERAL);
+    add(VK_NULL_HANDLE, pyramid_.mipView(std::min(1U, pyramidLastLevel_)), VK_IMAGE_LAYOUT_GENERAL);
+    write(initializeSet_, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, initializeFirst, 2);
     vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
@@ -281,11 +292,16 @@ void SsrPass::initialize(const VkCommandBuffer commandBuffer) {
 void SsrPass::recordPyramid(const VkCommandBuffer commandBuffer) {
     if (!created())
         return;
+    // Levels 0 and 1 together, one thread per level-1 texel.
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, initializePipeline_);
-    for (std::uint32_t level = 0; level <= pyramidLastLevel_; ++level) {
-        if (level == 1)
-            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, reducePipeline_);
-        if (level > 0) {
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, initializePipelineLayout_, 0, 1,
+                            &initializeSet_, 0, nullptr);
+    const VkExtent2D firstReduced = pyramid_.mipExtent(std::min(1U, pyramidLastLevel_));
+    vkCmdDispatch(commandBuffer, groups(firstReduced.width, 8), groups(firstReduced.height, 8), 1);
+    if (pyramidLastLevel_ >= 2)
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, reducePipeline_);
+    for (std::uint32_t level = 2; level <= pyramidLastLevel_; ++level) {
+        {
             const auto written = imageBarrier(pyramid_.image(), ComputeStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                                               ComputeStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, level - 1, 1);
@@ -364,10 +380,10 @@ void SsrPass::destroy() noexcept {
         for (const VkPipeline pipeline : {initializePipeline_, reducePipeline_, snapshotPipeline_})
             if (pipeline != VK_NULL_HANDLE)
                 vkDestroyPipeline(device_, pipeline, nullptr);
-        for (const VkPipelineLayout layout : {reducePipelineLayout_, snapshotPipelineLayout_})
+        for (const VkPipelineLayout layout : {reducePipelineLayout_, snapshotPipelineLayout_, initializePipelineLayout_})
             if (layout != VK_NULL_HANDLE)
                 vkDestroyPipelineLayout(device_, layout, nullptr);
-        for (const VkDescriptorSetLayout layout : {reduceSetLayout_, snapshotSetLayout_})
+        for (const VkDescriptorSetLayout layout : {reduceSetLayout_, snapshotSetLayout_, initializeSetLayout_})
             if (layout != VK_NULL_HANDLE)
                 vkDestroyDescriptorSetLayout(device_, layout, nullptr);
         if (snapshotSampler_ != VK_NULL_HANDLE)
@@ -390,6 +406,9 @@ void SsrPass::destroy() noexcept {
     reduceSetLayout_ = VK_NULL_HANDLE;
     reducePipelineLayout_ = VK_NULL_HANDLE;
     initializePipeline_ = VK_NULL_HANDLE;
+    initializeSetLayout_ = VK_NULL_HANDLE;
+    initializePipelineLayout_ = VK_NULL_HANDLE;
+    initializeSet_ = VK_NULL_HANDLE;
     reducePipeline_ = VK_NULL_HANDLE;
     levelSets_.clear();
     snapshotSetLayout_ = VK_NULL_HANDLE;

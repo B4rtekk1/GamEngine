@@ -195,11 +195,12 @@ void VisibilityBufferPass::create(const VkPhysicalDevice physical, const VkDevic
         resolvePipelineLayout_ =
             makePipelineLayout(device_, std::array{sceneLayout, meshletDrawLayout, resolveLayout_});
         classifyPipeline_ = makePipeline(device_, assets, "shaders/visibility_classify.spv", classifyPipelineLayout_);
-        for (std::uint32_t materialClass = 0; materialClass < ClassCount; ++materialClass)
-            resolvePipelines_[materialClass] =
-                makePipeline(device_, assets,
-                             "shaders/visibility_resolve_class" + std::to_string(materialClass) + ".spv",
-                             resolvePipelineLayout_);
+        for (std::uint32_t materialClass = 0; materialClass < ClassCount; ++materialClass) {
+            const std::string name = "shaders/visibility_resolve_class" + std::to_string(materialClass);
+            resolvePipelines_[materialClass] = makePipeline(device_, assets, name + ".spv", resolvePipelineLayout_);
+            resolveLeanPipelines_[materialClass] =
+                makePipeline(device_, assets, name + "_lean.spv", resolvePipelineLayout_);
+        }
         reflectionPipeline_ = makePipeline(device_, assets, "shaders/visibility_ssr.spv", resolvePipelineLayout_);
         ripplePipelineLayout_ = makePipelineLayout(device_, std::array{rippleLayout_});
         ripplePipeline_ = makePipeline(device_, assets, "shaders/visibility_ripples.spv", ripplePipelineLayout_);
@@ -212,6 +213,9 @@ void VisibilityBufferPass::create(const VkPhysicalDevice physical, const VkDevic
 void VisibilityBufferPass::destroy() noexcept {
     if (device_) {
         for (VkPipeline pipeline : resolvePipelines_)
+            if (pipeline)
+                vkDestroyPipeline(device_, pipeline, nullptr);
+        for (VkPipeline pipeline : resolveLeanPipelines_)
             if (pipeline)
                 vkDestroyPipeline(device_, pipeline, nullptr);
         for (VkPipeline pipeline : {classifyPipeline_, reflectionPipeline_, ripplePipeline_})
@@ -232,6 +236,7 @@ void VisibilityBufferPass::destroy() noexcept {
     ssrRequests_.destroy();
     rippleSlopes_.destroy();
     resolvePipelines_ = {};
+    resolveLeanPipelines_ = {};
     classifyPipeline_ = reflectionPipeline_ = ripplePipeline_ = VK_NULL_HANDLE;
     classifyPipelineLayout_ = resolvePipelineLayout_ = ripplePipelineLayout_ = VK_NULL_HANDLE;
     pool_ = VK_NULL_HANDLE;
@@ -353,7 +358,8 @@ bool VisibilityBufferPass::record(const VkCommandBuffer cmd, const std::uint32_t
                             static_cast<std::uint32_t>(sets.size()), sets.data(), 0, nullptr);
     vkCmdPushConstants(cmd, resolvePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(capacity), &capacity);
     for (std::uint32_t materialClass = 0; materialClass < ClassCount; ++materialClass) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resolvePipelines_[materialClass]);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          targets.lean ? resolveLeanPipelines_[materialClass] : resolvePipelines_[materialClass]);
         vkCmdDispatchIndirect(cmd, classDispatch_.handle(), DispatchStride * materialClass);
     }
     return true;

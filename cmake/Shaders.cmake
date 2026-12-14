@@ -78,6 +78,23 @@ function(gameengine_add_engine_shaders)
     gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Shadow/directional_visibility.slang" OUTPUT "${directional_visibility_output}"
         DEFINES SHADOW_COMPUTE=1
         COMMENT "Compiling directional visibility resolve")
+    # Depth pyramid levels 0 and 1 in one dispatch: farthest (Hi-Z culling) and closest (SSR).
+    gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Culling/hiz_initialize_reduce.slang"
+        OUTPUT "${SHADER_OUT_DIR}/hiz_initialize_reduce_max.spv"
+        COMMENT "Compiling Hi-Z initialize + reduce (max)")
+    gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Culling/hiz_initialize_reduce.slang"
+        OUTPUT "${SHADER_OUT_DIR}/hiz_initialize_reduce_min.spv"
+        DEFINES HIZ_REDUCE_MIN=1
+        COMMENT "Compiling Hi-Z initialize + reduce (min)")
+    # Half resolution pre-pass and the edge-aware upsample that completes it.
+    gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Shadow/directional_visibility.slang"
+        OUTPUT "${SHADER_OUT_DIR}/directional_visibility_half.spv"
+        DEFINES SHADOW_COMPUTE=1 DIRECTIONAL_VISIBILITY_HALF=1
+        COMMENT "Compiling half resolution directional visibility")
+    gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Shadow/directional_visibility.slang"
+        OUTPUT "${SHADER_OUT_DIR}/directional_visibility_upsample.spv"
+        DEFINES SHADOW_COMPUTE=1 DIRECTIONAL_VISIBILITY_UPSAMPLE=1
+        COMMENT "Compiling directional visibility upsample")
     # Ray tracing pipeline with HitObject: shader execution reordering needs
     # SPIR-V 1.4+. The NV reorder capability keeps Slang's hit object type and
     # its GetClusterID (OpHitObjectGetClusterIdNV) consistent; with the EXT
@@ -373,6 +390,15 @@ function(gameengine_add_engine_shaders)
                     FORWARD_RESOLVED_VSM=1 FORWARD_DDGI=0 FORWARD_DISPLACEMENT=0 FORWARD_LOCAL_LIGHT_LOOP=0
                     FORWARD_VISIBILITY_RESOLVE=1
             COMMENT "Compiling visibility-buffer resolve shader, material class ${vis_class}")
+        # The same without projected decals and PBR debug views, for frames
+        # that have neither: those branches cost registers even when they
+        # never run (~0.2 ms of the normal-mapped class at 1080p on Bistro).
+        gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Forward/forward_pbr.slang"
+            OUTPUT "${SHADER_OUT_DIR}/visibility_resolve_class${vis_class}_lean.spv"
+            DEFINES MATERIAL_VARIANT=${vis_variant} VISIBILITY_CLASS=${vis_class} FORWARD_OUTPUT_VELOCITY=0
+                    FORWARD_RESOLVED_VSM=1 FORWARD_DDGI=0 FORWARD_DISPLACEMENT=0 FORWARD_LOCAL_LIGHT_LOOP=0
+                    FORWARD_VISIBILITY_RESOLVE=1 FORWARD_DECALS=0 FORWARD_DEBUG_VIEWS=0
+            COMMENT "Compiling visibility-buffer resolve shader, material class ${vis_class}, lean")
     endforeach()
     gameengine_compile_shader(SOURCE "${ENGINE_SHADER_SOURCE_DIR}/Forward/visibility_classify.slang"
         OUTPUT "${SHADER_OUT_DIR}/visibility_classify.spv"

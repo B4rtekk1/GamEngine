@@ -4,7 +4,9 @@
 #include "Engine/Renderer/shader_loader.h"
 
 #include <array>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace Engine {
 DirectionalVisibilityPass::~DirectionalVisibilityPass() {
@@ -24,7 +26,13 @@ void DirectionalVisibilityPass::create(const VkPhysicalDevice physical, const Vk
     try {
         for (auto& target : visibility_)
             target.create(physical, device_, extent_, allocator, VK_FILTER_NEAREST, VK_FORMAT_R32_SFLOAT, true);
-        const std::array<VkDescriptorSetLayoutBinding, 8> bindings{{
+        // GAMENGINE_DIRECTIONAL_VISIBILITY_FULL=1 evaluates every pixel (A/B reference).
+        const char* full = std::getenv("GAMENGINE_DIRECTIONAL_VISIBILITY_FULL");
+        halfResolution_ = full == nullptr || full[0] != '1';
+        halfExtent_ = {(extent_.width + 1) / 2, (extent_.height + 1) / 2};
+        for (auto& target : halfVisibility_)
+            target.create(physical, device_, halfExtent_, allocator, VK_FILTER_NEAREST, VK_FORMAT_R32G32_SFLOAT, true);
+        const std::array<VkDescriptorSetLayoutBinding, 9> bindings{{
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -33,6 +41,7 @@ void DirectionalVisibilityPass::create(const VkPhysicalDevice physical, const Vk
             {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         }};
         VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         layoutInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
@@ -43,7 +52,7 @@ void DirectionalVisibilityPass::create(const VkPhysicalDevice physical, const Vk
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
         }};
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.maxSets = 2;
@@ -67,7 +76,9 @@ void DirectionalVisibilityPass::create(const VkPhysicalDevice physical, const Vk
             const VkDescriptorBufferInfo pageInfo{pageTables[frame], 0, VK_WHOLE_SIZE};
             const VkDescriptorBufferInfo frameInfo{frameBuffers[frame], 0, VK_WHOLE_SIZE};
             const VkDescriptorImageInfo output{VK_NULL_HANDLE, visibility_[frame].imageView(), VK_IMAGE_LAYOUT_GENERAL};
-            const std::array<VkWriteDescriptorSet, 6> writes{{
+            const VkDescriptorImageInfo halfOutput{VK_NULL_HANDLE, halfVisibility_[frame].imageView(),
+                                                   VK_IMAGE_LAYOUT_GENERAL};
+            const std::array<VkWriteDescriptorSet, 7> writes{{
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets_[frame], 0, 0, 1,
                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shadowImages[0]},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets_[frame], 1, 0, 1,
@@ -80,6 +91,8 @@ void DirectionalVisibilityPass::create(const VkPhysicalDevice physical, const Vk
                  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &frameInfo},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets_[frame], 7, 0, 1,
                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &output},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets_[frame], 8, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &halfOutput},
             }};
             vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
         }
@@ -88,19 +101,24 @@ void DirectionalVisibilityPass::create(const VkPhysicalDevice physical, const Vk
         pipelineLayoutInfo.pSetLayouts = &layout_;
         if (vkCreatePipelineLayout(device_, &pipelineLayoutInfo, nullptr, &pipelineLayout_) != VK_SUCCESS)
             throw std::runtime_error("Could not create directional visibility pipeline layout");
-        const auto shader = Vkutil::loadShaderModule(device_, assets, "shaders/directional_visibility.spv");
-        VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                              nullptr,
-                              0,
-                              VK_SHADER_STAGE_COMPUTE_BIT,
-                              shader.get(),
-                              "main",
-                              nullptr};
-        pipelineInfo.layout = pipelineLayout_;
-        if (vkCreateComputePipelines(device_, PipelineCache::get(device_), 1, &pipelineInfo, nullptr, &pipeline_) !=
-            VK_SUCCESS)
-            throw std::runtime_error("Could not create directional visibility pipeline");
+        const auto createPipeline = [&](const char* path, VkPipeline& pipeline) {
+            const auto shader = Vkutil::loadShaderModule(device_, assets, path);
+            VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                  nullptr,
+                                  0,
+                                  VK_SHADER_STAGE_COMPUTE_BIT,
+                                  shader.get(),
+                                  "main",
+                                  nullptr};
+            pipelineInfo.layout = pipelineLayout_;
+            if (vkCreateComputePipelines(device_, PipelineCache::get(device_), 1, &pipelineInfo, nullptr, &pipeline) !=
+                VK_SUCCESS)
+                throw std::runtime_error(std::string{"Could not create directional visibility pipeline "} + path);
+        };
+        createPipeline("shaders/directional_visibility.spv", pipeline_);
+        createPipeline("shaders/directional_visibility_half.spv", halfPipeline_);
+        createPipeline("shaders/directional_visibility_upsample.spv", upsamplePipeline_);
     } catch (...) {
         destroy();
         throw;
@@ -134,9 +152,34 @@ void DirectionalVisibilityPass::record(const VkCommandBuffer commandBuffer, cons
     dependency.pImageMemoryBarriers = &barrier;
     if (manageOutputTransitions)
         vkCmdPipelineBarrier2(commandBuffer, &dependency);
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &sets_[frameSlot], 0,
                             nullptr);
+    if (halfResolution_) {
+        // Representatives at half resolution, then the full resolution pass
+        // interpolates them or evaluates the pixel itself.
+        VkImageMemoryBarrier2 halfBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        halfBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        halfBarrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+        halfBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        halfBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        halfBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        halfBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        halfBarrier.image = halfVisibility_[frameSlot].image();
+        halfBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo halfDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        halfDependency.imageMemoryBarrierCount = 1;
+        halfDependency.pImageMemoryBarriers = &halfBarrier;
+        vkCmdPipelineBarrier2(commandBuffer, &halfDependency);
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, halfPipeline_);
+        vkCmdDispatch(commandBuffer, (halfExtent_.width + 7) / 8, (halfExtent_.height + 7) / 8, 1);
+        halfBarrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        halfBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+        halfBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        vkCmdPipelineBarrier2(commandBuffer, &halfDependency);
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, upsamplePipeline_);
+    } else {
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+    }
     vkCmdDispatch(commandBuffer, (extent_.width + 7) / 8, (extent_.height + 7) / 8, 1);
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -154,6 +197,10 @@ void DirectionalVisibilityPass::destroy() noexcept {
     if (device_) {
         if (pipeline_)
             vkDestroyPipeline(device_, pipeline_, nullptr);
+        if (halfPipeline_)
+            vkDestroyPipeline(device_, halfPipeline_, nullptr);
+        if (upsamplePipeline_)
+            vkDestroyPipeline(device_, upsamplePipeline_, nullptr);
         if (pipelineLayout_)
             vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
         if (pool_)
@@ -163,7 +210,11 @@ void DirectionalVisibilityPass::destroy() noexcept {
     }
     for (auto& target : visibility_)
         target.destroy();
+    for (auto& target : halfVisibility_)
+        target.destroy();
     pipeline_ = VK_NULL_HANDLE;
+    halfPipeline_ = VK_NULL_HANDLE;
+    upsamplePipeline_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     pool_ = VK_NULL_HANDLE;
     layout_ = VK_NULL_HANDLE;

@@ -43,5 +43,12 @@ class DirectionalVisibilityPass final {
     std::array<VkDescriptorSet, 2> sets_{};
     VkPipelineLayout pipelineLayout_{VK_NULL_HANDLE};
     VkPipeline pipeline_{VK_NULL_HANDLE};
+    // Half resolution representatives (x visibility, y view depth) and the
+    // edge-aware upsample into visibility_; see directional_visibility.slang.
+    bool halfResolution_{true};
+    VkExtent2D halfExtent_{};
+    std::array<HdrBuffer, 2> halfVisibility_{};
+    VkPipeline halfPipeline_{VK_NULL_HANDLE};
+    VkPipeline upsamplePipeline_{VK_NULL_HANDLE};
 };
 } // namespace Engine

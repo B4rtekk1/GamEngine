@@ -53,6 +53,13 @@ void main(uint3 id : SV_DispatchThreadID)
     if (abs(worldNormal.y) > 0.45 &&
         wetPuddleNoise(worldPosition.xz * frame.wetnessParams.z) > threshold - 0.06 &&
         rainExposure(rainOcclusionMap, frame.rainOcclusion, worldPosition, worldNormal) > 0.0)
-        slope = wetRippleSlope(worldPosition.xz, frame.windGustFrequencyTime.z, frame.rainParams, true);
+    {
+        // Same footprint as forward_pbr.slang's puddle roughness.
+        const float3 toCamera = frame.cameraPosition.xyz - worldPosition;
+        const float distance = length(toCamera);
+        const float pixelAngle = 2.0 / max(abs(frame.projection[1][1]) * float(height), 1.0);
+        const float footprint = wetPixelFootprint(distance, pixelAngle, dot(worldNormal, toCamera) / max(distance, 1e-4));
+        slope = wetRippleSlopeLod(worldPosition.xz, frame.windGustFrequencyTime.z, frame.rainParams, footprint, true);
+    }
     rippleSlopes[pixel] = slope;
 }

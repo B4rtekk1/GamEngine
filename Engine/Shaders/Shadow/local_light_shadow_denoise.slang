@@ -38,6 +38,10 @@ static const float MinTemporalWeight = 0.1;
 // (history reuse) blend in proportionally less, so the effective sample
 // count, and with it the noise level, stays the same.
 static const float FullSpatialWeight = 8.0;
+// History length from which the gather narrows to 3x3: the temporal blend
+// is at its floor by then and supplies most of the samples, and the outer
+// ring is most of this kernel's cost. Fresh or rejected history keeps 5x5.
+static const uint NarrowKernelHistory = 10u;
 
 groupshared uint2 tileRaw[TileSize * TileSize];
 groupshared float tileDepth[TileSize * TileSize];
@@ -158,6 +162,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint group
     // The lights to filter: those traced at the most similar nearby texel
     // (the pixel itself unless it is a silhouette its quad did not share).
     const float depthTolerance = 0.03 * centerDepth + 0.01;
+    const bool narrow = historyLength >= NarrowKernelHistory;
     float weights[(2 * Radius + 1) * (2 * Radius + 1)];
     uint2 anchor = uint2(0u, 0u);
     float anchorWeight = 0.0;
@@ -174,7 +179,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint group
             normalWeight *= normalWeight;
             const float spatialWeight = exp(-float(dx * dx + dy * dy) / (2.0 * 1.5 * 1.5));
             const uint2 raw = tileRaw[t];
-            const float weight = (raw.x | raw.y) != 0u ? depthWeight * normalWeight * spatialWeight : 0.0;
+            const bool outerRing = abs(dx) == Radius || abs(dy) == Radius;
+            const float weight = (raw.x | raw.y) != 0u && !(narrow && outerRing)
+                                     ? depthWeight * normalWeight * spatialWeight
+                                     : 0.0;
             weights[(dy + Radius) * (2 * Radius + 1) + dx + Radius] = weight;
             if (weight > anchorWeight)
             {

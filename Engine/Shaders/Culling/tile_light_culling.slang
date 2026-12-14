@@ -16,12 +16,54 @@ import Common.SceneData;
 groupshared uint tileMinDepth;
 groupshared uint tileMaxDepth;
 groupshared uint tileCount;
+// 2.5D culling: one bit per depth slice between the tile's near and far
+// depth that holds at least one of its pixels. A tile across a depth
+// discontinuity (a lamp post in front of a far facade) spans a long empty
+// gap, and the lights of that gap reach none of its pixels.
+groupshared uint tileDepthMask;
 groupshared uint tileList[MaxTileLights];
 
 float3 viewPositionAt(float2 uv, float depth)
 {
     const float4 position = mul(float4(uv * 2.0 - 1.0, depth, 1.0), frame.inverseProjection);
     return position.xyz / position.w;
+}
+
+static const uint DepthSlices = 32u;
+
+uint depthSlice(float distance, float nearDistance, float slicesPerMetre)
+{
+    return uint(clamp((distance - nearDistance) * slicesPerMetre, 0.0, float(DepthSlices - 1u)));
+}
+
+// Distance past which the light's irradiance stays under LocalLightCutoff
+// with the attenuation every shading path uses,
+//   intensity * (1 - d/R)^2 / max(d^2, LocalLightSourceRadiusSquared),
+// so shading would skip it anyway (n.l, shadow, profile and cone only lower it).
+float effectiveLightRadius(float range, float intensity)
+{
+    if (intensity <= 0.0)
+        return 0.0;
+    const float rootIntensity = sqrt(intensity);
+    const float rootCutoff = sqrt(LocalLightCutoff);
+    const float outside = rootIntensity / (rootIntensity / range + rootCutoff);
+    const float sourceRadius = sqrt(LocalLightSourceRadiusSquared);
+    if (outside >= sourceRadius)
+        return min(outside, range);
+    return max(range * (1.0 - sourceRadius * rootCutoff / rootIntensity), 0.0);
+}
+
+// Sphere-cone test (W. Wronski): true when the tile's bounding sphere lies
+// wholly outside the spot's cone. `axis` is the beam direction in view space.
+bool outsideSpotCone(float3 apex, float3 axis, float outerCos, float range, float3 centre, float radius)
+{
+    axis = normalize(axis);
+    const float3 toCentre = centre - apex;
+    const float lengthSquared = dot(toCentre, toCentre);
+    const float alongAxis = dot(toCentre, axis);
+    const float sine = sqrt(saturate(1.0 - outerCos * outerCos));
+    const float closest = outerCos * sqrt(max(lengthSquared - alongAxis * alongAxis, 0.0)) - alongAxis * sine;
+    return closest > radius || alongAxis > radius + range || alongAxis < -radius;
 }
 
 [numthreads(TileLightPixelSize, TileLightPixelSize, 1)]
@@ -33,16 +75,18 @@ void main(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, uint gr
         tileMinDepth = 0x7f7fffffu;
         tileMaxDepth = 0u;
         tileCount = 0u;
+        tileDepthMask = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
     uint width, height;
     depthTexture.GetDimensions(width, height);
     const int2 pixel = int2(groupId.xy * TileLightPixelSize + threadId.xy);
+    float depth = 1.0;
     if (pixel.x < int(width) && pixel.y < int(height))
     {
         // Positive floats order like their bit patterns.
-        const float depth = depthTexture.Load(int3(pixel, 0)).x;
+        depth = depthTexture.Load(int3(pixel, 0)).x;
         if (depth < 0.999999)
         {
             InterlockedMin(tileMinDepth, asuint(depth));
@@ -75,14 +119,37 @@ void main(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, uint gr
         boxMin = min(boxMin, position);
         boxMax = max(boxMax, position);
     }
+    // Depth is planar, so every near corner has the same view z.
+    const float nearDistance = -boxMax.z;
+    const float slicesPerMetre = float(DepthSlices) / max(-boxMin.z - nearDistance, 1e-4);
+    if (depth < 0.999999)
+    {
+        const float distance = -viewPositionAt((float2(pixel) + 0.5) / float2(width, height), depth).z;
+        InterlockedOr(tileDepthMask, 1u << depthSlice(distance, nearDistance, slicesPerMetre));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint depthMask = tileDepthMask;
+    // Bounding sphere of the box, for the spot cone test.
+    const float3 tileCentre = 0.5 * (boxMin + boxMax);
+    const float tileRadius = 0.5 * length(boxMax - boxMin);
 
     for (uint lightIndex = groupIndex; lightIndex < frame.localLightCount;
          lightIndex += TileLightPixelSize * TileLightPixelSize)
     {
-        const float4 positionRange = localLights[lightIndex].positionRange;
-        const float3 center = mul(float4(positionRange.xyz, 1.0), frame.view).xyz;
+        const LocalLightData light = localLights[lightIndex];
+        const float3 center = mul(float4(light.positionRange.xyz, 1.0), frame.view).xyz;
+        const float reach = effectiveLightRadius(light.positionRange.w, light.colorIntensity.w);
         const float3 offset = clamp(center, boxMin, boxMax) - center;
-        if (dot(offset, offset) >= positionRange.w * positionRange.w)
+        if (dot(offset, offset) >= reach * reach)
+            continue;
+        const uint first = depthSlice(-center.z - reach, nearDistance, slicesPerMetre);
+        const uint last = depthSlice(-center.z + reach, nearDistance, slicesPerMetre);
+        const uint lightMask = (0xffffffffu >> (31u - last)) & (0xffffffffu << first);
+        if ((lightMask & depthMask) == 0u)
+            continue;
+        if (light.parameters.y > 1.5 &&
+            outsideSpotCone(center, mul(float4(light.directionOuterCos.xyz, 0.0), frame.view).xyz,
+                            light.directionOuterCos.w, reach, tileCentre, tileRadius))
             continue;
         uint slot;
         InterlockedAdd(tileCount, 1u, slot);

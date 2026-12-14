@@ -1,5 +1,6 @@
 #include "Engine/Renderer/Culling/HiZPass.h"
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <vector>
@@ -64,8 +65,13 @@ void HiZPass::allocateDescriptorSets(const HiZBuffer& hiZBuffer, VkImageView dep
                                           .imageView = depthImageView,
                                           .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
 
-    VkDescriptorImageInfo destinationMipInfo{
-        .sampler = VK_NULL_HANDLE, .imageView = hiZBuffer.mipView(0), .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+    // Levels 0 and 1 (a single-level pyramid writes level 0 twice).
+    const std::array<VkDescriptorImageInfo, 2> destinationMipInfo{{
+        {.sampler = VK_NULL_HANDLE, .imageView = hiZBuffer.mipView(0), .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+        {.sampler = VK_NULL_HANDLE,
+         .imageView = hiZBuffer.mipView(std::min(1U, hiZBuffer.mipCount() - 1U)),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+    }};
 
     std::array<VkWriteDescriptorSet, 2> copyWrites{
         VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -77,9 +83,9 @@ void HiZPass::allocateDescriptorSets(const HiZBuffer& hiZBuffer, VkImageView dep
         VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                              .dstSet = m_copyDescriptorSet,
                              .dstBinding = 1,
-                             .descriptorCount = 1,
+                             .descriptorCount = 2,
                              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                             .pImageInfo = &destinationMipInfo}};
+                             .pImageInfo = destinationMipInfo.data()}};
 
     vkUpdateDescriptorSets(m_device, static_cast<std::uint32_t>(copyWrites.size()), copyWrites.data(), 0, nullptr);
 
@@ -157,9 +163,11 @@ void HiZPass::record(VkCommandBuffer commandBuffer, const HiZBuffer& hiZBuffer,
                                 &m_copyDescriptorSet, 0, nullptr);
     }
 
-    vkCmdDispatch(commandBuffer, divideRoundUp(hiZBuffer.width(), 8), divideRoundUp(hiZBuffer.height(), 8), 1);
+    // Levels 0 and 1 together, one thread per level-1 texel.
+    const VkExtent2D firstReduced = hiZBuffer.mipExtent(std::min(1U, hiZBuffer.mipCount() - 1U));
+    vkCmdDispatch(commandBuffer, divideRoundUp(firstReduced.width, 8), divideRoundUp(firstReduced.height, 8), 1);
 
-    for (std::uint32_t destinationMip = 1; destinationMip < hiZBuffer.mipCount(); ++destinationMip) {
+    for (std::uint32_t destinationMip = 2; destinationMip < hiZBuffer.mipCount(); ++destinationMip) {
         VkImageMemoryBarrier2 previousMipBarrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                                  .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                                  .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,

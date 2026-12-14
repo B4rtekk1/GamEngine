@@ -102,7 +102,7 @@ void GlassPass::create(const CreateInfo& info) {
         createDescriptors();
         createGraphicsPipelines();
         createGate();
-        planInputs();
+        planInputs(true);
     } catch (...) {
         destroy();
         throw;
@@ -267,14 +267,14 @@ void GlassPass::createDescriptors() {
     const std::uint32_t reduceSets = pyramidLastLevel_ - pyramidFusedLevels_;
     const auto snapshotSlots = static_cast<std::uint32_t>(snapshotMipViews_.size());
     const std::array sizes{
-        // Glass set (3), fused pyramid, snapshot downsample, one per reduce.
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5U + reduceSets},
+        // Glass sets (2 x 3), fused pyramid, snapshot downsample, one per reduce.
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8U + reduceSets},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, PyramidFusedSlots + snapshotSlots + reduceSets},
         // The gate (createGate).
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = 4U + reduceSets;
+    poolInfo.maxSets = 5U + reduceSets;
     poolInfo.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
     poolInfo.pPoolSizes = sizes.data();
     if (vkCreateDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_) != VK_SUCCESS)
@@ -295,7 +295,8 @@ void GlassPass::createDescriptors() {
     if (vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr, &glassSetLayout_) != VK_SUCCESS)
         throw std::runtime_error("Could not create the glass set layout");
 
-    std::vector<VkDescriptorSetLayout> layouts{glassSetLayout_, pyramidFusedSetLayout_, snapshotSetLayout_};
+    std::vector<VkDescriptorSetLayout> layouts{glassSetLayout_, pyramidFusedSetLayout_, snapshotSetLayout_,
+                                               glassSetLayout_};
     layouts.insert(layouts.end(), reduceSets, pyramidSetLayout_);
     std::vector<VkDescriptorSet> sets(layouts.size());
     VkDescriptorSetAllocateInfo allocateInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -307,11 +308,12 @@ void GlassPass::createDescriptors() {
     glassSet_ = sets[0];
     pyramidFusedSet_ = sets[1];
     snapshotSet_ = sets[2];
-    pyramidReduceSets_.assign(sets.begin() + 3, sets.end());
+    glassSharedSet_ = sets[3];
+    pyramidReduceSets_.assign(sets.begin() + 4, sets.end());
 
     // Image infos must outlive the vkUpdateDescriptorSets call below.
     std::vector<VkDescriptorImageInfo> images;
-    images.reserve(4U + PyramidFusedSlots + snapshotSlots + 2U * reduceSets);
+    images.reserve(6U + PyramidFusedSlots + snapshotSlots + 2U * reduceSets);
     std::vector<VkWriteDescriptorSet> writes;
     const auto write = [&](const VkDescriptorSet set, const std::uint32_t binding, const VkDescriptorType type,
                            const std::uint32_t first, const std::uint32_t count) {
@@ -330,6 +332,13 @@ void GlassPass::createDescriptors() {
     const std::uint32_t sceneDepth =
         add(info_.sceneDepthSampler, info_.sceneDepthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     write(glassSet_, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneDepth, 1);
+    // The shared set takes its pyramid (binding 1) in record(); until then it
+    // names the pass's own, so it is always complete.
+    write(glassSharedSet_, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          add(snapshotSampler_, snapshotView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), 1);
+    write(glassSharedSet_, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          add(pyramid_.sampler(), pyramid_.fullView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), 1);
+    write(glassSharedSet_, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneDepth, 1);
 
     write(pyramidFusedSet_, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneDepth, 1);
     // Slot i is level i + 1. Slots past the fused levels are never written
@@ -414,18 +423,19 @@ void GlassPass::createGate() {
 }
 
 // The commands recordInputs() issues, in its order: the extents fix them.
-void GlassPass::planInputs() {
+void GlassPass::planInputs(const bool buildPyramid) {
+    plannedPyramid_ = buildPyramid;
     inputGroups_.clear();
     // The depth seed: one full-screen triangle.
     inputGroups_.push_back({3, 1});
     const std::array<std::uint32_t, 2> full{groups(extent_.width, 16), groups(extent_.height, 16)};
-    if (pyramidFusedLevels_ != 0)
+    if (buildPyramid && pyramidFusedLevels_ != 0)
         inputGroups_.push_back(full);
     inputGroups_.push_back(full);
     bool snapshotPending = snapshotMips_ > SnapshotFusedLevels + 1;
     const std::array<std::uint32_t, 2> tail{groups(std::max(1U, extent_.width >> SnapshotFusedLevels), 16),
                                             groups(std::max(1U, extent_.height >> SnapshotFusedLevels), 16)};
-    for (std::uint32_t level = pyramidFusedLevels_ + 1; level <= pyramidLastLevel_; ++level) {
+    for (std::uint32_t level = pyramidFusedLevels_ + 1; buildPyramid && level <= pyramidLastLevel_; ++level) {
         const VkExtent2D extent = pyramid_.mipExtent(level);
         inputGroups_.push_back({groups(extent.width, 8), groups(extent.height, 8)});
         if (snapshotPending)
@@ -586,7 +596,9 @@ void GlassPass::destroy() noexcept {
     gateSet_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
     glassSetLayout_ = VK_NULL_HANDLE;
-    glassSet_ = pyramidFusedSet_ = snapshotSet_ = VK_NULL_HANDLE;
+    glassSet_ = glassSharedSet_ = pyramidFusedSet_ = snapshotSet_ = VK_NULL_HANDLE;
+    sharedPyramidBound_ = VK_NULL_HANDLE;
+    plannedPyramid_ = true;
     pyramidReduceSets_.clear();
     pyramidFusedPipeline_ = pyramidReducePipeline_ = snapshotPipeline_ = VK_NULL_HANDLE;
     pyramidFusedPipelineLayout_ = pyramidPipelineLayout_ = snapshotPipelineLayout_ = VK_NULL_HANDLE;
@@ -607,13 +619,14 @@ void GlassPass::destroy() noexcept {
 }
 
 
-void GlassPass::recordInputs(const VkCommandBuffer commandBuffer, const VkImage color, const VkImage sceneDepth) {
+void GlassPass::recordInputs(const VkCommandBuffer commandBuffer, const VkImage color, const VkImage sceneDepth,
+                             const bool buildPyramid) {
     const VkImageAspectFlags depthAspect =
         VK_IMAGE_ASPECT_DEPTH_BIT | (hasStencil(info_.depthFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0U);
     // The previous frame sampled the pyramid and the snapshot; both are
     // rewritten. The colour and the depth keep their layouts: compute
     // samples them in place.
-    const std::array before{
+    std::array before{
         imageBarrier(sceneDepth, depthAspect,
                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -634,13 +647,19 @@ void GlassPass::recordInputs(const VkCommandBuffer commandBuffer, const VkImage 
                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, snapshotMips_),
     };
-    submitBarriers(commandBuffer, before);
+    if (buildPyramid) {
+        submitBarriers(commandBuffer, before);
+    } else {
+        // Without the pyramid (index 1) in the list.
+        std::array<VkImageMemoryBarrier2, 3> withoutPyramid{before[0], before[2], before[3]};
+        submitBarriers(commandBuffer, withoutPyramid);
+    }
     // Entry 0 is the depth seed draw; the dispatches follow in plan order.
     std::uint32_t entry = 1;
 
     // The pyramid's fused levels, then snapshot levels 0..4. The two are
     // independent, so they share every pipeline barrier below.
-    if (pyramidFusedLevels_ != 0) {
+    if (buildPyramid && pyramidFusedLevels_ != 0) {
         const DownsampleParams depthParams{extent_.width, extent_.height, pyramidFusedLevels_, 0};
         vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pyramidFusedPipeline_);
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pyramidFusedPipelineLayout_, 0, 1,
@@ -678,7 +697,7 @@ void GlassPass::recordInputs(const VkCommandBuffer commandBuffer, const VkImage 
         dispatchInput(commandBuffer, entry, groups(width, 16), groups(height, 16));
         snapshotPending = false;
     };
-    for (std::uint32_t level = pyramidFusedLevels_ + 1; level <= pyramidLastLevel_; ++level) {
+    for (std::uint32_t level = pyramidFusedLevels_ + 1; buildPyramid && level <= pyramidLastLevel_; ++level) {
         std::array<VkImageMemoryBarrier2, 2> written{};
         std::uint32_t count = 0;
         // Level 1's source is the scene depth, ordered by `before`.
@@ -702,7 +721,7 @@ void GlassPass::recordInputs(const VkCommandBuffer commandBuffer, const VkImage 
         recordSnapshotTail();
     }
 
-    const std::array after{
+    std::array after{
         imageBarrier(pyramid_.image(), VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
@@ -718,10 +737,18 @@ void GlassPass::recordInputs(const VkCommandBuffer commandBuffer, const VkImage 
                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
     };
-    submitBarriers(commandBuffer, after);
+    if (buildPyramid) {
+        submitBarriers(commandBuffer, after);
+    } else {
+        std::array<VkImageMemoryBarrier2, 2> withoutPyramid{after[1], after[2]};
+        submitBarriers(commandBuffer, withoutPyramid);
+    }
     if (entry != inputGroups_.size())
         throw std::logic_error("GlassPass recorded fewer input dispatches than planned");
-    pyramidInitialized_ = snapshotInitialized_ = true;
+    // Sticky: a later build must still wait for draws that sampled an
+    // earlier one.
+    pyramidInitialized_ = pyramidInitialized_ || buildPyramid;
+    snapshotInitialized_ = true;
 }
 
 
@@ -759,11 +786,49 @@ void GlassPass::record(const VkCommandBuffer commandBuffer, const RecordInfo& in
         vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
         snapshotSourceView_ = info.colorView;
     }
+    // Reuse the caller's pyramid of this same depth when it matches.
+    const bool sharePyramid = info.sharedPyramidView != VK_NULL_HANDLE && info.sharedPyramidSampler != VK_NULL_HANDLE &&
+                              info.sharedPyramidExtent.width == extent_.width &&
+                              info.sharedPyramidExtent.height == extent_.height;
+    if (sharePyramid && info.sharedPyramidView != sharedPyramidBound_) {
+        // As for the snapshot source: the view only changes with its target.
+        if (sharedPyramidBound_ != VK_NULL_HANDLE && vkDeviceWaitIdle(device_) != VK_SUCCESS)
+            throw std::runtime_error("Could not idle the device to rebind the shared glass pyramid");
+        const VkDescriptorImageInfo pyramid{info.sharedPyramidSampler, info.sharedPyramidView,
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                         nullptr,
+                                         glassSharedSet_,
+                                         1,
+                                         0,
+                                         1,
+                                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                         &pyramid,
+                                         nullptr,
+                                         nullptr};
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+        sharedPyramidBound_ = info.sharedPyramidView;
+    }
+    if (sharePyramid == plannedPyramid_)
+        planInputs(!sharePyramid);
     // Without a visible pane every command below runs with zero size.
     recordGate(commandBuffer, info);
     // Snapshot and depth pyramid, recorded interleaved (one zone for both).
     beginZone(inputsZone);
-    recordInputs(commandBuffer, info.color, info.depth);
+    recordInputs(commandBuffer, info.color, info.depth, !sharePyramid);
+    if (sharePyramid) {
+        // The shared pyramid was written by compute earlier in the frame;
+        // the glass fragments read it.
+        VkMemoryBarrier2 shared{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        shared.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        shared.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        shared.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        shared.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.memoryBarrierCount = 1;
+        dependency.pMemoryBarriers = &shared;
+        vkCmdPipelineBarrier2(commandBuffer, &dependency);
+    }
     endZone();
 
     const VkImageAspectFlags glassDepthAspect =
@@ -802,7 +867,7 @@ void GlassPass::record(const VkCommandBuffer commandBuffer, const RecordInfo& in
     constexpr VkDeviceSize vertexOffset{0};
     vkCmdBindVertexBuffers(commandBuffer, 0, 1, &info.vertexBuffer, &vertexOffset);
     vkCmdBindIndexBuffer(commandBuffer, info.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-    const std::array sets{info.sceneDescriptorSet, glassSet_};
+    const std::array sets{info.sceneDescriptorSet, sharePyramid ? glassSharedSet_ : glassSet_};
     beginZone(seedZone);
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, depthSeedPipeline_.handle());
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, depthSeedPipeline_.layout(), 0,

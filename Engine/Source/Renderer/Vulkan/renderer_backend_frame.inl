@@ -4219,7 +4219,10 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                         // Same condition as the ripple branch of forward_pbr.slang
                         // (applySurfaceUniforms clamps these into the frame UBO).
                         .ripples = surfaceSettings.wetness > 0.0F && surfaceSettings.puddleCoverage > 0.0F &&
-                                   surfaceSettings.rainRipples > 0.0F && surfaceSettings.rainIntensity > 0.0F};
+                                   surfaceSettings.rainRipples > 0.0F && surfaceSettings.rainIntensity > 0.0F,
+                        // forward_pbr.slang's decal branch tests frame.decalGrid.w.
+                        .lean = decalRenderer.gridParams(currentFrame).w <= 0.5F &&
+                                pbrDebugView == PbrDebugView::FinalLighting};
                     gpuTimestampProfiler.beginZone(commandBuffer, currentFrame, visibilityResolveProfileName);
                     const bool resolved =
                         view->visibilityBuffer.record(commandBuffer, currentFrame, view->shadowPass.descriptorSet(currentFrame),
@@ -4501,6 +4504,8 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                 view->glassPass.create(view->glassPassInfo);
             if (activeShaderSlots.test(GlassProgramSlot) && view->glassPass.created()) {
                 static const ProfileNameId glassProfileName = Profiler::registerName("Glass");
+                const bool shareSsrPyramid = view->ssrActiveThisFrame && !msaa.enabled() &&
+                                             !virtualWaterPreparedThisFrame && view->ssrPass.created();
                 gpuTimestampProfiler.beginZone(commandBuffer, currentFrame, glassProfileName);
                 view->glassPass.record(
                     commandBuffer,
@@ -4517,7 +4522,12 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                      .countOffset = static_cast<VkDeviceSize>(GlassProgramSlot) * sizeof(std::uint32_t),
                      // Game View only: the Scene View glass would share the Glass.* zone names.
                      .profiler = &gpuTimestampProfiler,
-                     .profilerFrame = currentFrame});
+                     .profilerFrame = currentFrame,
+                     // SSR built the same closest-surface pyramid from the
+                     // prepass depth; only virtual water writes depth since.
+                     .sharedPyramidView = shareSsrPyramid ? view->ssrPass.pyramid().fullView() : VK_NULL_HANDLE,
+                     .sharedPyramidSampler = shareSsrPyramid ? view->ssrPass.pyramid().sampler() : VK_NULL_HANDLE,
+                     .sharedPyramidExtent = {view->ssrPass.pyramid().width(), view->ssrPass.pyramid().height()}});
                 gpuTimestampProfiler.endZone(commandBuffer, currentFrame);
             }
         }

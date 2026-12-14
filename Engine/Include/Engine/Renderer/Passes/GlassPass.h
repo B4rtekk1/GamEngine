@@ -81,6 +81,13 @@ class GlassPass final {
         /// draws as nested Glass.* zones of the caller's open zone.
         const GpuTimestampProfiler* profiler{nullptr};
         std::uint32_t profilerFrame{0};
+        /// Optional: a closest-surface (MIN) pyramid of this same scene depth,
+        /// built earlier this frame (SsrPass), with levels 1..7 written and in
+        /// SHADER_READ_ONLY_OPTIMAL. The pass then samples it instead of
+        /// building its own. Ignored when its extent differs from the pass's.
+        VkImageView sharedPyramidView{VK_NULL_HANDLE};
+        VkSampler sharedPyramidSampler{VK_NULL_HANDLE};
+        VkExtent2D sharedPyramidExtent{};
     };
 
     GlassPass() = default;
@@ -106,10 +113,10 @@ class GlassPass final {
     void createDescriptors();
     void createSnapshotPipeline();
     void createGate();
-    void planInputs();
+    void planInputs(bool buildPyramid);
     void recordGate(VkCommandBuffer commandBuffer, const RecordInfo& info) const;
     void dispatchInput(VkCommandBuffer commandBuffer, std::uint32_t& entry, std::uint32_t x, std::uint32_t y) const;
-    void recordInputs(VkCommandBuffer commandBuffer, VkImage color, VkImage sceneDepth);
+    void recordInputs(VkCommandBuffer commandBuffer, VkImage color, VkImage sceneDepth, bool buildPyramid);
 
     CreateInfo info_{};
     VkDevice device_{VK_NULL_HANDLE};
@@ -160,6 +167,11 @@ class GlassPass final {
     VkDescriptorSetLayout glassSetLayout_{VK_NULL_HANDLE};
     VkDescriptorPool descriptorPool_{VK_NULL_HANDLE};
     VkDescriptorSet glassSet_{VK_NULL_HANDLE};
+    // glassSet_ with binding 1 on the shared pyramid (RecordInfo::sharedPyramidView).
+    VkDescriptorSet glassSharedSet_{VK_NULL_HANDLE};
+    VkImageView sharedPyramidBound_{VK_NULL_HANDLE};
+    // Whether inputGroups_ holds the pyramid dispatches.
+    bool plannedPyramid_{true};
 
     // glass_inputs_gate: the depth seed draw and every input dispatch run
     // indirectly from gate_, whose arguments are zeroed on the GPU when

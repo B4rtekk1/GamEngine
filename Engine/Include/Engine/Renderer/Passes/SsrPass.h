@@ -117,6 +117,10 @@ class SsrPass final {
     VkDescriptorSetLayout reduceSetLayout_{VK_NULL_HANDLE};
     VkPipelineLayout reducePipelineLayout_{VK_NULL_HANDLE};
     VkPipeline initializePipeline_{VK_NULL_HANDLE};
+    // hiz_initialize_reduce_min: levels 0 and 1 from the scene depth.
+    VkDescriptorSetLayout initializeSetLayout_{VK_NULL_HANDLE};
+    VkPipelineLayout initializePipelineLayout_{VK_NULL_HANDLE};
+    VkDescriptorSet initializeSet_{VK_NULL_HANDLE};
     VkPipeline reducePipeline_{VK_NULL_HANDLE};
     // Level 0 copies the depth (hiz_initialize); level i reduces level i - 1.
     std::vector<VkDescriptorSet> levelSets_;
