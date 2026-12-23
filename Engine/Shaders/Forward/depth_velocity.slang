@@ -84,8 +84,32 @@ float3x3 rotation(float4 q) {
 
 // Shared by the vertex and mesh stages: `visibleIndex` addresses
 // RendererInstanceData.
-VertexOutput shadeVertex(VertexInput input, uint visibleIndex) {
-    RendererInstanceData instance = visibleInstances[visibleIndex];
+struct VertexTransforms {
+    RendererInstanceData instance;
+    float3x3 rotation;
+#if DEPTH_OUTPUT_VELOCITY
+    float3 previousScale;
+    float3 previousPosition;
+    float3x3 previousRotation;
+    float4x4 previousViewProjection;
+#endif
+};
+VertexTransforms vertexTransforms(uint visibleIndex) {
+    VertexTransforms result;
+    result.instance = visibleInstances[visibleIndex];
+    result.rotation = rotation(result.instance.rotation);
+#if DEPTH_OUTPUT_VELOCITY
+    const RendererPreviousTransformData previous = previousTransforms[visibleIndex];
+    result.previousScale = previous.previousScale.xyz;
+    result.previousPosition = previous.previousPosition.xyz;
+    result.previousRotation = rotation(previous.previousRotation);
+    result.previousViewProjection = mul(frame.previousView, frame.previousProjection);
+#endif
+    return result;
+}
+
+VertexOutput shadeVertex(VertexInput input, VertexTransforms transforms) {
+    const RendererInstanceData instance = transforms.instance;
     uint materialIndex = asuint(instance.positionMaterial.w) + input.materialIndex;
     const float3 vertexNormal = decodeVertexNormal(input.tangentFrame);
     const float4 vertexTangent = decodeVertexTangent(input.tangentFrame, vertexNormal);
@@ -101,24 +125,21 @@ VertexOutput shadeVertex(VertexInput input, uint visibleIndex) {
     displaced.tangent = vertexTangent;
 #endif
     const float3 localPosition = displaced.position;
-    float3 world = mul(localPosition * instance.scaleBase.xyz, rotation(instance.rotation)) + instance.positionMaterial.xyz;
+    float3 world = mul(localPosition * instance.scaleBase.xyz, transforms.rotation) + instance.positionMaterial.xyz;
     VertexOutput output;
     float4 currentClip = mul(mul(float4(world, 1.0), frame.view), frame.projection);
     output.position = currentClip;
     output.texCoord = input.texCoord;
     output.texCoord1 = input.texCoord1;
     output.materialIndex = materialIndex;
-    output.worldNormal = normalize(mul(displaced.normal / instance.scaleBase.xyz, rotation(instance.rotation)));
+    output.worldNormal = normalize(mul(displaced.normal / instance.scaleBase.xyz, transforms.rotation));
 #if DEPTH_DISPLACEMENT
-    output.baseWorldPosition = mul(input.position * instance.scaleBase.xyz,
-                                   rotation(instance.rotation)) + instance.positionMaterial.xyz;
-    output.worldDisplacementDirection = mul(vertexNormal * instance.scaleBase.xyz,
-                                            rotation(instance.rotation));
+    output.baseWorldPosition = mul(input.position * instance.scaleBase.xyz, transforms.rotation) + instance.positionMaterial.xyz;
+    output.worldDisplacementDirection = mul(vertexNormal * instance.scaleBase.xyz, transforms.rotation);
 #endif
 #if DEPTH_OUTPUT_VELOCITY
-    RendererPreviousTransformData previous = previousTransforms[visibleIndex];
-    float3 previousWorld = mul(localPosition * previous.previousScale.xyz, rotation(previous.previousRotation)) + previous.previousPosition.xyz;
-    output.previousClip = mul(mul(float4(previousWorld, 1.0), frame.previousView), frame.previousProjection);
+    const float3 previousWorld = mul(localPosition * transforms.previousScale, transforms.previousRotation) + transforms.previousPosition;
+    output.previousClip = mul(float4(previousWorld, 1.0), transforms.previousViewProjection);
 #endif
     return output;
 }
@@ -148,6 +169,7 @@ void meshMain(uint3 groupId : SV_GroupID, uint threadId : SV_GroupThreadID,
     MeshletRecord meshlet = (MeshletRecord)0;
     if (valid) meshlet = meshletRecords[entry.meshlet];
     SetMeshOutputCounts(meshlet.range.y, meshlet.range.w);
+    const VertexTransforms transforms = vertexTransforms(entry.visibleInstance);
     for (uint vertex = threadId; vertex < meshlet.range.y; vertex += MeshletThreads) {
         const MeshletPackedVertex packed = meshletVertexHeap[meshletVertexRefs[meshlet.range.x + vertex]];
         VertexInput input;
@@ -156,7 +178,7 @@ void meshMain(uint3 groupId : SV_GroupID, uint threadId : SV_GroupThreadID,
         input.texCoord = unpackMeshletHalf2(packed.texCoord);
         input.texCoord1 = unpackMeshletHalf2(packed.texCoord1);
         input.materialIndex = packed.materialIndex;
-        const VertexOutput output = shadeVertex(input, entry.visibleInstance);
+        const VertexOutput output = shadeVertex(input, transforms);
         vertices[vertex] = output;
         meshletClip[vertex] = output.position;
     }
@@ -185,7 +207,7 @@ VertexOutput vertexMain(VertexInput input, uint instanceIndex : SV_InstanceID,
 #else
     uint visibleIndex = visibleInstanceIndices[baseInstance + instanceIndex];
 #endif
-    return shadeVertex(input, visibleIndex);
+    return shadeVertex(input, vertexTransforms(visibleIndex));
 }
 #endif
 

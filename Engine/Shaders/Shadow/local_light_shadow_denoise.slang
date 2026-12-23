@@ -86,6 +86,60 @@ float outputOcclusion(uint4 value, uint slot)
     return float((value.z >> (slot * 8u)) & 0xffu) / 255.0;
 }
 
+// Bilateral weights of the (2 * Reach + 1)^2 quads around `local`, and the
+// raw sample of the heaviest one.
+void gatherWeights<let Reach : int>(int2 local, float centerDepth, float3 centerNormal, float depthTolerance,
+                                    inout float weights[(2 * Radius + 1) * (2 * Radius + 1)], inout uint2 anchor,
+                                    inout float anchorWeight)
+{
+    [unroll] for (int dy = -Reach; dy <= Reach; ++dy)
+    {
+        [unroll] for (int dx = -Reach; dx <= Reach; ++dx)
+        {
+            const uint t = uint((local.y + dy) * TileSize + local.x + dx);
+            const float depthWeight = saturate(1.0 - abs(tileDepth[t] - centerDepth) / depthTolerance);
+            float normalWeight = saturate(dot(tileNormal[t], centerNormal));
+            normalWeight *= normalWeight;
+            normalWeight *= normalWeight;
+            normalWeight *= normalWeight;
+            normalWeight *= normalWeight;
+            const float spatialWeight = exp(-float(dx * dx + dy * dy) / (2.0 * 1.5 * 1.5));
+            const uint2 raw = tileRaw[t];
+            const float weight = (raw.x | raw.y) != 0u ? depthWeight * normalWeight * spatialWeight : 0.0;
+            weights[(dy + Radius) * (2 * Radius + 1) + dx + Radius] = weight;
+            if (weight > anchorWeight)
+            {
+                anchorWeight = weight;
+                anchor = raw;
+            }
+        }
+    }
+}
+
+void gatherOcclusion<let Reach : int>(int2 local, uint4 keys, float weights[(2 * Radius + 1) * (2 * Radius + 1)],
+                                      inout float4 weightSum, inout float4 occlusionSum)
+{
+    [unroll] for (int dy = -Reach; dy <= Reach; ++dy)
+    {
+        [unroll] for (int dx = -Reach; dx <= Reach; ++dx)
+        {
+            const float weight = weights[(dy + Radius) * (2 * Radius + 1) + dx + Radius];
+            if (weight <= 1e-3) continue;
+            const uint2 raw = tileRaw[uint((local.y + dy) * TileSize + local.x + dx)];
+            const uint2 masked = raw & 0xa3ffa3ffu;
+            // Bit 14 (occluded) of each lane moved to the lane's bit 15.
+            const uint2 occluded = raw << 1u;
+            [unroll] for (uint s = 0u; s < 4u; ++s)
+            {
+                const uint low = zeroLanes(masked.x ^ keys[s]);
+                const uint high = zeroLanes(masked.y ^ keys[s]);
+                weightSum[s] += (low | high) != 0u ? weight : 0.0;
+                occlusionSum[s] += ((low & occluded.x) | (high & occluded.y)) != 0u ? weight : 0.0;
+            }
+        }
+    }
+}
+
 [numthreads(GroupSize, GroupSize, 1)]
 [shader("compute")]
 void main(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint groupIndex : SV_GroupIndex)
@@ -166,31 +220,12 @@ void main(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint group
     float weights[(2 * Radius + 1) * (2 * Radius + 1)];
     uint2 anchor = uint2(0u, 0u);
     float anchorWeight = 0.0;
-    [unroll] for (int dy = -Radius; dy <= Radius; ++dy)
-    {
-        [unroll] for (int dx = -Radius; dx <= Radius; ++dx)
-        {
-            const uint t = uint((local.y + dy) * TileSize + local.x + dx);
-            const float depthWeight = saturate(1.0 - abs(tileDepth[t] - centerDepth) / depthTolerance);
-            float normalWeight = saturate(dot(tileNormal[t], centerNormal));
-            normalWeight *= normalWeight;
-            normalWeight *= normalWeight;
-            normalWeight *= normalWeight;
-            normalWeight *= normalWeight;
-            const float spatialWeight = exp(-float(dx * dx + dy * dy) / (2.0 * 1.5 * 1.5));
-            const uint2 raw = tileRaw[t];
-            const bool outerRing = abs(dx) == Radius || abs(dy) == Radius;
-            const float weight = (raw.x | raw.y) != 0u && !(narrow && outerRing)
-                                     ? depthWeight * normalWeight * spatialWeight
-                                     : 0.0;
-            weights[(dy + Radius) * (2 * Radius + 1) + dx + Radius] = weight;
-            if (weight > anchorWeight)
-            {
-                anchorWeight = weight;
-                anchor = raw;
-            }
-        }
-    }
+    // A branch, not zero weights: most quads have converged, and the outer
+    // ring is 16 of the 25 taps.
+    if (narrow)
+        gatherWeights<1>(local, centerDepth, centerNormal, depthTolerance, weights, anchor, anchorWeight);
+    else
+        gatherWeights<Radius>(local, centerDepth, centerNormal, depthTolerance, weights, anchor, anchorWeight);
     // Which pixel of a quad traces rotates, and lights ranked near the cut-off
     // differ between them; replacing the set each frame would restart those
     // lights from a single sample. Keep last frame's lights and add the
@@ -233,25 +268,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint group
     const uint4 keys = (lightIds | 0x8000u) * 0x00010001u;
     float4 occlusionSum = 0.0;
     float4 weightSum = 0.0;
-    [unroll] for (int dy = -Radius; dy <= Radius; ++dy)
-    {
-        [unroll] for (int dx = -Radius; dx <= Radius; ++dx)
-        {
-            const float weight = weights[(dy + Radius) * (2 * Radius + 1) + dx + Radius];
-            if (weight <= 1e-3) continue;
-            const uint2 raw = tileRaw[uint((local.y + dy) * TileSize + local.x + dx)];
-            const uint2 masked = raw & 0xa3ffa3ffu;
-            // Bit 14 (occluded) of each lane moved to the lane's bit 15.
-            const uint2 occluded = raw << 1u;
-            [unroll] for (uint s = 0u; s < 4u; ++s)
-            {
-                const uint low = zeroLanes(masked.x ^ keys[s]);
-                const uint high = zeroLanes(masked.y ^ keys[s]);
-                weightSum[s] += (low | high) != 0u ? weight : 0.0;
-                occlusionSum[s] += ((low & occluded.x) | (high & occluded.y)) != 0u ? weight : 0.0;
-            }
-        }
-    }
+    if (narrow)
+        gatherOcclusion<1>(local, keys, weights, weightSum, occlusionSum);
+    else
+        gatherOcclusion<Radius>(local, keys, weights, weightSum, occlusionSum);
 
     const float temporalWeight = max(1.0 / float(historyLength + 1u), MinTemporalWeight);
     float4 occlusion = occlusionSum / max(weightSum, 1e-4);

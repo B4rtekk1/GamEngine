@@ -4,6 +4,7 @@
 #include "Engine/Scripting/ScriptEvents.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -46,6 +47,23 @@ float yawOf(const glm::vec3& direction) {
 // Shared helpers
 // ---------------------------------------------------------------------------------------------
 
+namespace {
+/** A squad mate fell: the others' morale takes a hit (more when they saw it close by). */
+void squadLoss(AIWorld& w, const Agent& victim, const float severity) {
+    const auto* cfg = w.registry.tryGet<AIAgentComponent>(victim.entity);
+    if (cfg == nullptr || cfg->squad == 0)
+        return;
+    if (const SquadInfo* squad = w.squads.find(cfg->squad))
+        for (const std::uint64_t memberId : squad->members) {
+            Agent* member = w.findAgent(memberId);
+            if (member == nullptr || member == &victim || member->dead)
+                continue;
+            const float near = glm::distance(member->pos, victim.pos) < 30.0F ? 1.0F : 0.5F;
+            member->morale = std::max(0.0F, member->morale - severity * near);
+        }
+}
+} // namespace
+
 Relation AIWorld::relationOf(const std::uint8_t a, const std::uint8_t b) const {
     if (a == b)
         return Relation::Friendly;
@@ -67,10 +85,29 @@ Agent* AIWorld::findAgent(const ObjectId id) {
 }
 
 const TargetInfo* AIWorld::findTarget(const ObjectId id) const {
-    for (const TargetInfo& t : targets)
-        if (t.id == id)
-            return &t;
-    return nullptr;
+    const auto it = targetIndex.find(id);
+    return it == targetIndex.end() ? nullptr : &targets[it->second];
+}
+
+void AIWorld::nearbyTargets(const glm::vec3& center, const float radius, std::vector<const TargetInfo*>& out) const {
+    const int x0 = static_cast<int>(std::floor((center.x - radius) / TargetCell));
+    const int x1 = static_cast<int>(std::floor((center.x + radius) / TargetCell));
+    const int z0 = static_cast<int>(std::floor((center.z - radius) / TargetCell));
+    const int z1 = static_cast<int>(std::floor((center.z + radius) / TargetCell));
+    const float r2 = radius * radius;
+    for (int z = z0; z <= z1; ++z)
+        for (int x = x0; x <= x1; ++x) {
+            const auto it = targetGrid.find((static_cast<std::int64_t>(x) << 32) ^ static_cast<std::uint32_t>(z));
+            if (it == targetGrid.end())
+                continue;
+            for (const std::uint32_t index : it->second) {
+                const TargetInfo& t = targets[index];
+                const float dx = t.position.x - center.x;
+                const float dz = t.position.z - center.z;
+                if (dx * dx + dz * dz <= r2)
+                    out.push_back(&t);
+            }
+        }
 }
 
 void AIWorld::emitStimulus(const Stimulus& stimulus) {
@@ -79,20 +116,23 @@ void AIWorld::emitStimulus(const Stimulus& stimulus) {
     stimuli.push_back(copy);
 }
 
-bool AIWorld::rayBlocked(const glm::vec3& from, const glm::vec3& to, const ObjectId ignore, const ObjectId allowed) {
-    if (raysLeft <= 0)
-        return false; // out of budget: assume clear, the next update will retry
-    --raysLeft;
+RayResult AIWorld::rayTest(const glm::vec3& from, const glm::vec3& to, const ObjectId ignore, const ObjectId allowed) {
     const glm::vec3 delta = to - from;
     const float length = glm::length(delta);
     if (length < 1e-3F)
-        return false;
+        return RayResult::Clear;
+    if (raysLeft <= 0)
+        return RayResult::Unknown;
+    --raysLeft;
     const auto hit = scene.physics().raycast(toVec3(from), toVec3(delta / length), length, ignore);
-    if (!hit)
-        return false;
-    if (hit->distance >= length - 0.25F)
-        return false;
-    return hit->actor.id() != allowed;
+    if (!hit || hit->distance >= length - 0.25F)
+        return RayResult::Clear;
+    return hit->actor.id() != allowed ? RayResult::Blocked : RayResult::Clear;
+}
+
+bool AIWorld::rayBlocked(const glm::vec3& from, const glm::vec3& to, const ObjectId ignore, const ObjectId allowed) {
+    // Out of budget counts as clear here: callers are move-goal heuristics that re-check later anyway.
+    return rayTest(from, to, ignore, allowed) == RayResult::Blocked;
 }
 
 void AIWorld::setMode(Agent& agent, const AgentMode mode) {
@@ -117,9 +157,28 @@ void AIWorld::setMode(Agent& agent, const AgentMode mode) {
 }
 
 void AIWorld::damageAgent(Agent& victim, const float amount, const ObjectId attacker, const glm::vec3& point) {
+    damageAgent(victim, amount, attacker, point, HitZone::Unknown);
+}
+
+void AIWorld::damageAgent(Agent& victim, float amount, const ObjectId attacker, const glm::vec3& point, HitZone zone) {
     if (victim.dead || amount <= 0.0F)
         return;
-    (void)point;
+    const auto* cfgPtr = registry.tryGet<AIAgentComponent>(victim.entity);
+    if (zone == HitZone::Unknown) {
+        const bool onBody = point != glm::vec3(0.0F) && flatDistance(point, victim.pos) < 1.5F;
+        zone = onBody && cfgPtr != nullptr ? classifyHit(victim.pos, victim.yaw, cfgPtr->eyeHeight, victim.crouched, point)
+                                           : HitZone::Torso;
+    }
+    if (settings.hitZones)
+        amount *= zoneDamageMultiplier(zone);
+    // Blood where the round struck (on the ground below it): a trace others can find later.
+    if (settings.traces) {
+        const glm::vec3 drop = point != glm::vec3(0.0F) ? glm::vec3(point.x, victim.pos.y, point.z) : victim.pos;
+        if (glm::distance(drop, victim.lastBloodPos) > 0.75F) {
+            traces.add(TraceType::Blood, drop, now, victim.id, cfgPtr != nullptr ? cfgPtr->faction : 0);
+            victim.lastBloodPos = drop;
+        }
+    }
     if (victim.downed) {
         // Stray rounds still hurt a downed agent; empty means dead.
         victim.downedHealth -= amount;
@@ -133,6 +192,48 @@ void AIWorld::damageAgent(Agent& victim, const float amount, const ObjectId atta
     victim.lastDamageAt = now;
     victim.underFireUntil = now + 4.0F;
     victim.lastAttacker = attacker;
+    victim.suppression = std::min(1.0F, victim.suppression + 0.5F);
+    victim.morale = std::max(0.0F, victim.morale - 0.12F);
+    victim.bandageProgress = 0.0F;
+    if (settings.hitZones && victim.health > 0.0F) {
+        // How the wound changes the soldier ("NPC injuries and survival").
+        switch (zone) {
+        case HitZone::Legs:
+            victim.legWound = true;
+            victim.bleedRate += 0.5F;
+            break;
+        case HitZone::WeaponArm:
+            victim.weaponArmWound = true;
+            victim.bleedRate += 0.3F;
+            victim.staggerUntil = std::max(victim.staggerUntil, now + 0.25F);
+            break;
+        case HitZone::SupportArm:
+            victim.supportArmWound = true;
+            victim.bleedRate += 0.25F;
+            break;
+        case HitZone::Head: victim.staggerUntil = std::max(victim.staggerUntil, now + 1.0F); break;
+        default:
+            victim.bleedRate += 0.4F;
+            victim.staggerUntil = std::max(victim.staggerUntil, now + 0.3F + 0.4F * std::min(amount / 30.0F, 1.0F));
+            break;
+        }
+        // The shock throws the aim off a little (not a full reset: that made every hit a free miss streak).
+        victim.acquiredAt = std::max(victim.acquiredAt, now - 1.0F);
+        AIWoundEvent wound;
+        wound.agent = scene.findActor(victim.id);
+        wound.attacker = scene.findActor(attacker);
+        wound.zone = zone;
+        wound.amount = amount;
+        EventBus::global().publish(wound);
+        // Call for help: comrades hear it (and a radio carries it further).
+        Stimulus shout;
+        shout.type = StimulusType::Voice;
+        shout.position = victim.pos;
+        shout.loudness = 30.0F;
+        shout.source = victim.id;
+        shout.sourceFaction = cfgPtr != nullptr ? cfgPtr->faction : 0;
+        emitStimulus(shout);
+    }
     // Being shot is the best sighting there is: the agent knows who and roughly where.
     if (attacker != 0) {
         if (const TargetInfo* shooter = findTarget(attacker)) {
@@ -142,8 +243,11 @@ void AIWorld::damageAgent(Agent& victim, const float amount, const ObjectId atta
             record.lastKnownPosition = shooter->position;
             record.lastSeenTime = now;
             record.threat += 3.0F;
+            if (cfgPtr != nullptr)
+                reportIntel(cfgPtr->faction, shooter->position, 2.0F);
         }
     }
+    raiseAlert(victim, AlertLevel::Searching, 90.0F);
     if (victim.health <= 0.0F) {
         if (canBeDowned(victim))
             downAgent(victim, attacker);
@@ -192,6 +296,8 @@ void AIWorld::downAgent(Agent& victim, const ObjectId attacker) {
     victim.targetId = 0;
     victim.targetVisible = false;
     setMode(victim, AgentMode::Downed);
+    victim.bleedRate = 0.0F;
+    squadLoss(*this, victim, 0.15F);
     if (auto* input = registry.tryGet<CharacterControllerInput>(victim.entity)) {
         input->desiredVelocity = Vec3{};
         input->crouch = true;
@@ -249,6 +355,14 @@ void AIWorld::killAgent(Agent& victim, const ObjectId killer) {
     victim.nav.stop();
     victim.move.active = false;
     setMode(victim, AgentMode::Dead);
+    victim.bleedRate = 0.0F;
+    if (settings.traces) {
+        traces.removeOwned(victim.id, TraceType::Body);
+        traces.add(TraceType::Body, victim.pos, now, victim.id, registry.tryGet<AIAgentComponent>(victim.entity) != nullptr
+                                                                    ? registry.get<AIAgentComponent>(victim.entity).faction
+                                                                    : 0);
+    }
+    squadLoss(*this, victim, 0.25F);
     if (auto* input = registry.tryGet<CharacterControllerInput>(victim.entity)) {
         input->desiredVelocity = Vec3{};
         input->crouch = false;
@@ -297,7 +411,10 @@ void look(AgentCtx& c, const glm::vec3& point) {
 bool requestToken(AgentCtx& c) {
     Agent& a = c.agent;
     const int squadSize = a.squadSize;
-    const int maxHolders = squadSize >= 6 ? 3 : 2;
+    // Tokens keep fights fair for the player (only a few shoot at you at once, the rest flank/suppress).
+    // Against other AI there is nobody to be fair to: everyone with a shot takes it.
+    const TargetInfo* target = c.world.findTarget(a.targetId);
+    const int maxHolders = target != nullptr && target->agent ? std::max(squadSize, 1) : squadSize >= 4 ? 3 : 2;
     const bool granted = c.world.tokens.request(a.targetId, a.id, c.world.now, maxHolders, 2.5F);
     a.hasToken = granted;
     if (granted) {
@@ -333,8 +450,16 @@ void fire(AgentCtx& c, const glm::vec3& aimPoint, const bool suppress) {
     // Only shoot once the body is turned towards the target.
     const glm::vec3 toAim = aimPoint - a.pos;
     const float yawError = std::abs(wrapDegrees(yawOf(toAim) - a.yaw));
-    if (yawError > 25.0F)
+    if (yawError > 25.0F || w.now < a.staggerUntil || w.now < a.reloadUntil)
         return;
+    if (c.cfg.magazineSize > 0 && a.ammo <= 0) {
+        // Empty: reload (slower with a wounded arm). The game hears the magazine change as a trace chance.
+        const float slow = a.weaponArmWound ? 1.6F : a.supportArmWound ? 1.3F : 1.0F;
+        a.reloadUntil = w.now + c.cfg.reloadSeconds * slow;
+        a.ammo = c.cfg.magazineSize;
+        a.burstLeft = 0;
+        return;
+    }
     if (a.burstLeft <= 0) {
         if (a.burstPause > 0.0F)
             return;
@@ -342,8 +467,10 @@ void fire(AgentCtx& c, const glm::vec3& aimPoint, const bool suppress) {
     }
     if (a.fireCooldown > 0.0F)
         return;
-    a.fireCooldown = 1.0F / std::max(c.cfg.fireRate, 0.5F);
+    a.fireCooldown = 1.0F / (std::max(c.cfg.fireRate, 0.5F) * (a.weaponArmWound ? 0.7F : 1.0F));
     --a.burstLeft;
+    if (c.cfg.magazineSize > 0)
+        --a.ammo;
     if (a.burstLeft <= 0)
         a.burstPause = randomFloat(w.rng, 0.35F, 1.1F) * (1.4F - 0.8F * c.cfg.aggression);
     a.lastFiredAt = w.now;
@@ -357,10 +484,18 @@ void fire(AgentCtx& c, const glm::vec3& aimPoint, const bool suppress) {
     const float warmup = 1.2F + 2.0F * c.cfg.accuracy;
     const float aimError = std::clamp(1.0F - (w.now - a.acquiredAt) / warmup, 0.0F, 1.0F);
     const bool moving = glm::length(glm::vec2(a.vel.x, a.vel.z)) > 0.6F;
-    float coneDegrees = glm::mix(7.5F, 0.35F, std::clamp(c.cfg.accuracy, 0.0F, 1.0F));
-    coneDegrees *= (1.0F + distance / 45.0F) * (1.0F + 3.0F * aimError) * (moving ? 1.6F : 1.0F);
+    // The cone is an angle, so the spread on the target already grows with distance. Accuracy 0.5 gives
+    // ~1.2 degrees: about a metre of spread at 40 m, a fair share of hits on a man standing in the open.
+    // (The old 4-7.5 degrees times a distance factor meant ~5 m of spread at 40 m: AI fights were 2.5% hits.)
+    float coneDegrees = glm::mix(2.2F, 0.15F, std::clamp(c.cfg.accuracy, 0.0F, 1.0F));
+    coneDegrees *= (1.0F + distance / 150.0F) * (1.0F + 2.0F * aimError) * (moving ? 1.5F : 1.0F);
+    // The player gets a little more slack than other AI (the first rounds of a contact still miss).
+    if (const TargetInfo* target = w.findTarget(a.targetId); target != nullptr && !target->agent)
+        coneDegrees *= 1.35F;
+    // Wounds and incoming fire: more recoil and sway, a flinching aim.
+    coneDegrees *= (a.weaponArmWound ? 1.9F : 1.0F) * (a.supportArmWound ? 1.4F : 1.0F) * (1.0F + 0.8F * a.suppression);
     if (suppress)
-        coneDegrees = std::max(coneDegrees, 4.0F) * 2.5F;
+        coneDegrees = std::max(coneDegrees, 1.5F) * 2.5F;
     // Uniform direction inside the cone.
     const float angle = glm::radians(coneDegrees) * std::sqrt(randomFloat(w.rng, 0.0F, 1.0F));
     const float around = randomFloat(w.rng, 0.0F, 2.0F * Pi);
@@ -382,8 +517,10 @@ void fire(AgentCtx& c, const glm::vec3& aimPoint, const bool suppress) {
     shot.origin = toVec3(origin);
     shot.end = toVec3(end);
     shot.damage = c.cfg.damage;
-    if (hit)
+    if (hit) {
         shot.hit = hit->actor;
+        shot.normal = hit->normal;
+    }
     EventBus::global().publish(shot);
 
     Stimulus bang;
@@ -394,6 +531,27 @@ void fire(AgentCtx& c, const glm::vec3& aimPoint, const bool suppress) {
     bang.sourceFaction = c.cfg.faction;
     w.emitStimulus(bang);
 
+    // Rounds cracking past hostile agents suppress them (near misses within 2.5 m of the line).
+    {
+        const glm::vec3 seg = end - origin;
+        const float segLen2 = std::max(glm::dot(seg, seg), 1e-4F);
+        for (auto& [entity, other] : w.agents) {
+            Agent& o = *other;
+            if (&o == &a || o.dead || o.downed)
+                continue;
+            const glm::vec3 chest = o.pos + glm::vec3(0.0F, 1.1F, 0.0F);
+            const float t = std::clamp(glm::dot(chest - origin, seg) / segLen2, 0.0F, 1.0F);
+            const float d = glm::distance(origin + seg * t, chest);
+            if (d > 2.5F)
+                continue;
+            const auto* oc = w.registry.tryGet<AIAgentComponent>(entity);
+            if (oc == nullptr || !w.hostile(c.cfg.faction, oc->faction))
+                continue;
+            o.suppression = std::min(1.0F, o.suppression + 0.22F * (1.0F - d / 2.5F));
+            o.underFireUntil = std::max(o.underFireUntil, w.now + 1.5F);
+        }
+    }
+
     if (!hit)
         return;
     const ObjectId victimId = hit->actor.id();
@@ -402,7 +560,7 @@ void fire(AgentCtx& c, const glm::vec3& aimPoint, const bool suppress) {
     if (Agent* victim = w.findAgent(victimId)) {
         const auto* victimCfg = w.registry.tryGet<AIAgentComponent>(victim->entity);
         if (victimCfg != nullptr && w.hostile(c.cfg.faction, victimCfg->faction))
-            w.damageAgent(*victim, c.cfg.damage * falloff, a.id, toGlm(hit->point));
+            w.damageAgent(*victim, c.cfg.damage * falloff, a.id, toGlm(hit->point), HitZone::Unknown);
         return;
     }
     if (const TargetInfo* target = w.findTarget(victimId)) {
@@ -427,15 +585,28 @@ namespace {
 
 /** Creates, refreshes and retires agents so that `agents` mirrors the enabled AIAgentComponents. */
 void syncAgents(AIWorld& w) {
-    std::vector<Entity> present;
+    static thread_local std::vector<Entity> present;
+    present.clear();
+    std::size_t known = 0;
     w.registry.view<AIAgentComponent, Transform>([&](const Entity entity, AIAgentComponent& cfg, Transform&) {
-        if (cfg.enabled)
-            present.push_back(entity);
+        if (!cfg.enabled)
+            return;
+        present.push_back(entity);
+        if (w.agents.contains(entity))
+            ++known;
     });
+    // Nothing appeared or vanished: the common case costs one view.
+    if (known == present.size() && known == w.agents.size())
+        return;
+    std::unordered_set<Entity> presentSet(present.begin(), present.end());
     for (auto it = w.agents.begin(); it != w.agents.end();) {
-        const bool alive = std::find(present.begin(), present.end(), it->first) != present.end();
+        const bool alive = presentSet.contains(it->first);
         if (!alive) {
             Agent& gone = *it->second;
+            // A body carried away / despawned takes its trace along; a radio that vanished stays silent.
+            w.traces.removeOwned(gone.id, TraceType::Body);
+            if (const auto radio = w.radioUnits.find(gone.id); radio != w.radioUnits.end())
+                radio->second.gone = true;
             w.agentById.erase(gone.id);
             w.cover.release(gone.id);
             w.tokens.release(gone.id);
@@ -457,6 +628,7 @@ void syncAgents(AIWorld& w) {
         agent->entity = entity;
         agent->id = SceneAccess::objectId(*object);
         agent->health = cfg.health;
+        agent->ammo = std::max(cfg.magazineSize, 0);
         agent->pos = w.worldPosition(entity);
         agent->home = agent->pos;
         agent->homeSet = true;
@@ -477,7 +649,9 @@ void syncAgents(AIWorld& w) {
 
 void snapshotTargets(AIWorld& w) {
     w.targets.clear();
-    std::unordered_set<Entity> done;
+    w.targetIndex.clear();
+    for (auto& [cell, list] : w.targetGrid)
+        list.clear();
     const auto describe = [&](const Entity entity, const std::uint8_t faction, const float aimHeight,
                               const float headHeight, const float visibility, const float noise,
                               const float priority, const bool isAgent) {
@@ -511,12 +685,22 @@ void snapshotTargets(AIWorld& w) {
             stealth *= 1.25F;
         t.stealth = stealth;
         t.noise = noise;
-        if (const Agent* agent = w.agents.contains(entity) ? w.agents[entity].get() : nullptr) {
-            t.dead = agent->dead;
-            t.downed = agent->downed;
+        if (const auto found = w.agents.find(entity); found != w.agents.end()) {
+            const Agent& agent = *found->second;
+            t.dead = agent.dead;
+            t.downed = agent.downed;
+            t.yaw = agent.yaw;
+        } else if (const auto* transform = w.registry.tryGet<Transform>(entity)) {
+            t.yaw = transform->rotation.y();
         }
+        t.crouchedPose = t.crouched;
+        t.eyeHeight = headHeight - 0.1F;
+        w.targetIndex[t.id] = w.targets.size();
+        const int cx = static_cast<int>(std::floor(t.position.x / AIWorld::TargetCell));
+        const int cz = static_cast<int>(std::floor(t.position.z / AIWorld::TargetCell));
+        w.targetGrid[(static_cast<std::int64_t>(cx) << 32) ^ static_cast<std::uint32_t>(cz)].push_back(
+            static_cast<std::uint32_t>(w.targets.size()));
         w.targets.push_back(t);
-        done.insert(entity);
     };
     w.registry.view<AIPerceivableComponent, Transform>([&](const Entity entity, AIPerceivableComponent& p, Transform&) {
         if (p.enabled)
@@ -524,9 +708,11 @@ void snapshotTargets(AIWorld& w) {
                      w.registry.has<AIAgentComponent>(entity));
     });
     w.registry.view<AIAgentComponent, Transform>([&](const Entity entity, AIAgentComponent& cfg, Transform&) {
-        if (cfg.enabled && !done.contains(entity))
+        const auto* perceivable = w.registry.tryGet<AIPerceivableComponent>(entity);
+        if (cfg.enabled && (perceivable == nullptr || !perceivable->enabled))
             describe(entity, cfg.faction, cfg.eyeHeight * 0.75F, cfg.eyeHeight, 1.0F, 1.0F, 1.0F, true);
     });
+    std::erase_if(w.targetGrid, [](const auto& kv) { return kv.second.empty(); });
     for (const TargetInfo& t : w.targets)
         w.lastPositions[t.entity] = t.position;
     // Footsteps: anything that moves makes noise agents may hear.
@@ -600,24 +786,72 @@ void processBulletImpacts(AIWorld& w) {
         w.emitStimulus(bang);
         if (impact.target != NullObjectId) {
             if (Agent* victim = w.findAgent(impact.target))
-                w.damageAgent(*victim, w.settings.bulletDamage, bang.source, toGlm(impact.point));
+                w.damageAgent(*victim, w.settings.bulletDamage, bang.source, toGlm(impact.point), HitZone::Unknown);
+        }
+        // Near misses suppress whoever the round cracked past.
+        const glm::vec3 from = toGlm(impact.origin);
+        const glm::vec3 seg = toGlm(impact.point) - from;
+        const float segLen2 = std::max(glm::dot(seg, seg), 1e-4F);
+        for (auto& [entity, other] : w.agents) {
+            Agent& o = *other;
+            if (o.dead || o.downed || o.id == impact.target)
+                continue;
+            const glm::vec3 chest = o.pos + glm::vec3(0.0F, 1.1F, 0.0F);
+            const float t = std::clamp(glm::dot(chest - from, seg) / segLen2, 0.0F, 1.0F);
+            const float d = glm::distance(from + seg * t, chest);
+            if (d < 2.5F) {
+                o.suppression = std::min(1.0F, o.suppression + 0.25F * (1.0F - d / 2.5F));
+                o.underFireUntil = std::max(o.underFireUntil, w.now + 1.5F);
+            }
         }
     }
     w.lastImpactSignature = signature(impacts.back());
 }
 
-/** Fraction of a target that is visible from `eye`, from rays to its chest, head and legs. */
-float exposureOf(AIWorld& w, const Agent& a, const glm::vec3& eye, const TargetInfo& t) {
-    const glm::vec3 samples[3] = {t.position + glm::vec3(0, t.aimHeight, 0), t.position + glm::vec3(0, t.headHeight, 0),
-                                  t.position + glm::vec3(0, 0.45F, 0)};
-    const float weights[3] = {0.5F, 0.3F, 0.2F};
-    float visible = 0.0F;
-    for (int i = 0; i < 3; ++i) {
-        if (w.raysLeft <= 0)
-            return 1.0F; // out of budget: trust the cone test for this frame
-        if (!w.rayBlocked(eye, samples[i], a.id, t.id))
-            visible += weights[i];
+/**
+ * Fraction of a target that is visible from `eye`, from rays to its chest, head and legs. A fully exposed
+ * upper body skips the leg ray. Results are cached per target while neither side moved much, and when the
+ * ray budget is spent the last known value is used (never "assume visible": that saw through walls).
+ */
+float exposureOf(AIWorld& w, Agent& a, const glm::vec3& eye, const TargetInfo& t) {
+    Agent::ExposureCache* slot = nullptr;
+    Agent::ExposureCache* oldest = &a.exposureCache[0];
+    for (Agent::ExposureCache& entry : a.exposureCache) {
+        if (entry.target == t.id)
+            slot = &entry;
+        if (entry.time < oldest->time)
+            oldest = &entry;
     }
+    if (slot != nullptr) {
+        const float age = w.now - slot->time;
+        const float moved = glm::distance(slot->eye, eye) + glm::distance(slot->targetPos, t.position);
+        if (age < 0.12F || (age < 0.35F && moved < 0.25F))
+            return slot->exposure;
+    }
+    const glm::vec3 chest = t.position + glm::vec3(0, t.aimHeight, 0);
+    const glm::vec3 head = t.position + glm::vec3(0, t.headHeight, 0);
+    const glm::vec3 legs = t.position + glm::vec3(0, 0.45F, 0);
+    float visible = 0.0F;
+    bool unknown = false;
+    const auto sample = [&](const glm::vec3& point, const float weight) {
+        const RayResult r = w.rayTest(eye, point, a.id, t.id);
+        if (r == RayResult::Clear)
+            visible += weight;
+        else if (r == RayResult::Unknown)
+            unknown = true;
+        return r;
+    };
+    const RayResult chestResult = sample(chest, 0.5F);
+    const RayResult headResult = sample(head, 0.3F);
+    if (chestResult == RayResult::Clear && headResult == RayResult::Clear)
+        visible = 1.0F;
+    else if (!unknown)
+        sample(legs, 0.2F);
+    if (unknown)
+        return slot != nullptr && w.now - slot->time < 1.0F ? slot->exposure : 0.0F;
+    if (slot == nullptr)
+        slot = oldest;
+    *slot = Agent::ExposureCache{t.id, eye, t.position, visible, w.now};
     return visible;
 }
 
@@ -650,11 +884,17 @@ void deliverSquadMessages(AIWorld& w) {
             continue;
         }
         if (const SquadInfo* squad = w.squads.find(m.squad)) {
+            const Agent* sender = w.findAgent(m.sender);
+            const bool senderJammed = sender != nullptr && w.jammed(sender->pos);
             for (const std::uint64_t memberId : squad->members) {
                 if (memberId == m.sender)
                     continue;
                 Agent* member = w.findAgent(memberId);
                 if (member == nullptr || member->dead)
+                    continue;
+                // Jammed radio: only shouting range gets through.
+                if (sender != nullptr && (senderJammed || w.jammed(member->pos)) &&
+                    glm::distance(sender->pos, member->pos) > 35.0F)
                     continue;
                 TargetRecord& record = member->memory.touch(m.target, m.targetFaction);
                 if (record.awareness < 0.9F) {
@@ -679,37 +919,35 @@ void senseAgent(AIWorld& w, Agent& a, AIAgentComponent& cfg) {
     sight.range = cfg.sightRange;
     sight.fov = cfg.fieldOfView;
     AwarenessParams awarenessParams;
-    awarenessParams.reactionTime = cfg.reactionTime;
-    const float alertness = a.mode == AgentMode::Combat ? 1.3F : (a.mode == AgentMode::Search || a.mode == AgentMode::Investigate) ? 1.12F : 1.0F;
+    // A soldier who knows something is wrong looks harder and reacts faster.
+    static constexpr float AlertSight[4] = {1.0F, 1.12F, 1.2F, 1.3F};
+    static constexpr float AlertReaction[4] = {1.0F, 0.8F, 0.7F, 0.6F};
+    const auto level = static_cast<std::size_t>(a.alert);
+    awarenessParams.reactionTime = cfg.reactionTime * AlertReaction[level];
+    const float alertness = AlertSight[level];
     // A moving head: while looking at something the gaze is where the body faces.
     const glm::vec3 forward = a.forward();
 
-    for (const TargetInfo& t : w.targets) {
-        if (t.id == a.id || t.dead || t.downed || !w.hostile(cfg.faction, t.faction))
-            continue;
-        const float distance = glm::distance(t.position, a.pos);
-        float strength = 0.0F;
-        if (distance <= cfg.sightRange * 1.7F) {
-            SightSample sample;
-            sample.eye = eye;
-            sample.forward = forward;
-            sample.target = t.position + glm::vec3(0.0F, t.aimHeight, 0.0F);
-            sample.stealth = t.stealth;
-            sample.alertness = alertness;
-            sample.exposure = 1.0F;
-            strength = sightStrength(sight, sample);
-            if (strength > 0.0F) {
-                sample.exposure = exposureOf(w, a, eye, t);
-                strength = sightStrength(sight, sample);
-            }
-        }
-        TargetRecord* existing = a.memory.find(t.id);
-        if (existing == nullptr && strength <= 0.0F)
-            continue;
+    // Sight, in two passes. The cone/range test is cheap and runs for everybody; line-of-sight rays (the
+    // expensive part) go to the few targets that matter most this tick: the current target, whoever shot
+    // it, targets already visible, then the ones that were not tested for the longest time. The rest keep
+    // their state until their turn (a fraction of a second), so a 50-vs-50 fight costs a handful of rays
+    // per agent instead of 150.
+    struct Candidate {
+        const TargetInfo* target;
+        float distance;
+        float rank;
+    };
+    static thread_local std::vector<Candidate> candidates;
+    candidates.clear();
+    const auto updateRecord = [&](const TargetInfo& t, const float distance, const float strength) {
         TargetRecord& record = a.memory.touch(t.id, t.faction);
         const float before = record.awareness;
+        // Integrate over the time since this target was last tested (it may have waited a few ticks).
+        const float elapsed = std::clamp(w.now - record.lastSampled, dtSense, 0.6F);
+        record.lastSampled = w.now;
         record.visible = strength > 0.02F;
-        record.awareness = stepAwareness(record.awareness, strength, dtSense, awarenessParams);
+        record.awareness = stepAwareness(record.awareness, strength, elapsed, awarenessParams);
         record.distance = distance;
         if (record.visible) {
             record.lastKnownPosition = t.position;
@@ -721,29 +959,106 @@ void senseAgent(AIWorld& w, Agent& a, AIAgentComponent& cfg) {
         if (record.awareness >= 1.0F && !record.confirmed) {
             record.confirmed = true;
             shareSighting(w, a, cfg, record);
+            w.reportIntel(cfg.faction, t.position, 3.0F);
         } else if (record.confirmed && record.visible && before < 0.99F) {
             shareSighting(w, a, cfg, record);
         }
+    };
+    const auto rateThreat = [&](const TargetInfo& t, TargetRecord& record, const float distance) {
         record.threat = t.priority * (2.0F + (record.visible ? 3.0F : 0.0F) + (record.confirmed ? 1.0F : 0.0F)) /
                             (1.0F + distance * 0.04F) +
                         (t.id == a.lastAttacker && w.now - a.lastDamageAt < 6.0F ? 3.0F : 0.0F);
+    };
+    SightSample sample;
+    sample.eye = eye;
+    sample.forward = forward;
+    sample.alertness = alertness;
+    for (const TargetInfo& t : w.targets) {
+        if (t.id == a.id || t.dead || t.downed || !w.hostile(cfg.faction, t.faction))
+            continue;
+        const float distance = glm::distance(t.position, a.pos);
+        float strength = 0.0F;
+        if (distance <= cfg.sightRange * 1.7F) {
+            sample.target = t.position + glm::vec3(0.0F, t.aimHeight, 0.0F);
+            sample.stealth = t.stealth;
+            sample.exposure = 1.0F;
+            strength = sightStrength(sight, sample);
+        }
+        TargetRecord* existing = a.memory.find(t.id);
+        if (strength <= 0.0F) {
+            // Out of the cone or range: no ray needed, it is simply not seen.
+            if (existing != nullptr) {
+                updateRecord(t, distance, 0.0F);
+                rateThreat(t, *existing, distance);
+            }
+            continue;
+        }
+        float rank = std::min(w.now - (existing != nullptr ? existing->lastSampled : -1e9F), 3.0F) * 10.0F;
+        if (t.id == a.targetId)
+            rank += 100.0F;
+        if (t.id == a.lastAttacker && w.now - a.lastDamageAt < 6.0F)
+            rank += 50.0F;
+        if (existing != nullptr && existing->visible)
+            rank += 15.0F;
+        rank -= distance * 0.05F;
+        candidates.push_back({&t, distance, rank});
+    }
+    const std::size_t samples = std::min<std::size_t>(candidates.size(), w.raysLeft > 120 ? 4 : 3);
+    std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(samples), candidates.end(),
+                      [](const Candidate& x, const Candidate& y) { return x.rank > y.rank; });
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const TargetInfo& t = *candidates[i].target;
+        const float distance = candidates[i].distance;
+        if (i < samples) {
+            sample.target = t.position + glm::vec3(0.0F, t.aimHeight, 0.0F);
+            sample.stealth = t.stealth;
+            sample.exposure = exposureOf(w, a, eye, t);
+            updateRecord(t, distance, sightStrength(sight, sample));
+        } else if (TargetRecord* record = a.memory.find(t.id)) {
+            // Not its turn: keep what it knew; a target that was visible is tracked until re-tested.
+            record->distance = distance;
+            if (record->visible) {
+                record->lastKnownPosition = t.position;
+                record->lastKnownVelocity = t.velocity;
+                record->lastSeenTime = w.now;
+            }
+        } else {
+            continue;
+        }
+        if (TargetRecord* record = a.memory.find(t.id))
+            rateThreat(t, *record, distance);
     }
 
-    // Hearing.
+    // Hearing. Only the newest sound of each source counts per sense tick (a burst is one event), and in a
+    // fight the gunfire of enemies it already sees tells nothing new: no occlusion rays for those.
     const std::size_t firstUnheard = a.seenStimulus > w.stimulusBase ? static_cast<std::size_t>(a.seenStimulus - w.stimulusBase) : 0;
-    for (std::size_t stimulusIndex = firstUnheard; stimulusIndex < w.stimuli.size(); ++stimulusIndex) {
+    static thread_local std::vector<std::uint64_t> heardSources;
+    heardSources.clear();
+    bool investigateSet = false;
+    for (std::size_t stimulusIndex = w.stimuli.size(); stimulusIndex-- > firstUnheard;) {
         const Stimulus& s = w.stimuli[stimulusIndex];
         if (s.source == a.id)
             continue;
+        if (s.source != 0) {
+            if (std::find(heardSources.begin(), heardSources.end(), s.source) != heardSources.end())
+                continue;
+            heardSources.push_back(s.source);
+            if (const TargetRecord* known = a.memory.find(s.source); known != nullptr && known->visible)
+                continue;
+        }
         const bool loud = s.type == StimulusType::Gunshot || s.type == StimulusType::Explosion ||
-                          s.type == StimulusType::Alert || s.type == StimulusType::Damage;
+                          s.type == StimulusType::Alert || s.type == StimulusType::Damage ||
+                          s.type == StimulusType::Voice;
         if (!loud && s.sourceFaction != 0 && !w.hostile(cfg.faction, s.sourceFaction))
             continue; // friendly footsteps are not interesting
         const float roughDistance = glm::distance(s.position, eye);
         if (roughDistance > s.loudness * cfg.hearing)
             continue;
-        const float occlusion =
-            roughDistance > 10.0F && w.rayBlocked(eye, s.position + glm::vec3(0, 1.0F, 0), a.id, 0) ? 1.0F : 0.0F;
+        float occlusion = 0.0F;
+        if (roughDistance > 10.0F) {
+            const RayResult r = w.rayTest(eye, s.position + glm::vec3(0, 1.0F, 0), a.id, s.source);
+            occlusion = r == RayResult::Blocked ? 1.0F : r == RayResult::Unknown ? 0.5F : 0.0F;
+        }
         const float heard = hearingStrength(s, eye, cfg.hearing, occlusion);
         if (heard < 0.04F)
             continue;
@@ -765,13 +1080,20 @@ void senseAgent(AIWorld& w, Agent& a, AIAgentComponent& cfg) {
                 record.lastSeenTime = w.now;
                 shareSighting(w, a, cfg, record);
             }
+            if (s.type == StimulusType::Gunshot || s.type == StimulusType::Explosion)
+                w.reportIntel(cfg.faction, where, 1.2F * heard);
         }
-        if (a.mode != AgentMode::Combat) {
+        if (loud && a.mode != AgentMode::Combat)
+            w.raiseAlert(a, AlertLevel::Searching, 45.0F);
+        if (a.mode != AgentMode::Combat && !(a.investigatingTrace && !loud) &&
+            (!investigateSet || (loud && !a.investigateUrgent))) {
+            investigateSet = true;
             a.investigatePos = where;
             a.hasInvestigate = true;
             a.investigateSince = w.now;
             a.investigateUrgent = loud;
             a.investigateWait = 0.0F;
+            a.investigatingTrace = false;
         }
     }
     a.seenStimulus = w.stimulusBase + w.stimuli.size();
@@ -871,7 +1193,12 @@ void locomote(AIWorld& w, Agent& a, AIAgentComponent& cfg, const float dt, const
     if (!wantMove)
         a.move.active = false;
     glm::vec2 desired(0.0F);
-    const float maxSpeed = std::max(a.move.speed, 0.5F);
+    // A leg wound: no standing, no running - it crawls. A stagger freezes it for a moment.
+    if (a.legWound) {
+        a.move.speed = std::min(a.move.speed, std::max(cfg.crouchSpeed * 0.45F, 0.4F));
+        a.move.crouch = true;
+    }
+    const float maxSpeed = w.now < a.staggerUntil ? 0.0F : std::max(a.move.speed, 0.5F);
 
     // Off-mesh traversal drives the body along an arc and owns the position.
     if (mesh != nullptr && a.nav.state() == NavAgent::State::Traversing) {
@@ -937,8 +1264,13 @@ void locomote(AIWorld& w, Agent& a, AIAgentComponent& cfg, const float dt, const
     // Local avoidance against everybody close by (agents and the player alike).
     const glm::vec2 velXZ{a.vel.x, a.vel.z};
     if (glm::dot(desired, desired) > 1e-4F) {
-        std::vector<AvoidanceNeighbor> neighbors;
-        for (const TargetInfo& t : w.targets) {
+        static thread_local std::vector<AvoidanceNeighbor> neighbors;
+        static thread_local std::vector<const TargetInfo*> near;
+        neighbors.clear();
+        near.clear();
+        w.nearbyTargets(a.pos, 6.0F, near);
+        for (const TargetInfo* tp : near) {
+            const TargetInfo& t = *tp;
             if (t.id == a.id || t.dead)
                 continue;
             const glm::vec3 d = t.position - a.pos;
@@ -1159,6 +1491,7 @@ void updateRescue(AIWorld& w) {
 
 void AIWorld::updateAgents() {
     raysLeft = settings.raysPerFrame;
+    queriesLeft = settings.tacticalQueriesPerFrame;
     syncAgents(*this);
     snapshotTargets(*this);
     trimStimuli(*this);
@@ -1171,6 +1504,8 @@ void AIWorld::updateAgents() {
             ++searching;
     const int budget = std::max(40, settings.pathIterationsPerFrame / std::max(searching, 1));
 
+    using Clock = std::chrono::steady_clock;
+    Clock::duration senseTime{}, treeTime{}, moveTime{};
     for (auto& [entity, agentPtr] : agents) {
         Agent& a = *agentPtr;
         if (a.dead)
@@ -1186,15 +1521,39 @@ void AIWorld::updateAgents() {
             killAgent(a, 0); // bled out
             continue;
         }
+        const auto t0 = Clock::now();
         if (now >= a.nextSense && !a.downed) {
             senseAgent(*this, a, cfg);
-            a.nextSense = now + 0.09F + randomFloat(rng, 0.0F, 0.04F);
+            // Calm agents with nothing hostile anywhere near sense at a lower rate (most of an open world).
+            bool quiet = a.alert == AlertLevel::Calm;
+            if (quiet)
+                for (const TargetInfo& t : targets)
+                    if (!t.dead && hostile(cfg.faction, t.faction) &&
+                        glm::distance(t.position, a.pos) < cfg.sightRange * 1.8F + 10.0F) {
+                        quiet = false;
+                        break;
+                    }
+            a.nextSense = now + (quiet ? 0.3F : 0.09F) + randomFloat(rng, 0.0F, 0.04F);
         }
+        agentUpkeep(a, cfg);
+        if (a.dead)
+            continue;
+        updateAlert(a, cfg);
+        const auto t1 = Clock::now();
         a.hasLook = false;
         AgentCtx ctx{*this, a, cfg, dt};
         a.tree.tick(ctx, dt);
+        const auto t2 = Clock::now();
         locomote(*this, a, cfg, dt, budget);
+        senseTime += t1 - t0;
+        treeTime += t2 - t1;
+        moveTime += Clock::now() - t2;
     }
+    updateIntel();
+    stats.senseMs = std::chrono::duration<double, std::milli>(senseTime).count();
+    stats.behaviorMs = std::chrono::duration<double, std::milli>(treeTime).count();
+    stats.moveMs = std::chrono::duration<double, std::milli>(moveTime).count();
+    stats.raysCast = settings.raysPerFrame - raysLeft;
     if (now >= nextPrune) {
         nextPrune = now + 5.0F;
         std::erase_if(lastPositions, [&](const auto& kv) { return !registry.valid(kv.first); });

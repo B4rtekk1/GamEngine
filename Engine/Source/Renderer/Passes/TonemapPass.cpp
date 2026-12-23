@@ -185,7 +185,12 @@ void TonemapPass::create(const VkPhysicalDevice physicalDevice, const VkDevice d
         options.depthTestEnable = VK_FALSE;
         options.depthWriteEnable = VK_FALSE;
         options.descriptorSetLayouts = {descriptorSetLayout_};
-        pipeline_.create(device_, options);
+        // All of them up front: raising a sight must not compile a pipeline.
+        fullPipeline_.create(device_, options);
+        for (std::uint32_t index = 0; index < leanPipelines_.size(); ++index) {
+            options.fragmentSpecialization = {index << 1U};
+            leanPipelines_[index].create(device_, options);
+        }
 
         targetViews_ = swapchainViews;
         fallbackSampler_ = hdrSampler;
@@ -322,7 +327,9 @@ void TonemapPass::destroy() noexcept {
     targetViews_.clear();
     descriptorSets_.fill(VK_NULL_HANDLE);
     descriptorPool_ = VK_NULL_HANDLE;
-    pipeline_.destroy();
+    fullPipeline_.destroy();
+    for (GraphicsPipeline& pipeline : leanPipelines_)
+        pipeline.destroy();
     if (device_ != VK_NULL_HANDLE && descriptorSetLayout_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(device_, descriptorSetLayout_, nullptr);
     }
@@ -392,9 +399,6 @@ void TonemapPass::draw(const VkCommandBuffer commandBuffer, const VkImageView ta
     rendering.pColorAttachments = &color;
     vkCmdBeginRendering(commandBuffer, &rendering);
 
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_.handle());
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_.layout(), 0, 1,
-                            &descriptorSets_.at(sourceIndex), 0, nullptr);
     const bool temporalSource = sourceIndex != 0;
     const TonemapSettings pushConstants{
         .exposure = settings.exposureCompensation,
@@ -473,7 +477,15 @@ void TonemapPass::draw(const VkCommandBuffer commandBuffer, const VkImageView ta
             sensor.scopeCentreY = 0.0F;
         }
     }
-    vkCmdPushConstants(commandBuffer, pipeline_.layout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sensor), &sensor);
+    const bool optics = sensor.scopeMagnification > 0.0F || sensor.scopeReticle > 1.5F || sensor.sensorMode > 0.5F;
+    const std::uint32_t features = (sensor.motionBlur > 0.0F ? MotionBlur : 0U) |
+                                   (sensor.depthOfField > 0.5F ? DepthOfField : 0U) |
+                                   (sensor.sharpness > 0.0F ? Sharpen : 0U);
+    const GraphicsPipeline& pipeline = optics ? fullPipeline_ : leanPipelines_[features >> 1U];
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout(), 0, 1,
+                            &descriptorSets_.at(sourceIndex), 0, nullptr);
+    vkCmdPushConstants(commandBuffer, pipeline.layout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sensor), &sensor);
     const VkViewport viewport{0.0F, 0.0F, static_cast<float>(extent.width), static_cast<float>(extent.height),
                               0.0F, 1.0F};
     const VkRect2D scissor{{0, 0}, extent};

@@ -11,6 +11,7 @@
 #include "Engine/Physics/PhysicsSystem.h"
 #include "Engine/Renderer/Renderer.h"
 #include "Engine/AI/AI.h"
+#include "Engine/Effects/CombatEffects.h"
 #include "Engine/Scripting/ScriptSystem.h"
 
 #include <SDL3/SDL.h>
@@ -415,6 +416,17 @@ void Application::updateFrame(const float deltaTime) {
         // After scripts (they report noises and damage), before destruction and physics.
         GE_PROFILE_SCOPE("AI");
         AI::update(scene_, deltaTime);
+    }
+    {
+        // Tracers, bullet holes and blood for this frame's shots (AI events, player impacts, AI blood traces).
+        GE_PROFILE_SCOPE("CombatEffects");
+        Effects::update(scene_, deltaTime);
+    }
+    {
+        // H: on-screen AI info (health, action, state) and how to fight them.
+        if (Input::keyPressed(KeyCode::H) && AI::stats(scene_).agents > 0)
+            AI::settings(scene_).overlay = !AI::settings(scene_).overlay;
+        AI::updateOverlay(scene_);
     }
     {
         // After gameplay (this frame's impacts), before the physics step

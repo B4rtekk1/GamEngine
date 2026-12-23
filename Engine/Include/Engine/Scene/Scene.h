@@ -42,6 +42,9 @@ struct SceneAccess;
 namespace AI {
 struct SceneAccess;
 }
+namespace Effects {
+struct SceneAccess;
+}
 namespace TerrainStreaming {
 struct SceneAccess;
 }
@@ -753,6 +756,7 @@ class Scene {
     friend class PhysicsSystem;
     friend struct Destruction::SceneAccess;
     friend struct AI::SceneAccess;
+    friend struct Effects::SceneAccess;
     friend struct TerrainStreaming::SceneAccess;
 
     void rebuildObjectHandles();

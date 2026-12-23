@@ -28,7 +28,7 @@ gameengine_enable_warnings(MeshCarveTests)
 add_executable(NavMeshTests NavMeshTests.cpp AITests.cpp
     ${PROJECT_SOURCE_DIR}/Engine/Source/AI/NavMesh.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/AI/NavMeshBuilder.cpp
     ${PROJECT_SOURCE_DIR}/Engine/Source/AI/Navigation.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/AI/Perception.cpp
-    ${PROJECT_SOURCE_DIR}/Engine/Source/AI/Tactics.cpp)
+    ${PROJECT_SOURCE_DIR}/Engine/Source/AI/Tactics.cpp ${PROJECT_SOURCE_DIR}/Engine/Source/AI/Intel.cpp)
 target_link_libraries(NavMeshTests PRIVATE GTest::gtest_main)
 target_include_directories(NavMeshTests PRIVATE "${PROJECT_SOURCE_DIR}/Engine/Include" ${GLM_INCLUDE_DIR})
 gameengine_enable_warnings(NavMeshTests)
@@ -63,6 +63,7 @@ gameengine_enable_sanitizers(RenderGraphTests)
 
 add_executable(PhysicsMeshTests PhysicsMeshTests.cpp AISceneTests.cpp TerrainWorldTests.cpp MeshLodTests.cpp PhysXPhysicsTests.cpp DestructionSceneTests.cpp DestructionMaterialTests.cpp TextureCookerTests.cpp ScriptSystemTests.cpp ConsoleTests.cpp GlobalIlluminationBenchmark.cpp BistroBenchmark.cpp CameraControllerTests.cpp)
 target_link_libraries(PhysicsMeshTests PRIVATE Engine GTest::gtest_main)
+target_compile_definitions(PhysicsMeshTests PRIVATE GAMENGINE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 gameengine_enable_warnings(PhysicsMeshTests)
 gameengine_enable_sanitizers(PhysicsMeshTests)
 gameengine_copy_runtime_dependencies(PhysicsMeshTests)

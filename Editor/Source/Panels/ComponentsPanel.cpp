@@ -892,6 +892,15 @@ bool ComponentsPanel::draw(Engine::ScenePreset& scene, Engine::Assets::Content& 
             changed |= ImGui::DragFloat("Downed Health##ai", &value.downedHealth, 1.0F, 1.0F, 1000.0F, "%.0f");
             changed |= ImGui::DragFloat("Revive Time##ai", &value.reviveSeconds, 0.1F, 0.5F, 30.0F, "%.1f s");
             changed |= ImGui::SliderFloat("Revived Health##ai", &value.revivedHealthFraction, 0.05F, 1.0F);
+            ImGui::Separator();
+            ImGui::TextDisabled("Radio & Survival");
+            changed |= ImGui::Checkbox("Radio##ai", &value.radio);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Makes radio check-ins (a missed reply sends others to look) and calls region alarms.\nLeaders and sentries always carry a radio.");
+            changed |= ImGui::DragFloat("Check-in Interval##ai", &value.radioCheckInterval, 1.0F, 5.0F, 600.0F, "%.0f s");
+            changed |= ImGui::DragInt("Magazine##ai", &value.magazineSize, 0.2F, 0, 200);
+            changed |= ImGui::DragFloat("Reload Time##ai", &value.reloadSeconds, 0.05F, 0.2F, 10.0F, "%.2f s");
+            changed |= ImGui::DragFloat("Bandage Time##ai", &value.bandageSeconds, 0.1F, 0.5F, 60.0F, "%.1f s");
             value.walkSpeed = std::max(0.1F, value.walkSpeed);
             value.runSpeed = std::max(value.walkSpeed, value.runSpeed);
             value.burstSize = std::max(1, value.burstSize);

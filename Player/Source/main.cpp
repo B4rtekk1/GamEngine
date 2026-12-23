@@ -168,9 +168,11 @@ int main(int argc, char** argv) {
         // the frame renders; --no-pipelined-physics applies each step before
         // rendering instead, one fixed step sooner.
         bool pipelinedPhysics = true;
-        // --sequential-compute keeps every compute pass on the graphics queue,
-        // so each one gets its own isolated GPU timestamp when profiling.
-        bool asyncCompute = true;
+        // Every compute pass runs on the graphics queue by default (measured
+        // faster, and each pass gets an isolated GPU timestamp);
+        // --async-compute moves the Hi-Z pyramid and uploads to their own
+        // queues for A/B runs. --sequential-compute is kept for old scripts.
+        bool asyncCompute = false;
         // --no-mesh-shaders draws GPU-culled meshlets as indexed draws, for
         // A/B measurements against the mesh-shader path.
         bool meshShaders = true;
@@ -198,6 +200,10 @@ int main(int argc, char** argv) {
             }
             if (argument == "--sequential-compute") {
                 asyncCompute = false;
+                continue;
+            }
+            if (argument == "--async-compute") {
+                asyncCompute = true;
                 continue;
             }
             if (argument == "--local-shadows") {

@@ -39,6 +39,39 @@ float wetPuddleNoise(float2 p)
 // resolve worse, +0.2 to +1.2 ms at 1080p on Bistro.
 static const float WetRippleReach = 0.9 + 1.0 / 9.0 - 0.06;
 
+// One landed drop of a grid: `centre` is relative to its cell, the crest
+// train sits around `front`, and its amplitude is `strength`, zero when no
+// drop falls in the cell this cycle.
+struct WetDrop
+{
+    float2 centre;
+    float front;
+    float strength;
+};
+
+WetDrop wetDropAt(float2 cell, float time, float seed, float density, float rate)
+{
+    const float cycle = time * rate + wetHash(cell + seed);
+    const float2 cycleSeed = cell + seed + floor(cycle) * 7.31;
+    const float age = frac(cycle);
+    WetDrop drop;
+    drop.centre = 0.15 + 0.7 * float2(wetHash(cycleSeed + 3.1), wetHash(cycleSeed + 7.7));
+    drop.front = age * 0.9;
+    drop.strength = wetHash(cycleSeed + 19.3) > density ? 0.0 : (1.0 - age) * (1.0 - age);
+    return drop;
+}
+
+// The drop's slope at `delta` from its landing spot, as wetRippleLayer sums it.
+float2 wetDropSlope(float2 delta, float front, float strength)
+{
+    const float radius = length(delta);
+    const float offset = radius - front;
+    const float crest = 1.0 - abs(offset + 0.06) * 9.0;
+    if (crest <= 0.0 || radius <= 1.0e-4)
+        return float2(0.0, 0.0);
+    return delta * (cos(offset * 55.0) * saturate(crest) * strength / radius);
+}
+
 float2 wetRippleLayer(float2 p, float time, float seed, float density, float rate, bool skipIdle = false)
 {
     const float2 cell = floor(p);
@@ -57,10 +90,27 @@ float2 wetRippleLayer(float2 p, float time, float seed, float density, float rat
             const float2 neighbour = cell + float2(x, y);
             const float phase = wetHash(neighbour + seed);
             const float cycle = time * rate + phase;
+            // The crests of this cycle lie between front - 0.06 -+ 1 / 9 from
+            // a landing spot inside the box above: no spot of it can reach `p`
+            // when the nearest is beyond them or the farthest inside. This
+            // needs only the phase; the spot and the chance to fall cost
+            // three more hashes and a square root.
+            if (skipIdle)
+            {
+                const float crestCentre = frac(cycle) * 0.9 - 0.06;
+                const float outer = crestCentre + 1.0 / 9.0 + 1.0e-4;
+                const float inner = crestCentre - 1.0 / 9.0 - 1.0e-4;
+                const float2 farthest = max(abs(local - landingMin), abs(local - (landingMin + 0.7)));
+                if (outer <= 0.0 || dot(outside, outside) >= outer * outer ||
+                    (inner > 0.0 && dot(farthest, farthest) <= inner * inner))
+                    continue;
+            }
             // A new random landing spot and a new chance to fall every cycle.
             const float2 cycleSeed = neighbour + seed + floor(cycle) * 7.31;
             // Branch-free unless skipIdle (see above).
             const float falls = wetHash(cycleSeed + 19.3) > density ? 0.0 : 1.0;
+            if (skipIdle && falls == 0.0)
+                continue;
             const float age = frac(cycle);
             const float2 centre = float2(x, y) + 0.15 + 0.7 * float2(wetHash(cycleSeed + 3.1), wetHash(cycleSeed + 7.7));
             const float2 delta = local - centre;
@@ -69,7 +119,7 @@ float2 wetRippleLayer(float2 p, float time, float seed, float density, float rat
             // A train of two crests behind the front, fading as the ring grows.
             const float offset = radius - front;
             const float crest = 1.0 - abs(offset + 0.06) * 9.0;
-            if (skipIdle && (crest <= 0.0 || falls == 0.0))
+            if (skipIdle && crest <= 0.0)
                 continue;
             const float envelope = saturate(crest) * (1.0 - age) * (1.0 - age);
             const float wave = cos(offset * 55.0) * envelope * falls;
@@ -118,6 +168,29 @@ float wetRippleGridFade(float footprint, float cellSize)
 {
     const float wavelength = cellSize * (6.28318530718 / 55.0);
     return saturate(2.0 - 2.0 * footprint / wavelength);
+}
+
+// Weight of the coarse and the fine grid at this footprint. The coarse one
+// has the longer wavelength, so both are zero when it is.
+float2 wetRippleGridFades(float footprint, float4 rainParams)
+{
+    const float size = max(rainParams.z, 0.05);
+    return float2(wetRippleGridFade(footprint, size), wetRippleGridFade(footprint, size / 1.7));
+}
+
+// Position in drop cells of the coarse (0) or fine (1) grid.
+float2 wetRippleGridPosition(float2 worldXZ, float4 rainParams, uint grid)
+{
+    const float2 p = worldXZ / max(rainParams.z, 0.05);
+    return grid == 0u ? p : p * 1.7 + 0.37;
+}
+
+// Share of cells hit per cycle, and cycles per second.
+void wetRippleRates(float4 rainParams, out float density, out float rate)
+{
+    const float frequency = max(rainParams.y, 0.0);
+    density = saturate((0.25 + 0.75 * rainParams.x) * frequency);
+    rate = 1.1 * max(sqrt(frequency), 0.1);
 }
 
 // wetRippleSlope with each grid faded by the pixel footprint (metres). With

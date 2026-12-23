@@ -63,9 +63,10 @@ class VisibilityBufferPass final {
         /// RainOcclusionPass map (GENERAL): no ripples under roofs.
         VkDescriptorImageInfo rainOcclusion{};
         bool ripples{false};
-        /// True when the frame has no projected decals and no PBR debug
-        /// view: the resolve then runs programs built without either
-        /// (FORWARD_DECALS=0, FORWARD_DEBUG_VIEWS=0), whose never-taken
+        /// True when the frame has no projected decals, no debug view (PBR,
+        /// shadow or ambient occlusion) and no thermal vision: the resolve
+        /// then runs programs built without them (FORWARD_DECALS,
+        /// FORWARD_DEBUG_VIEWS and FORWARD_THERMAL 0), whose never-taken
         /// branches would otherwise cost every pixel registers.
         bool lean{false};
     };
@@ -140,7 +141,7 @@ class VisibilityBufferPass final {
     std::array<VkDescriptorSet, 2> resolveSets_{};
     VkPipelineLayout resolvePipelineLayout_{VK_NULL_HANDLE};
     std::array<VkPipeline, ClassCount> resolvePipelines_{};
-    // The same programs built without decals and debug views (Targets::lean).
+    // The same programs without decals, debug views and thermal vision (Targets::lean).
     std::array<VkPipeline, ClassCount> resolveLeanPipelines_{};
     VkPipeline reflectionPipeline_{VK_NULL_HANDLE};
 };

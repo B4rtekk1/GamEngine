@@ -891,7 +891,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
                               frame.shadowQuality, uint2(input.position.xy),
                               frame.temporalSampleIndex, frame.temporalShadowJitter != 0, shadowDebug) : 0.0;
 #endif
-    if (frame.shadowDebugView != SHADOW_DEBUG_OFF)
+    if (FORWARD_DEBUG_VIEWS != 0 && frame.shadowDebugView != SHADOW_DEBUG_OFF)
     {
         ForwardFragmentOutput debugOutput;
 #if FORWARD_RESOLVED_VSM
@@ -914,7 +914,7 @@ ForwardFragmentOutput shadeForwardFragment(ForwardFragmentInput input)
 #endif
         return debugOutput;
     }
-    if (frame.gtaoDebugView != 0u && frame.screenSpaceEffects != 0u)
+    if (FORWARD_DEBUG_VIEWS != 0 && frame.gtaoDebugView != 0u && frame.screenSpaceEffects != 0u)
     {
         ForwardFragmentOutput debugOutput;
         const float visibility = dynamicAmbientOcclusion(input.position.xy / frame.clusteredViewportNearFar.xy);

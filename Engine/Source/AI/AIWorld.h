@@ -4,6 +4,7 @@
 
 #include "Engine/AI/AI.h"
 #include "Engine/AI/BehaviorTree.h"
+#include "Engine/AI/Intel.h"
 #include "Engine/AI/Navigation.h"
 #include "Engine/ECS/Registry.h"
 #include "Engine/Scene/Scene.h"
@@ -60,7 +61,13 @@ struct TargetInfo final {
     bool crouched = false;
     bool dead = false;
     bool downed = false;
+    bool crouchedPose = false;
+    float yaw = 0.0F;
+    float eyeHeight = 1.6F;
 };
+
+/** A ray test that may not have been cast (budget exhausted): callers must not treat Unknown as "clear". */
+enum class RayResult : std::uint8_t { Clear, Blocked, Unknown };
 
 enum class RescueRole : std::uint8_t { None, Medic, Guard };
 
@@ -175,7 +182,54 @@ struct Agent final {
     glm::vec3 lookTarget{};
     bool hasLook = false;
     bool crouched = false;
-    std::string action;
+    const char* action = "";
+
+    // Alert level (GhostSector "Traces and radio"): the computed level, and a floor raised by events
+    // (a body, a missed radio reply, a region alarm) that cools down one step at a time.
+    AlertLevel alert = AlertLevel::Calm;
+    AlertLevel alertFloor = AlertLevel::Calm;
+    float alertFloorUntil = 0.0F;
+
+    // Wounds by hit zone ("NPC injuries and survival").
+    bool legWound = false;
+    bool weaponArmWound = false;
+    bool supportArmWound = false;
+    float bleedRate = 0.0F; ///< health per second
+    float staggerUntil = 0.0F;
+    float bandageProgress = 0.0F;
+    float nextBloodDrop = 0.0F;
+    glm::vec3 lastBloodPos{1e9F};
+
+    // Morale and suppression.
+    float morale = 1.0F;
+    float suppression = 0.0F;
+
+    // Weapon.
+    int ammo = 30;
+    float reloadUntil = 0.0F;
+
+    // Hunting (search driven by the intel map) and coordinated search.
+    bool hunting = false;
+    glm::vec3 searchCenter{};
+    float nextHuntQuery = 0.0F;
+
+    // Traces.
+    float nextTraceScan = 0.0F;
+    std::vector<std::uint32_t> seenTraces;
+    std::uint64_t trailOwner = 0;
+    std::uint32_t trailTrace = 0;
+    TraceType investigateTrace = TraceType::Blood;
+    bool investigatingTrace = false;
+
+    // Exposure cache of the current sight target (avoids re-casting rays at a target that barely moved).
+    struct ExposureCache final {
+        ObjectId target = 0;
+        glm::vec3 eye{};
+        glm::vec3 targetPos{};
+        float exposure = 0.0F;
+        float time = -1e9F;
+    };
+    std::array<ExposureCache, 6> exposureCache{};
 
     // Off-mesh traversal.
     float travelT = 0.0F;
@@ -227,6 +281,11 @@ class AIWorld final {
     std::unordered_map<ObjectId, Agent*> agentById;
     float nextPrune = 0.0F;
     std::vector<TargetInfo> targets;
+    std::unordered_map<ObjectId, std::size_t> targetIndex;
+    /** Uniform grid over targets (xz, 8 m cells), rebuilt every frame for neighbour queries. */
+    std::unordered_map<std::int64_t, std::vector<std::uint32_t>> targetGrid;
+    static constexpr float TargetCell = 8.0F;
+    int queriesLeft = 0;
     std::vector<Stimulus> stimuli;
     std::uint64_t stimulusBase = 1; ///< id of stimuli[0]
     std::array<std::array<Relation, 8>, 8> relations{};
@@ -251,6 +310,51 @@ class AIWorld final {
     };
     std::vector<SquadMessage> squadMessages;
 
+    // Intelligence (GhostSector "Enemy AI": traces, the where-are-they map, radio, region alerts).
+    TraceMap traces;
+    /** Per observing faction: evidence of where its hostiles are. */
+    std::unordered_map<std::uint8_t, IntelMap> intel;
+    struct RadioUnit final {
+        std::uint8_t faction = 0;
+        std::uint32_t squad = 0;
+        glm::vec3 lastPosition{};
+        float nextCheck = 0.0F;
+        float missedAt = -1.0F;
+        float answeredUntil = -1.0F;
+        float interval = 60.0F;
+        bool gone = false;
+    };
+    std::unordered_map<ObjectId, RadioUnit> radioUnits;
+    struct JamZone final {
+        glm::vec3 center{};
+        float radius = 0.0F;
+        float until = 0.0F;
+    };
+    std::vector<JamZone> jamZones;
+    struct RegionAlert final {
+        float deliverAt = 0.0F;
+        std::uint8_t faction = 0;
+        std::uint32_t fromSquad = 0;
+        glm::vec3 position{};
+        AlertLevel level = AlertLevel::Suspicious;
+        bool respond = false;
+    };
+    std::vector<RegionAlert> regionAlerts;
+    struct SquadState final {
+        int peak = 0;
+        bool reinforcementsCalled = false;
+        float lastBroadcast = -1e9F;
+        std::vector<std::pair<glm::vec3, float>> searched; ///< spots checked recently (shared search)
+    };
+    std::unordered_map<std::uint32_t, SquadState> squadStates;
+    float nextIntelUpkeep = 0.0F;
+    /** Patrol route actor by name (resolved at most every 2 s instead of a scene search per agent per frame). */
+    struct RouteCacheEntry final {
+        Entity entity = NullEntity;
+        float resolvedAt = -1e9F;
+    };
+    std::unordered_map<std::string, RouteCacheEntry> routeCache;
+
     // ---- helpers shared between translation units ----------------------------------------------
     [[nodiscard]] Relation relationOf(std::uint8_t a, std::uint8_t b) const;
     [[nodiscard]] bool hostile(std::uint8_t a, std::uint8_t b) const {
@@ -262,6 +366,18 @@ class AIWorld final {
     void emitStimulus(const Stimulus& stimulus);
     /** True when a physics ray from->to hits something other than `ignore`/`allowed` (consumes the ray budget). */
     [[nodiscard]] bool rayBlocked(const glm::vec3& from, const glm::vec3& to, ObjectId ignore, ObjectId allowed);
+    /** Like rayBlocked, but says Unknown when the ray budget is spent instead of guessing "clear". */
+    [[nodiscard]] RayResult rayTest(const glm::vec3& from, const glm::vec3& to, ObjectId ignore, ObjectId allowed);
+    /** Takes one of the per-frame expensive tactical query slots (position sampling, cover search). */
+    [[nodiscard]] bool takeQuery() {
+        if (queriesLeft <= 0)
+            return false;
+        --queriesLeft;
+        return true;
+    }
+    /** Targets within `radius` (xz) of `center`, via the target grid. */
+    void nearbyTargets(const glm::vec3& center, float radius, std::vector<const TargetInfo*>& out) const;
+    void damageAgent(Agent& victim, float amount, ObjectId attacker, const glm::vec3& point, HitZone zone);
     void damageAgent(Agent& victim, float amount, ObjectId attacker, const glm::vec3& point);
     void killAgent(Agent& victim, ObjectId killer);
     /** Shoots an agent down instead of killing it (see AIAgentComponent::bleedOutSeconds). */
@@ -270,6 +386,19 @@ class AIWorld final {
     void reviveAgent(Agent& wounded, ObjectId helper);
     [[nodiscard]] bool canBeDowned(const Agent& victim) const;
     void setMode(Agent& agent, AgentMode mode);
+    /** Raises the alert floor of `agent` to at least `level` for `seconds` (it then cools down step by step). */
+    void raiseAlert(Agent& agent, AlertLevel level, float seconds);
+    /** Evidence for faction `observer` that a hostile is near `position`. */
+    void reportIntel(std::uint8_t observer, const glm::vec3& position, float weight);
+    [[nodiscard]] bool jammed(const glm::vec3& position) const;
+    /** True when the agent carries a radio (AIAgentComponent::radio, squad leaders and sentries). */
+    [[nodiscard]] bool hasRadio(const Agent& agent) const;
+    /**
+     * Calls the alarm over the radio (or by shouting when there is none / it is jammed): squads of the same
+     * faction within Settings::regionRadius raise their alert; with `respond` the nearest ones come to help.
+     */
+    void broadcastAlert(Agent& caller, const glm::vec3& position, AlertLevel level, bool respond);
+    void noticeTrace(Agent& agent, const AIAgentComponent& cfg, const Trace& trace);
 
     // ---- navmesh side (AINavigation.cpp) -------------------------------------------------------
     void updateNavigation();
@@ -277,6 +406,12 @@ class AIWorld final {
 
     // ---- agent side (AIAgents.cpp) --------------------------------------------------------------
     void updateAgents();
+    /** Radio check-ins, region alerts, reinforcement requests, trace/intel upkeep (AIIntel.cpp). */
+    void updateIntel();
+    /** Per-agent, per-frame: bleeding (and its blood trail), morale, suppression, trace spotting. */
+    void agentUpkeep(Agent& agent, const AIAgentComponent& cfg);
+    /** Recomputes the agent's alert level from its state and floor; publishes changes, calls alarms. */
+    void updateAlert(Agent& agent, const AIAgentComponent& cfg);
 
   private:
     friend struct NavigationImpl;
@@ -355,6 +490,9 @@ bool requestToken(AgentCtx& c);
 
 /** Builds the behaviour tree for an archetype (AIBehavior.cpp). */
 [[nodiscard]] BT::Tree<AgentCtx> buildBehavior(AIArchetype archetype);
+
+/** Forgets the runtime overlay's canvas labels of a scene (AIOverlay.cpp). */
+void resetOverlay(const Scene& scene);
 
 /** Per-scene state registry. */
 [[nodiscard]] AIWorld* findWorld(const Scene& scene);

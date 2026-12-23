@@ -86,6 +86,8 @@ struct TargetRecord final {
     bool confirmed = false;
     /** Threat ranking set by the scene layer (distance, weapon, who it is shooting at). */
     float threat = 0.0F;
+    /** Last time line of sight to it was actually tested (the scene layer spreads its ray budget). */
+    float lastSampled = -1e9F;
 };
 
 class PerceptionMemory final {

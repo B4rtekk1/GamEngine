@@ -25,6 +25,7 @@
 #include "Elements/TransformFields.h"
 #include "Engine/Assets/AssetTypes.h"
 #include "Engine/AI/AI.h"
+#include "Engine/Effects/CombatEffects.h"
 #include "Engine/Destruction/Destruction.h"
 #include "Engine/Application.h"
 #include "Engine/ECS/Components/TerrainStreamerComponent.h"
@@ -1411,6 +1412,7 @@ int main(int argc, char** argv) {
                     plugins.update(scene, static_cast<float>(Engine::Time::deltaTime()));
                     GE_PROFILE_SCOPE("AI");
                     Engine::AI::update(scene, static_cast<float>(Engine::Time::deltaTime()));
+                    Engine::Effects::update(scene, static_cast<float>(Engine::Time::deltaTime()));
                     GE_PROFILE_SCOPE("Destruction");
                     Engine::Destruction::update(scene, static_cast<float>(Engine::Time::deltaTime()));
                     Engine::TerrainStreaming::update(scene, static_cast<float>(Engine::Time::deltaTime()));

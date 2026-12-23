@@ -1,5 +1,7 @@
 #include "Engine/Renderer/Passes/SsgiPass.h"
 
+#include "Engine/Core/Profiler.h"
+#include "Engine/Renderer/Vulkan/GpuTimestampProfiler.h"
 #include "Engine/Renderer/Vulkan/PipelineCache.h"
 #include "Engine/Renderer/shader_loader.h"
 
@@ -32,6 +34,30 @@ class GpuLabel final {
   private:
     VkCommandBuffer commandBuffer_;
     PFN_vkCmdEndDebugUtilsLabelEXT end_;
+};
+
+// A timestamp zone (which also emits the debug label) when the frame passes
+// a profiler, otherwise just the debug label.
+class KernelZone final {
+  public:
+    KernelZone(VkCommandBuffer commandBuffer, PFN_vkCmdBeginDebugUtilsLabelEXT begin, PFN_vkCmdEndDebugUtilsLabelEXT end,
+               const SsgiFrameInputs& inputs, const ProfileNameId name)
+        : commandBuffer_(commandBuffer), inputs_(inputs),
+          label_(commandBuffer, inputs.profiler ? nullptr : begin, end, Profiler::name(name).data()) {
+        if (inputs_.profiler)
+            inputs_.profiler->beginZone(commandBuffer_, inputs_.profilerFrame, name);
+    }
+    ~KernelZone() {
+        if (inputs_.profiler)
+            inputs_.profiler->endZone(commandBuffer_, inputs_.profilerFrame);
+    }
+    KernelZone(const KernelZone&) = delete;
+    KernelZone& operator=(const KernelZone&) = delete;
+
+  private:
+    VkCommandBuffer commandBuffer_;
+    const SsgiFrameInputs& inputs_;
+    GpuLabel label_;
 };
 
 struct CaptureSettings {
@@ -332,7 +358,8 @@ void SsgiPass::record(VkCommandBuffer cmd, const std::uint32_t frame, const Ssgi
     // this queue, and its writes after their reads.
     memoryBarrier(cmd, ComputeStage, ShaderWrite, ComputeStage, ShaderRead | ShaderWrite);
     {
-        const GpuLabel label{cmd, beginLabel_, endLabel_, "SSGI.Prepare"};
+        static const ProfileNameId zoneName = Profiler::registerName("SSGI.Prepare");
+        const KernelZone zone{cmd, beginLabel_, endLabel_, inputs, zoneName};
         const std::array<VkDescriptorImageInfo, 3> images{{
             {inputs.depthSampler, inputs.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
             {inputs.viewNormalSampler, inputs.viewNormalView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -344,7 +371,8 @@ void SsgiPass::record(VkCommandBuffer cmd, const std::uint32_t frame, const Ssgi
     }
     memoryBarrier(cmd, ComputeStage, ShaderWrite, ComputeStage, ShaderRead | ShaderWrite);
     {
-        const GpuLabel label{cmd, beginLabel_, endLabel_, "SSGI.Trace"};
+        static const ProfileNameId zoneName = Profiler::registerName("SSGI.Trace");
+        const KernelZone zone{cmd, beginLabel_, endLabel_, inputs, zoneName};
         const std::array<VkDescriptorImageInfo, 4> images{{
             {VK_NULL_HANDLE, geometry_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
             {radiance_.sampler(), radiance_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
@@ -369,7 +397,8 @@ void SsgiPass::record(VkCommandBuffer cmd, const std::uint32_t frame, const Ssgi
     memoryBarrier(cmd, ComputeStage, ShaderWrite, ComputeStage, ShaderRead | ShaderWrite);
     const std::uint32_t readIndex = historyIndex_, writeIndex = historyIndex_ ^ 1U;
     {
-        const GpuLabel label{cmd, beginLabel_, endLabel_, "SSGI.Temporal"};
+        static const ProfileNameId zoneName = Profiler::registerName("SSGI.Temporal");
+        const KernelZone zone{cmd, beginLabel_, endLabel_, inputs, zoneName};
         const std::array<VkDescriptorImageInfo, 3> images{{
             {raw_.sampler(), raw_.imageView(), VK_IMAGE_LAYOUT_GENERAL},
             {history_[readIndex].sampler(), history_[readIndex].imageView(), VK_IMAGE_LAYOUT_GENERAL},
@@ -382,7 +411,8 @@ void SsgiPass::record(VkCommandBuffer cmd, const std::uint32_t frame, const Ssgi
     }
     memoryBarrier(cmd, ComputeStage, ShaderWrite, ComputeStage, ShaderRead | ShaderWrite);
     {
-        const GpuLabel label{cmd, beginLabel_, endLabel_, "SSGI.Resolve"};
+        static const ProfileNameId zoneName = Profiler::registerName("SSGI.Resolve");
+        const KernelZone zone{cmd, beginLabel_, endLabel_, inputs, zoneName};
         const std::array<VkDescriptorImageInfo, 4> images{{
             {history_[writeIndex].sampler(), history_[writeIndex].imageView(), VK_IMAGE_LAYOUT_GENERAL},
             {inputs.depthSampler, inputs.depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},

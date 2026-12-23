@@ -103,6 +103,18 @@ struct AIAgentComponent final {
     /** Willing to run to a downed squad mate (false: may only cover it). */
     bool canRescue = true;
 
+    // Intelligence and survival (GhostSector design: "Traces and radio", "NPC injuries and survival").
+    /** Carries a radio: makes check-ins (a missed reply raises the alarm) and calls region alarms.
+     *  Squad leaders (role Leader) and sentries always have one. */
+    bool radio = false;
+    /** Seconds between radio check-ins. */
+    float radioCheckInterval = 60.0F;
+    /** Rounds per magazine (0 = never reloads). */
+    int magazineSize = 30;
+    float reloadSeconds = 2.4F;
+    /** Seconds to bandage a bleeding wound (in cover, when nobody is shooting at it). */
+    float bandageSeconds = 5.0F;
+
     [[nodiscard]] bool operator==(const AIAgentComponent&) const = default;
 };
 

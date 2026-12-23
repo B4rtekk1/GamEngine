@@ -1,16 +1,21 @@
 #include "Engine/AI/AI.h"
+#include "Engine/Effects/CombatEffects.h"
 #include "Engine/ECS/Components/CharacterControllerComponent.h"
 #include "Engine/Scene/Scene.h"
 #include "Engine/Scene/SceneEditor.h"
 #include "Engine/Scene/SceneSerializer.h"
 #include "Engine/Scripting/ScriptEvents.h"
 
+#include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -540,4 +545,455 @@ TEST(AIScene, DebugOverlaysAppearAndDisappear) {
     arena.step(2);
     EXPECT_FALSE(arena.scene.findActor("__AI Debug NavMesh").valid());
     EXPECT_FALSE(arena.scene.findActor("__AI Debug Paths").valid());
+}
+
+TEST(AIScene, TwoArmiesInACityFitInAFrameBudget) {
+    // A dense "city": 1600 static boxes (the geometry scan and streaming must stay cheap), two factions of
+    // 50 agents fighting each other (agent-vs-agent sensing, avoidance and tactical queries all scale with n^2).
+    Arena arena(160.0F);
+    for (int z = 0; z < 40; ++z)
+        for (int x = 0; x < 40; ++x)
+            if ((x % 8 != 0) && (z % 8 != 0) && ((x + z) % 3 == 0))
+                arena.wall("Box " + std::to_string(x) + "_" + std::to_string(z),
+                           {-150.0F + 7.5F * static_cast<float>(x), 1.5F, -150.0F + 7.5F * static_cast<float>(z)},
+                           {1.2F, 1.5F, 1.2F});
+    arena.player({0.0F, 0.0F, -120.0F});
+    std::vector<Actor> units;
+    for (int i = 0; i < 100; ++i) {
+        AIAgentComponent c;
+        c.accuracy = 0.35F;
+        const bool ally = i % 2 == 0;
+        c.faction = ally ? AIFaction::Ally : AIFaction::Enemy;
+        c.squad = 1U + static_cast<std::uint32_t>(i % 2) * 100U + static_cast<std::uint32_t>(i / 10);
+        const float side = ally ? -1.0F : 1.0F;
+        units.push_back(arena.soldier("Unit " + std::to_string(i),
+                      {-40.0F + 8.0F * static_cast<float>((i / 2) % 10), 0.0F, side * (18.0F + 6.0F * static_cast<float>(i / 20))}, c));
+    }
+    AI::bakeNow(arena.scene);
+    arena.step(30);
+    double total = 0.0;
+    double worst = 0.0;
+    double nav = 0.0;
+    double sense = 0.0;
+    double behavior = 0.0;
+    double move = 0.0;
+    double rays = 0.0;
+    const int frames = 60 * 8;
+    for (int i = 0; i < frames; ++i) {
+        const auto begin = std::chrono::steady_clock::now();
+        AI::update(arena.scene, 1.0F / 60.0F);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        total += ms;
+        worst = std::max(worst, ms);
+        const AI::Stats frame = AI::stats(arena.scene);
+        nav += frame.navMs;
+        sense += frame.senseMs;
+        behavior += frame.behaviorMs;
+        move += frame.moveMs;
+        rays += frame.raysCast;
+        arena.scene.physics().system().update(arena.scene, 1.0F / 60.0F);
+    }
+    const AI::Stats stats = AI::stats(arena.scene);
+    int fighting = 0;
+    int engaged = 0; // fighting, or out of it the way a soldier would be (dead, downed, falling back, bandaging)
+    std::map<std::string, int> actions;
+    for (const Actor& unit : units)
+        if (const auto view = AI::inspect(arena.scene, unit)) {
+            fighting += view->mode == AI::AgentMode::Combat ? 1 : 0;
+            engaged += view->mode == AI::AgentMode::Combat || view->mode == AI::AgentMode::Dead ||
+                               view->mode == AI::AgentMode::Downed || view->alert >= AI::AlertLevel::Searching
+                           ? 1
+                           : 0;
+            ++actions[std::to_string(static_cast<int>(view->mode)) + ":" + view->action];
+        }
+    for (const auto& [name, count] : actions)
+        std::printf("  [ai perf] %s x%d\n", name.c_str(), count);
+    std::printf("[ai perf] 50 vs 50 in a 1600-box city: avg %.3f ms (nav %.3f, sense %.3f, behaviour %.3f, move %.3f, %.0f rays), "
+                "worst %.3f ms; %zu polys, %zu cover, %d in combat\n",
+                total / frames, nav / frames, sense / frames, behavior / frames, move / frames, rays / frames, worst,
+                stats.navPolys, stats.coverPoints, fighting);
+    EXPECT_GT(engaged, 80) << "the two armies must be at war, not idle";
+    EXPECT_LT(total / frames, 40.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GhostSector design: injuries, traces, radio, intel, morale
+// ---------------------------------------------------------------------------------------------
+
+TEST(AIScene, HitZonesWoundAndChangeTheSoldier) {
+    Arena arena;
+    const Actor player = arena.player({0.0F, 0.0F, -30.0F});
+    const Actor legShot = arena.soldier("Leg", {-5.0F, 0.0F, 0.0F});
+    const Actor armShot = arena.soldier("Arm", {5.0F, 0.0F, 0.0F});
+    const Actor headShot = arena.soldier("Head", {15.0F, 0.0F, 0.0F});
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    std::vector<AI::HitZone> zones;
+    const auto sub = EventBus::global().subscribe<AI::AIWoundEvent>([&](const AI::AIWoundEvent& e) { zones.push_back(e.zone); });
+    // Hit points on the body (the agents face -Z: the weapon arm is on +X).
+    AI::damage(arena.scene, legShot, 20.0F, player, {-5.0F, 0.5F, 0.0F});
+    AI::damage(arena.scene, armShot, 20.0F, player, {5.3F, 1.2F, 0.0F});
+    AI::damage(arena.scene, headShot, 40.0F, player, {15.0F, 1.7F, 0.0F});
+    const auto leg = AI::inspect(arena.scene, legShot);
+    const auto arm = AI::inspect(arena.scene, armShot);
+    ASSERT_TRUE(leg && arm);
+    EXPECT_TRUE(leg->wounds & AI::WoundLeg);
+    EXPECT_GT(leg->bleedRate, 0.0F);
+    EXPECT_NEAR(leg->health, 100.0F - 20.0F * 0.7F, 1e-3F);
+    EXPECT_TRUE(arm->wounds & AI::WoundWeaponArm);
+    EXPECT_EQ(AI::inspect(arena.scene, headShot)->mode, AI::AgentMode::Dead) << "40 x3 to the head";
+    ASSERT_EQ(zones.size(), 2U) << "wound events for the survivors";
+    // The leg-wounded soldier can no longer run: it crawls (slow and crouched) to cover.
+    float fastest = 0.0F;
+    for (int i = 0; i < 60 * 4; ++i) {
+        arena.step(1);
+        const auto view = AI::inspect(arena.scene, legShot);
+        if (view && view->mode != AI::AgentMode::Dead) {
+            const auto input = arena.scene.editor().read<CharacterControllerInput>(arena.scene.findEntity(legShot.id()));
+            fastest = std::max(fastest, input.desiredVelocity.length());
+        }
+    }
+    EXPECT_LT(fastest, 1.0F) << "a leg wound means crawling";
+    EXPECT_GT(AI::traces(arena.scene)->size(), 0U) << "hits and bleeding leave blood";
+}
+
+TEST(AIScene, ABodyFoundOnPatrolRaisesTheAlarmAndIsInvestigated) {
+    Arena arena;
+    const Actor victim = arena.soldier("Victim", {0.0F, 0.0F, -20.0F});
+    const Actor guard = arena.soldier("Guard", {0.0F, 0.0F, 0.0F}); // faces -Z, towards the victim
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    std::vector<AI::TraceType> noticed;
+    const auto sub = EventBus::global().subscribe<AI::AITraceNoticedEvent>(
+        [&](const AI::AITraceNoticedEvent& e) { noticed.push_back(e.type); });
+    AI::damage(arena.scene, victim, 500.0F); // killed silently (no gunshot to hear)
+    const bool searching = arena.stepUntil(
+        [&] {
+            const auto view = AI::inspect(arena.scene, guard);
+            return view && view->alert >= AI::AlertLevel::Searching;
+        },
+        3.0F);
+    EXPECT_TRUE(searching);
+    EXPECT_NE(std::find(noticed.begin(), noticed.end(), AI::TraceType::Body), noticed.end());
+    arena.step(60 * 6);
+    EXPECT_LT(guard.worldPosition().z(), -10.0F) << "the guard goes to the body";
+}
+
+TEST(AIScene, BloodTrailsAreFollowed) {
+    Arena arena;
+    const Actor tracker = arena.soldier("Tracker", {0.0F, 0.0F, 0.0F});
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    // A trail of the player's blood leading away from the tracker, past its nose.
+    const Actor player = arena.player({0.0F, 0.0F, 38.0F}); // far behind the tracker
+    for (int i = 0; i < 8; ++i)
+        AI::reportTrace(arena.scene, AI::TraceType::Blood, {0.0F, 0.0F, -4.0F - 3.0F * static_cast<float>(i)}, player);
+    arena.step(60 * 14);
+    EXPECT_LT(tracker.worldPosition().z(), -18.0F) << "the tracker follows the drops to the end of the trail";
+}
+
+TEST(AIScene, AMissedRadioReplySendsSomeoneToLook) {
+    Arena arena;
+    AIAgentComponent radioman;
+    radioman.radio = true;
+    radioman.radioCheckInterval = 5.0F;
+    const Actor sentry = arena.soldier("Radioman", {0.0F, 0.0F, -30.0F}, radioman);
+    const Actor patrol = arena.soldier("Patrol", {0.0F, 0.0F, 25.0F});
+    AI::bakeNow(arena.scene);
+    AI::settings(arena.scene).radioReplyTimeout = 2.0F;
+    arena.step(5);
+    int checkIns = 0;
+    int missed = 0;
+    const auto sub = EventBus::global().subscribe<AI::AIRadioEvent>([&](const AI::AIRadioEvent& e) {
+        checkIns += e.call == AI::RadioCall::CheckIn ? 1 : 0;
+        missed += e.call == AI::RadioCall::MissedReply && e.subject.id() == sentry.id() ? 1 : 0;
+    });
+    arena.step(60 * 6);
+    EXPECT_GT(checkIns, 0);
+    EXPECT_EQ(missed, 0);
+    AI::damage(arena.scene, sentry, 500.0F); // silent kill, far from the patrol
+    const bool reported = arena.stepUntil([&] { return missed > 0; }, 10.0F);
+    EXPECT_TRUE(reported);
+    arena.step(60 * 20);
+    EXPECT_LT(patrol.worldPosition().z(), -10.0F) << "the patrol goes to the silent unit's last position";
+}
+
+TEST(AIScene, JammingSilencesTheRadioButTheSilenceIsNoticed) {
+    Arena arena;
+    AIAgentComponent radioman;
+    radioman.radio = true;
+    radioman.radioCheckInterval = 5.0F;
+    const Actor sentry = arena.soldier("Radioman", {0.0F, 0.0F, -30.0F}, radioman);
+    arena.soldier("Other", {0.0F, 0.0F, 30.0F});
+    AI::bakeNow(arena.scene);
+    AI::settings(arena.scene).radioReplyTimeout = 2.0F;
+    int missed = 0;
+    const auto sub = EventBus::global().subscribe<AI::AIRadioEvent>([&](const AI::AIRadioEvent& e) {
+        missed += e.call == AI::RadioCall::MissedReply && e.subject.id() == sentry.id() ? 1 : 0;
+    });
+    AI::jamRadio(arena.scene, {0.0F, 0.0F, -30.0F}, 10.0F, 60.0F);
+    EXPECT_TRUE(arena.stepUntil([&] { return missed > 0; }, 12.0F)) << "a jammed unit cannot answer either";
+    // Answering for it buys time.
+    missed = 0;
+    EXPECT_TRUE(AI::answerRadio(arena.scene, sentry));
+    arena.step(60 * 4);
+    EXPECT_EQ(missed, 0);
+}
+
+TEST(AIScene, SquadsHuntWhereTheEvidencePoints) {
+    Arena arena(60.0F);
+    const Actor hunter = arena.soldier("Hunter", {0.0F, 0.0F, 0.0F});
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    AI::damage(arena.scene, hunter, 5.0F); // shot at by nobody it saw: it is on edge (Searching), no target
+    AI::reportIntel(arena.scene, AIFaction::Enemy, {40.0F, 0.0F, 40.0F}, 5.0F); // "a civilian saw them over there"
+    EXPECT_GT(AI::intelAt(arena.scene, AIFaction::Enemy, {40.0F, 0.0F, 40.0F}), 4.0F);
+    bool hunted = false;
+    for (int i = 0; i < 60 * 25 && !hunted; ++i) {
+        arena.step(1);
+        hunted = (hunter.worldPosition() - Vec3{40.0F, 0.0F, 40.0F}).length() < 20.0F;
+    }
+    EXPECT_TRUE(hunted) << "it went to search where the evidence points";
+    EXPECT_TRUE(AI::inspect(arena.scene, hunter)->hunting || AI::inspect(arena.scene, hunter)->mode == AI::AgentMode::Search);
+}
+
+TEST(AIScene, AlertLevelsCoolDownWhenNothingIsFound) {
+    Arena arena;
+    const Actor soldier = arena.soldier("Soldier", {0.0F, 0.0F, 0.0F});
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    AI::reportTrace(arena.scene, AI::TraceType::Magazine, {0.0F, 0.0F, -4.0F});
+    EXPECT_TRUE(arena.stepUntil([&] { return AI::inspect(arena.scene, soldier)->alert == AI::AlertLevel::Suspicious; }, 3.0F));
+    EXPECT_TRUE(arena.stepUntil([&] { return AI::inspect(arena.scene, soldier)->alert == AI::AlertLevel::Calm; }, 200.0F))
+        << "suspicion fades if nothing else turns up";
+}
+
+TEST(AIScene, ASquadThatLostHalfItsMenCallsForReinforcements) {
+    Arena arena;
+    AIAgentComponent cfg;
+    cfg.squad = 7;
+    cfg.bleedOutSeconds = 0.0F; // die at once
+    std::vector<Actor> squad;
+    for (int i = 0; i < 4; ++i) {
+        AIAgentComponent c = cfg;
+        c.radio = i == 3;
+        squad.push_back(arena.soldier("S" + std::to_string(i), {static_cast<float>(i) * 3.0F, 0.0F, 0.0F}, c));
+    }
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    int requests = 0;
+    const auto sub = EventBus::global().subscribe<AI::AIReinforcementRequestEvent>([&](const AI::AIReinforcementRequestEvent& e) {
+        requests += e.squad == 7 ? 1 : 0;
+    });
+    AI::damage(arena.scene, squad[0], 500.0F);
+    arena.step(90);
+    EXPECT_EQ(requests, 0);
+    AI::damage(arena.scene, squad[1], 500.0F);
+    arena.step(90);
+    EXPECT_EQ(requests, 1);
+    arena.step(90);
+    EXPECT_EQ(requests, 1) << "once";
+}
+
+TEST(AIScene, AShakenConscriptFallsBackWhileAVeteranHolds) {
+    Arena arena;
+    const Actor player = arena.player({0.0F, 0.0F, -25.0F});
+    const auto makeSquad = [&](const std::uint32_t id, const float x, const float courage) {
+        std::vector<Actor> members;
+        for (int i = 0; i < 4; ++i) {
+            AIAgentComponent c;
+            c.squad = id;
+            c.courage = courage;
+            c.bleedOutSeconds = 0.0F;
+            c.accuracy = 0.05F;
+            members.push_back(arena.soldier("M" + std::to_string(id) + "_" + std::to_string(i),
+                                            {x + static_cast<float>(i) * 2.0F, 0.0F, 0.0F}, c));
+        }
+        return members;
+    };
+    const auto conscripts = makeSquad(1, -20.0F, 0.1F);
+    const auto veterans = makeSquad(2, 14.0F, 0.95F);
+    AI::bakeNow(arena.scene);
+    arena.step(60 * 2);
+    for (const auto* members : {&conscripts, &veterans}) {
+        AI::damage(arena.scene, (*members)[0], 500.0F, player);
+        AI::damage(arena.scene, (*members)[1], 500.0F, player);
+        AI::damage(arena.scene, (*members)[2], 30.0F, player, {});
+    }
+    float conscriptMorale = 1.0F;
+    float veteranMorale = 1.0F;
+    bool conscriptBroke = false;
+    for (int i = 0; i < 60 * 3; ++i) {
+        arena.step(1);
+        const auto c = AI::inspect(arena.scene, conscripts[2]);
+        const auto v = AI::inspect(arena.scene, veterans[2]);
+        conscriptMorale = std::min(conscriptMorale, c->morale);
+        veteranMorale = std::min(veteranMorale, v->morale);
+        conscriptBroke |= c->action == "fall back" || c->mode == AI::AgentMode::Flee;
+        EXPECT_NE(v->mode, AI::AgentMode::Flee);
+    }
+    EXPECT_LT(conscriptMorale, 0.6F);
+    EXPECT_TRUE(conscriptBroke) << "losing half the squad breaks a conscript";
+}
+
+TEST(AIScene, IntelSettingsSurviveASceneRoundTrip) {
+    Scene scene;
+    Actor a = scene.createActor("Radioman");
+    AIAgentComponent cfg;
+    cfg.radio = true;
+    cfg.radioCheckInterval = 33.0F;
+    cfg.magazineSize = 20;
+    cfg.reloadSeconds = 3.5F;
+    cfg.bandageSeconds = 7.0F;
+    scene.editor().add<AIAgentComponent>(scene.findEntity(a.id()), cfg);
+    std::stringstream stream;
+    SceneSerializer::save(scene, stream);
+    Scene loaded;
+    SceneSerializer::load(loaded, stream);
+    const Actor b = loaded.findActor("Radioman");
+    ASSERT_TRUE(b.valid());
+    EXPECT_EQ(loaded.editor().read<AIAgentComponent>(loaded.findEntity(b.id())), cfg);
+}
+
+TEST(AIScene, DemoSceneSquadsActuallyFight) {
+    // MyGame's AIDemo: 4 allies vs 4 enemies on patrol routes, walls in between. They must find each
+    // other and trade fire, not hide forever.
+    Scene scene;
+    SceneSerializer::load(scene, std::filesystem::path{GAMENGINE_SOURCE_DIR} / "MyGame/Assets/Scenes/AIDemo.scene");
+    std::vector<Actor> units;
+    for (int i = 1; i <= 4; ++i) {
+        units.push_back(scene.findActor("Ally " + std::to_string(i)));
+        units.push_back(scene.findActor("Enemy " + std::to_string(i)));
+    }
+    for (const Actor& u : units)
+        ASSERT_TRUE(u.valid());
+    AI::bakeNow(scene);
+    if (std::getenv("AI_DEMO_NOZONES") != nullptr)
+        AI::settings(scene).hitZones = false;
+    std::unordered_map<ObjectId, int> shots;
+    int deaths = 0;
+    int hits = 0;
+    const auto shotSub = EventBus::global().subscribe<AI::AIShotEvent>([&](const AI::AIShotEvent& e) {
+        ++shots[e.shooter.id()];
+        hits += e.hit.valid() && AI::inspect(scene, e.hit).has_value() ? 1 : 0;
+    });
+    const auto deathSub = EventBus::global().subscribe<AI::AIDeathEvent>([&](const AI::AIDeathEvent&) { ++deaths; });
+    std::map<std::string, int> actionFrames;
+    const bool verbose = std::getenv("AI_DEMO_LOG") != nullptr;
+    for (int frame = 0; frame < 60 * 60; ++frame) {
+        AI::update(scene, 1.0F / 60.0F);
+        scene.physics().system().update(scene, 1.0F / 60.0F);
+        for (const Actor& u : units)
+            if (const auto v = AI::inspect(scene, u); v && v->mode != AI::AgentMode::Dead)
+                ++actionFrames[v->action];
+        if (verbose && frame % 120 == 0) {
+            std::printf("t=%2ds\n", frame / 60);
+            for (const Actor& u : units) {
+                const auto v = AI::inspect(scene, u);
+                std::printf("  %-8s mode=%d %-16s alert=%d hp=%5.1f supp=%.2f mor=%.2f ammo=%2d vis=%d shots=%d\n",
+                            u.name().c_str(), static_cast<int>(v->mode), v->action.c_str(), static_cast<int>(v->alert), v->health,
+                            v->suppression, v->morale, v->ammo, v->targetVisible ? 1 : 0, shots[u.id()]);
+            }
+        }
+    }
+    int total = 0;
+    for (const auto& [id, n] : shots)
+        total += n;
+    float damage = 0.0F;
+    int downed = 0;
+    for (const Actor& u : units)
+        if (const auto v = AI::inspect(scene, u)) {
+            damage += v->mode == AI::AgentMode::Dead || v->mode == AI::AgentMode::Downed ? 100.0F : 100.0F - v->health;
+            downed += v->mode == AI::AgentMode::Downed ? 1 : 0;
+        }
+    std::printf("[ai demo] %d shots, %d agent hits, %d deaths, %d downed, %.0f damage in 60 s\n", total, hits, deaths, downed, damage);
+    for (const auto& [action, frames] : actionFrames)
+        std::printf("  [ai demo] %-18s %5.1f s\n", action.c_str(), static_cast<float>(frames) / 60.0F);
+    EXPECT_GT(total, 500) << "the squads trade fire";
+    EXPECT_GT(damage, 150.0F) << "and actually hurt each other";
+}
+
+TEST(AIScene, ShotsLeaveTracersBulletHolesAndBlood) {
+    Arena arena;
+    arena.wall("Backstop", {0.0F, 2.0F, -24.0F}, {10.0F, 2.0F, 0.4F});
+    arena.player({0.0F, 0.0F, -18.0F});
+    AIAgentComponent shooter;
+    shooter.accuracy = 0.3F; // misses hit the wall behind the player
+    arena.soldier("Shooter", {0.0F, 0.0F, 0.0F}, shooter);
+    const Actor victim = arena.soldier("Victim", {6.0F, 0.0F, 0.0F});
+    AI::bakeNow(arena.scene);
+    int peakTracers = 0;
+    for (int i = 0; i < 60 * 8; ++i) {
+        arena.step(1);
+        Effects::update(arena.scene, 1.0F / 60.0F);
+        peakTracers = std::max(peakTracers, Effects::stats(arena.scene).tracersInFlight);
+    }
+    EXPECT_GT(peakTracers, 0) << "AI rounds draw tracers";
+    EXPECT_GT(Effects::stats(arena.scene).bulletHoles, 0) << "misses leave holes in the wall";
+    // A body hit: blood from the AI's trace on the ground under it.
+    const int bloodBefore = Effects::stats(arena.scene).bloodDecals;
+    AI::damage(arena.scene, victim, 20.0F, {}, {6.0F, 1.2F, 0.0F});
+    arena.step(1);
+    Effects::update(arena.scene, 1.0F / 60.0F);
+    EXPECT_GT(Effects::stats(arena.scene).bloodDecals, bloodBefore);
+    // Cleaning the blood up removes the decal.
+    std::vector<const AI::Trace*> near;
+    AI::traces(arena.scene)->query({6.0F, 0.0F, 0.0F}, 3.0F, near);
+    std::vector<std::uint32_t> ids;
+    for (const AI::Trace* t : near)
+        if (t->type == AI::TraceType::Blood)
+            ids.push_back(t->id);
+    ASSERT_FALSE(ids.empty());
+    const int withBlood = Effects::stats(arena.scene).bloodDecals;
+    for (const std::uint32_t id : ids)
+        AI::removeTrace(arena.scene, id);
+    for (int i = 0; i < 60; ++i)
+        Effects::update(arena.scene, 1.0F / 60.0F);
+    EXPECT_LT(Effects::stats(arena.scene).bloodDecals, withBlood);
+}
+
+TEST(AIScene, OverlayShowsHealthAndStateOverAgents) {
+    Arena arena;
+    const Actor soldier = arena.soldier("Grunt", {0.0F, 0.0F, -10.0F});
+    AI::bakeNow(arena.scene);
+    arena.step(5);
+    AI::damage(arena.scene, soldier, 30.0F, {}, {0.0F, 0.5F, -10.0F}); // legs: 21 damage
+    arena.step(1);
+    // A camera at the origin looking down -Z (Vulkan clip space, y down).
+    glm::mat4 projection = glm::perspectiveRH_ZO(glm::radians(60.0F), 16.0F / 9.0F, 0.1F, 500.0F);
+    projection[1][1] *= -1.0F;
+    const glm::mat4 view = glm::lookAt(glm::vec3(0.0F, 1.7F, 0.0F), glm::vec3(0.0F, 1.7F, -1.0F), glm::vec3(0.0F, 1.0F, 0.0F));
+    const auto labels = AI::overlayLabels(arena.scene, projection * view, {0.0F, 1.7F, 0.0F}, 1920.0F, 1080.0F);
+    std::string all;
+    for (const AI::OverlayLabel& label : labels) {
+        all += label.text + "\n";
+        EXPECT_GT(label.x, 400.0F);
+        EXPECT_LT(label.x, 1500.0F);
+    }
+    EXPECT_NE(all.find("Grunt  HP 79/100"), std::string::npos) << all;
+    EXPECT_NE(all.find("LEG"), std::string::npos) << all;
+    EXPECT_NE(all.find("BLEED"), std::string::npos) << all;
+    EXPECT_FALSE(AI::overlayLegend().empty());
+}
+
+TEST(AIScene, SceneFileFromEnvironmentFightsThePlayer) {
+    // Smoke check for a game scene: AI_SCENE_CHECK=<path.scene> (skipped otherwise).
+    const char* path = std::getenv("AI_SCENE_CHECK");
+    if (path == nullptr)
+        GTEST_SKIP();
+    Scene scene;
+    SceneSerializer::load(scene, std::filesystem::path{path});
+    const Actor player = scene.findActor("Player");
+    ASSERT_TRUE(player.valid());
+    AI::bakeNow(scene);
+    int damageToPlayer = 0;
+    const auto sub = EventBus::global().subscribe<AI::AIDamageEvent>([&](const AI::AIDamageEvent& e) {
+        damageToPlayer += e.victim.id() == player.id() ? 1 : 0;
+    });
+    for (int frame = 0; frame < 60 * 40 && damageToPlayer == 0; ++frame) {
+        AI::update(scene, 1.0F / 60.0F);
+        scene.physics().system().update(scene, 1.0F / 60.0F);
+    }
+    std::printf("[ai scene] player hit %d times\n", damageToPlayer);
+    EXPECT_GT(damageToPlayer, 0) << "enemies find and shoot the player";
 }

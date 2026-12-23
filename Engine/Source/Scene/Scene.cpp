@@ -3,6 +3,7 @@
 #include "Engine/Assets/Content.h"
 #include "Engine/Core/SceneCamera.h"
 #include "Engine/AI/AI.h"
+#include "Engine/Effects/CombatEffects.h"
 #include "Engine/Destruction/Destruction.h"
 #include "Engine/ECS/Components/ColliderComponent.h"
 #include "Engine/ECS/Components/TerrainStreamerComponent.h"
@@ -66,6 +67,7 @@ Scene::~Scene() {
     // Keyed by address: a later scene at the same address must start clean.
     Destruction::reset(*this);
     AI::reset(*this);
+    Effects::reset(*this);
 }
 
 std::optional<Camera> Scene::primaryViewCamera(const float aspectOverride) {

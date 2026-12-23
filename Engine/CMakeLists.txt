@@ -1,6 +1,6 @@
 add_library(Engine SHARED
     Source/Renderer/Vulkan/PipelineCache.cpp
-    Source/AI/AI.cpp Source/AI/AISerialization.cpp Source/AI/AIAgents.cpp Source/AI/AIBehavior.cpp Source/AI/AIDebug.cpp Source/AI/AINavigation.cpp Source/AI/NavMesh.cpp Source/AI/NavMeshBuilder.cpp Source/AI/Navigation.cpp Source/AI/Perception.cpp Source/AI/Tactics.cpp
+    Source/AI/AI.cpp Source/Effects/CombatEffects.cpp Source/AI/AISerialization.cpp Source/AI/AIAgents.cpp Source/AI/AIOverlay.cpp Source/AI/AIIntel.cpp Source/AI/Intel.cpp Source/AI/AIBehavior.cpp Source/AI/AIDebug.cpp Source/AI/AINavigation.cpp Source/AI/NavMesh.cpp Source/AI/NavMeshBuilder.cpp Source/AI/Navigation.cpp Source/AI/Perception.cpp Source/AI/Tactics.cpp
     Source/Application.cpp Source/Project.cpp Source/Assets/StbImage.cpp Source/Assets/AssetManager.cpp Source/Assets/Gtex.cpp Source/Assets/Gmesh.cpp Source/Assets/CookCache.cpp Source/Assets/TextureCooker.cpp Source/Assets/GlbLoader.cpp Source/Assets/FbxLoader.cpp Source/Assets/DdsImage.cpp Source/Assets/Content.cpp Source/Assets/MegascansMetadata.cpp
     ${GAMEENGINE_UFBX_INCLUDE_DIR}/ufbx.c
     Source/Core/Camera.cpp Source/Core/Diagnostics.cpp Source/Core/PngWriter.cpp Source/Core/Profiler.cpp Source/Core/TaskScheduler.cpp Source/Core/Time.cpp Source/ECS/ComponentId.cpp Source/ECS/Registry.cpp Source/Input/Input.cpp Source/Input/InputMap.cpp

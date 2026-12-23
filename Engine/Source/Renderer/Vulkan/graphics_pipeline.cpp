@@ -279,6 +279,14 @@ void GraphicsPipeline::createGraphicsPipeline(const GraphicsPipelineOptions& opt
     const auto shader = (options.assetManager != nullptr)
                             ? Vkutil::loadShaderModule(device_, *options.assetManager, options.shader)
                             : Vkutil::loadShaderModule(device_, options.shader);
+    std::vector<VkSpecializationMapEntry> specializationEntries;
+    for (std::uint32_t id = 0; id < options.fragmentSpecialization.size(); ++id)
+        specializationEntries.push_back({id, id * static_cast<std::uint32_t>(sizeof(std::uint32_t)),
+                                         sizeof(std::uint32_t)});
+    const VkSpecializationInfo specialization{static_cast<std::uint32_t>(specializationEntries.size()),
+                                              specializationEntries.data(),
+                                              options.fragmentSpecialization.size() * sizeof(std::uint32_t),
+                                              options.fragmentSpecialization.data()};
     const std::array stages{
         VkPipelineShaderStageCreateInfo{
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -295,6 +303,7 @@ void GraphicsPipeline::createGraphicsPipeline(const GraphicsPipelineOptions& opt
             VK_SHADER_STAGE_FRAGMENT_BIT,
             shader.get(),
             "fragmentMain",
+            specializationEntries.empty() ? nullptr : &specialization,
         },
     };
 

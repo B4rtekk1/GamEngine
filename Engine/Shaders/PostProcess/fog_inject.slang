@@ -4,8 +4,8 @@
 // blended with its reprojected history, so a single sample per froxel
 // converges to the integral over the cell. Light comes from:
 //  - the sun, through the directional virtual shadow map (one tap);
-//  - every local light of the froxel's light cluster (the clustered lists
-//    Forward walks), with the same falloff, profile and spot cone;
+//  - every local light in range, culled once per 4x4x4 group, with
+//    forward shading's falloff, profile and spot cone;
 //  - the sky irradiance, as isotropic ambient.
 // Output: rgb in-scattered radiance times the scattering coefficient,
 // a extinction (1/m).
@@ -18,8 +18,6 @@ import Common.VolumetricFog;
 [[vk::binding(9, 0)]] Sampler2D shadowDepthMap;
 [[vk::binding(17, 0)]] Sampler2DShadow linearShadowMap;
 [[vk::binding(4, 0)]] StructuredBuffer<uint4> shadowPageTable;
-[[vk::binding(3, 0)]] StructuredBuffer<ClusterLightRange> clusterRanges;
-[[vk::binding(7, 0)]] StructuredBuffer<uint> clusterLightIndices;
 [[vk::binding(10, 0)]] SamplerCube irradianceMap;
 [[vk::binding(24, 0)]] StructuredBuffer<LocalLightData> localLights;
 
@@ -46,10 +44,58 @@ float fogValueNoise(float3 p)
                 u.z);
 }
 
+// Local lights whose range reaches the box around the group's 64 samples, one
+// bit per light. The light clusters span 64x64 pixels and a whole log-depth
+// slice, so most entries of a cluster's list miss any one froxel; testing
+// every light once per group (64 lanes share them) is cheaper than walking
+// the list in each of its froxels.
+static const uint MaxGroupLights = 1024u;
+static const uint GroupLightWords = MaxGroupLights / 32u;
+groupshared uint groupLights[GroupLightWords];
+
+void cullGroupLights(uint3 groupId, uint groupIndex, uint lightCount)
+{
+    const float3 size = float3(fogParams.size.xyz);
+    const float3 first = float3(groupId * 4u);
+    const float2 uvMin = (first.xy + 0.5) / size.xy;
+    const float2 uvMax = (first.xy + 3.5) / size.xy;
+    const float nearDepth = fogDepthFromSlice((first.z + fogParams.grid.w) / size.z);
+    const float farDepth = fogDepthFromSlice((first.z + 3.0 + fogParams.grid.w) / size.z);
+    // Samples lie on camera rays, so the box of the eight corner samples holds them all.
+    const float3x3 viewToWorld = float3x3(frame.inverseView[0].xyz, frame.inverseView[1].xyz, frame.inverseView[2].xyz);
+    float3 boxMin = 1.0e30;
+    float3 boxMax = -1.0e30;
+    [unroll] for (uint corner = 0u; corner < 4u; ++corner)
+    {
+        const float2 uv = float2((corner & 1u) != 0u ? uvMax.x : uvMin.x, (corner & 2u) != 0u ? uvMax.y : uvMin.y);
+        const float3 ray = mul(fogViewPosition(uv, 1.0, frame.inverseProjection), viewToWorld);
+        boxMin = min(boxMin, min(ray * nearDepth, ray * farDepth));
+        boxMax = max(boxMax, max(ray * nearDepth, ray * farDepth));
+    }
+    // Rounding slack: a sample may sit a hair outside the corners' box.
+    const float slack = 1.0e-4 * farDepth + 1.0e-3;
+    boxMin += frame.inverseView[3].xyz - slack;
+    boxMax += frame.inverseView[3].xyz + slack;
+    for (uint lightIndex = groupIndex; lightIndex < lightCount; lightIndex += 64u)
+    {
+        const float4 positionRange = localLights[lightIndex].positionRange;
+        const float3 offset = positionRange.xyz - clamp(positionRange.xyz, boxMin, boxMax);
+        if (dot(offset, offset) < positionRange.w * positionRange.w)
+            InterlockedOr(groupLights[lightIndex >> 5u], 1u << (lightIndex & 31u));
+    }
+}
+
 [numthreads(4, 4, 4)]
 [shader("compute")]
-void main(uint3 id : SV_DispatchThreadID)
+void main(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
+    const uint lightCount = fogParams.intensity.y > 0.0 ? min(frame.localLightCount, MaxGroupLights) : 0u;
+    if (groupIndex < GroupLightWords)
+        groupLights[groupIndex] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    cullGroupLights(groupId, groupIndex, lightCount);
+    GroupMemoryBarrierWithGroupSync();
+
     const uint3 size = fogParams.size.xyz;
     if (any(id >= size))
         return;
@@ -122,25 +168,17 @@ void main(uint3 id : SV_DispatchThreadID)
                      fogHenyeyGreenstein(dot(rayDirection, lightDirection), g);
         }
 
-        // Local lights of this froxel's light cluster.
-        if (frame.localLightCount != 0u && fogParams.intensity.y > 0.0)
+        // Local lights that reach this group.
+        if (lightCount != 0u)
         {
-            const uint2 grid = (uint2(frame.clusteredViewportNearFar.xy) + ClusterTilePixelSize - 1u) /
-                               ClusterTilePixelSize;
-            const uint clusterSlice =
-                min(uint(max(log2(max(depth, frame.clusteredViewportNearFar.z)) *
-                                 frame.clusterZScaleBiasEnvironmentMipRtContact.x +
-                                 frame.clusterZScaleBiasEnvironmentMipRtContact.y,
-                             0.0)),
-                    23u);
-            const uint2 tile = min(uint2(uv * frame.clusteredViewportNearFar.xy) / ClusterTilePixelSize, grid - 1u);
-            const ClusterLightRange range = clusterRanges[(clusterSlice * grid.y + tile.y) * grid.x + tile.x];
             float3 local = 0.0;
-            for (uint i = 0u; i < range.lightCount; ++i)
+            for (uint word = 0u; word * 32u < lightCount; ++word)
             {
-                const uint lightIndex = clusterLightIndices[range.lightOffset + i];
-                if (lightIndex >= frame.localLightCount)
-                    continue;
+            uint remaining = groupLights[word];
+            [loop] while (remaining != 0u)
+            {
+                const uint lightIndex = word * 32u + firstbitlow(remaining);
+                remaining &= remaining - 1u;
                 const LocalLightData lamp = localLights[lightIndex];
                 const float3 toLight = lamp.positionRange.xyz - worldPosition;
                 const float distanceSquared = dot(toLight, toLight);
@@ -159,6 +197,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     continue;
                 local += lamp.colorIntensity.rgb * (lamp.colorIntensity.w * attenuation) *
                          fogHenyeyGreenstein(dot(rayDirection, lightDirection), g);
+            }
             }
             light += local * fogParams.intensity.y;
         }

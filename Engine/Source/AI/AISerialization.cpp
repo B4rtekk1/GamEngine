@@ -55,6 +55,10 @@ void writeComponents(std::ostream& out, const Registry& registry, const Entity e
         for (const float v : {a->bleedOutSeconds, a->downedHealth, a->reviveSeconds, a->revivedHealthFraction})
             put(out, v);
         out << '\n';
+        out << "AI_INTEL " << (a->radio ? 1 : 0) << ' ' << a->magazineSize << ' ';
+        for (const float v : {a->radioCheckInterval, a->reloadSeconds, a->bandageSeconds})
+            put(out, v);
+        out << '\n';
     }
     if (const auto* p = registry.tryGet<AIPerceivableComponent>(entity)) {
         out << "AI_PERCEIVABLE " << (p->enabled ? 1 : 0) << ' ' << static_cast<int>(p->faction) << ' ';
@@ -128,6 +132,16 @@ bool readComponent(const std::string& token, std::istream& in, Registry& registr
         a->canRescue = takeBool(in, "AI rescue flag");
         for (float* v : {&a->bleedOutSeconds, &a->downedHealth, &a->reviveSeconds, &a->revivedHealthFraction})
             *v = takeFinite(in, "AI rescue value");
+        return true;
+    }
+    if (token == "AI_INTEL") {
+        auto* a = registry.tryGet<AIAgentComponent>(entity);
+        if (a == nullptr)
+            invalid("AI intel settings without an AI agent");
+        a->radio = takeBool(in, "AI radio flag");
+        a->magazineSize = take<int>(in, "AI magazine size");
+        for (float* v : {&a->radioCheckInterval, &a->reloadSeconds, &a->bandageSeconds})
+            *v = takeFinite(in, "AI intel value");
         return true;
     }
     if (token == "AI_PERCEIVABLE") {

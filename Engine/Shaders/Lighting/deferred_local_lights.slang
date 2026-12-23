@@ -94,27 +94,30 @@ void main(uint3 id : SV_DispatchThreadID)
     if ((frame.screenSpaceEffects & SCREEN_SPACE_EFFECTS_LOCAL_SHADOWS) != 0u)
         shadows = localShadowsAt(pixel, -viewPosition.z);
 
+    // Decode the (up to) four shadowed light ids once. Most entries of a
+    // tile list miss the pixel's range, so the per-light shadow match runs
+    // only after the distance test (the pass is instruction-issue bound).
+    const uint4 shadowIds = shadows.z != 0u
+                                ? uint4(shadows.x & 0xffffu, shadows.x >> 16u, shadows.y & 0xffffu, shadows.y >> 16u)
+                                : uint4(0xffffffffu);
+    const float4 shadowOcclusion = float4((shadows.zzzz >> uint4(0u, 8u, 16u, 24u)) & 0xffu) * (1.0 / 255.0);
+
     float3 lighting = 0.0;
     for (uint entry = 0u; entry < lightCount; ++entry)
     {
         const uint lightIndex = tileLightIndices[tileBase + 1u + entry];
         if (lightIndex >= frame.localLightCount) continue;
+        const float4 positionRange = localLights[lightIndex].positionRange;
+        const float3 toLight = positionRange.xyz - worldPosition;
+        const float distanceSquared = dot(toLight, toLight);
+        const float radius = positionRange.w;
+        if (distanceSquared <= 1e-8 || distanceSquared >= radius * radius) continue;
         float shadowVisibility = 1.0;
-        if (shadows.z != 0u)
-        {
-            [unroll] for (uint s = 0u; s < 4u; ++s)
-            {
-                const uint shadowLight = ((s < 2u ? shadows.x : shadows.y) >> ((s & 1u) * 16u)) & 0xffffu;
-                if (shadowLight == lightIndex)
-                    shadowVisibility = 1.0 - float((shadows.z >> (s * 8u)) & 0xffu) / 255.0;
-            }
-        }
+        [unroll] for (uint s = 0u; s < 4u; ++s)
+            if (shadowIds[s] == lightIndex)
+                shadowVisibility = 1.0 - shadowOcclusion[s];
         if (shadowVisibility <= 0.0) continue;
         const LocalLightData local = localLights[lightIndex];
-        const float3 toLight = local.positionRange.xyz - worldPosition;
-        const float distanceSquared = dot(toLight, toLight);
-        const float radius = local.positionRange.w;
-        if (distanceSquared <= 1e-8 || distanceSquared >= radius * radius) continue;
         const float inverseDistance = rsqrt(distanceSquared);
         const float distanceToLight = distanceSquared * inverseDistance;
         const float3 lightDirection = toLight * inverseDistance;

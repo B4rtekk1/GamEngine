@@ -12,6 +12,8 @@
 #include <vulkan/vulkan.h>
 
 namespace Engine {
+
+class GpuTimestampProfiler;
 namespace Assets {
 class AssetManager;
 }
@@ -27,6 +29,9 @@ struct SsgiFrameInputs final {
     Mat4 viewToPreviousClip;
     /** Current view space to the clip space of the frame captureRadiance() last stored. */
     Mat4 viewToRadianceClip;
+    /** When set, each kernel gets its own GPU timestamp zone (SSGI.Prepare, ...). */
+    const GpuTimestampProfiler* profiler = nullptr;
+    std::uint32_t profilerFrame = 0;
 };
 
 /**

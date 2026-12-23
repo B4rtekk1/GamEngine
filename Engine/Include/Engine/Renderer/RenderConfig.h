@@ -694,7 +694,9 @@ struct GrassRenderSettings final {
 
 struct RenderConfig final {
     RenderFeatures features{};
-    RenderPath renderPath = RenderPath::AsyncCompute;
+    // Sequential measured faster than async compute (Bistro night wet,
+    // RTX 3050 Laptop, 2026-12-20: 13.38 vs 13.55 ms wall, p95 14.4 vs 15.3).
+    RenderPath renderPath = RenderPath::Sequential;
     AntialiasingLevel antialiasing = AntialiasingLevel::TAA;
     GrassRenderSettings grass{};
     ShadowQuality shadowQuality = ShadowQuality::High;

@@ -126,7 +126,18 @@ class TonemapPass final {
     VkSampler fallbackSampler_ = VK_NULL_HANDLE;
     VkImageView fallbackView_ = VK_NULL_HANDLE;
     bool hasTemporalDepth_ = false;
-    GraphicsPipeline pipeline_;
+    /// Effects compiled into a pipeline (TonemapFeatures in aces_tonemap.slang).
+    enum Feature : std::uint32_t {
+        Optics = 1U, ///< Optical sight, thermal and night vision.
+        MotionBlur = 2U,
+        DepthOfField = 4U,
+        Sharpen = 8U,
+        AllFeatures = 15U,
+    };
+    // Indexed by the enabled lens effects (the features above Optics), built
+    // without the sights and sensors; any of those selects the full pipeline.
+    std::array<GraphicsPipeline, 8> leanPipelines_;
+    GraphicsPipeline fullPipeline_;
     VkDescriptorSetLayout descriptorSetLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 3> descriptorSets_{};

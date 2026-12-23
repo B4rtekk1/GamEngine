@@ -100,6 +100,20 @@ struct TonemapSettings
 [[vk::push_constant]]
 ConstantBuffer<TonemapSettings> settings;
 
+// Effects compiled into this pipeline (TonemapPass::Feature). The fragment
+// shader is register bound: code of effects that are off cost every pixel
+// half of the pass even though it never ran.
+static const uint TonemapFeatureOptics = 1u;     // optical sight, thermal and night vision
+static const uint TonemapFeatureMotionBlur = 2u;
+static const uint TonemapFeatureDepthOfField = 4u;
+static const uint TonemapFeatureSharpen = 8u;
+[[vk::constant_id(0)]] const uint TonemapFeatures = 15u;
+
+bool tonemapHas(uint feature)
+{
+    return (TonemapFeatures & feature) != 0u;
+}
+
 struct TonemapFragmentInput
 {
     float4 position : SV_Position;
@@ -521,7 +535,7 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     const float2 lensUv = 0.5 + lensCentre / float2(aspect, 1.0);
     const float2 fromLensCentre = (input.uv - 0.5) * float2(aspect, 1.0) - lensCentre;
     const float lensDistance = length(fromLensCentre);
-    const bool scoped = settings.scopeMagnification > 0.0;
+    const bool scoped = tonemapHas(TonemapFeatureOptics) && settings.scopeMagnification > 0.0;
     const bool inLens = scoped && lensDistance < settings.scopeRadius;
     const bool lensPicture = inLens && settings.scopePicture > 0.5;
     // Digital crop of the main image: the fallback lens content, and where
@@ -532,7 +546,7 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
 
     // Thermal goggles (scopeReticle 2): two round thermal displays in a black,
     // concave housing; everything outside the housing is the ordinary picture.
-    const bool goggles = settings.scopeReticle > 1.5 && settings.sensorMode > 0.5;
+    const bool goggles = tonemapHas(TonemapFeatureOptics) && settings.scopeReticle > 1.5 && settings.sensorMode > 0.5;
     if (goggles && settings.scopePicture > 0.5)
     {
         const float2 p = (input.uv - 0.5) * float2(aspect, 1.0);
@@ -585,11 +599,13 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
             return output;
         }
     }
-    const bool thermal = !goggles && settings.sensorMode > 0.5 && settings.sensorMode < 5.5;
-    const bool nightVision = !goggles && settings.sensorMode > 5.5;
+    const bool thermal = tonemapHas(TonemapFeatureOptics) && !goggles && settings.sensorMode > 0.5 &&
+                         settings.sensorMode < 5.5;
+    const bool nightVision = tonemapHas(TonemapFeatureOptics) && !goggles && settings.sensorMode > 5.5;
     float2 motionUv = 0.0;
     float motionPixels = 0.0;
-    if (!thermal && !nightVision && (settings.sharpness > 0.0 || settings.motionBlur > 0.0))
+    if (tonemapHas(TonemapFeatureMotionBlur | TonemapFeatureSharpen) && !thermal && !nightVision &&
+        (settings.sharpness > 0.0 || settings.motionBlur > 0.0))
     {
         uint velocityWidth, velocityHeight;
         velocityImage.GetDimensions(velocityWidth, velocityHeight);
@@ -630,13 +646,13 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
                                          fromLensCentre, lensDistance, noise);
         return output;
     }
-    else if (!inLens && settings.motionBlur > 0.0 && blurPixels > 2.0)
+    else if (tonemapHas(TonemapFeatureMotionBlur) && !inLens && settings.motionBlur > 0.0 && blurPixels > 2.0)
     {
         // Cap the streak so a camera cut cannot smear the whole frame.
         const float maxStreakPixels = 48.0;
         scene = motionBlur(uv, motionUv * settings.motionBlur * min(1.0, maxStreakPixels / blurPixels), noise);
     }
-    else if (!inLens && settings.depthOfField > 0.5)
+    else if (tonemapHas(TonemapFeatureDepthOfField) && !inLens && settings.depthOfField > 0.5)
     {
         scene = depthOfField(uv, texel, noise);
     }
@@ -644,7 +660,9 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
     {
         // Ramp in between one and two pixels of motion: the jitter delta
         // alone stays below one pixel, so a static image is never sharpened.
-        const float motionSharpness = inLens ? 0.0 : settings.sharpness * saturate(motionPixels - 1.0);
+        const float motionSharpness = tonemapHas(TonemapFeatureSharpen) && !inLens
+                                          ? settings.sharpness * saturate(motionPixels - 1.0)
+                                          : 0.0;
         if (lensPicture)
             scene = sampleScopePicture(fromLensCentre / settings.scopeRadius);
         else
@@ -682,7 +700,7 @@ TonemapFragmentOutput fragmentMain(TonemapFragmentInput input)
         color *= agxEncoded ? pow(falloff, 2.0 / 2.2) : falloff * falloff;
     }
 
-    if (settings.scopeMagnification > 0.0)
+    if (scoped)
         color = applyScope(color, fromLensCentre, lensDistance, 1.0 / resolution.y);
 
     if (manualGamma && !agxEncoded)

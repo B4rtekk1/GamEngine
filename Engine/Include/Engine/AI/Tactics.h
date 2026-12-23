@@ -90,6 +90,8 @@ class CoverMap final {
     [[nodiscard]] std::int64_t key(int cx, int cz) const noexcept;
     std::unordered_map<std::int64_t, std::vector<std::uint32_t>> cells_;
     std::unordered_map<std::uint32_t, CoverPoint> points_;
+    /** occupant -> cover id it reserved (release without scanning every point). */
+    std::unordered_map<std::uint64_t, std::uint32_t> occupied_;
     float cell_;
     std::uint32_t nextId_ = 1;
     std::size_t count_ = 0;

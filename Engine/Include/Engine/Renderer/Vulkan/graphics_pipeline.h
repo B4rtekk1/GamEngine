@@ -59,6 +59,9 @@ struct GraphicsPipelineOptions {
     /// The module provides meshMain (VK_EXT_mesh_shader) instead of
     /// vertexMain; the pipeline then has no vertex input or assembly state.
     bool meshShader = false;
+    /// Values of the fragment stage's 32-bit specialization constants:
+    /// element i is constant_id i. Empty keeps the shader's defaults.
+    std::vector<std::uint32_t> fragmentSpecialization;
     /// Optional asset manager used to load shader sources.
     Assets::AssetManager* assetManager = nullptr;
 

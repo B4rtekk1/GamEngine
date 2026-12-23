@@ -1,4 +1,5 @@
 #include "Engine/AI/BehaviorTree.h"
+#include "Engine/AI/Intel.h"
 #include "Engine/AI/NavMesh.h"
 #include "Engine/AI/Navigation.h"
 #include "Engine/AI/Perception.h"
@@ -447,4 +448,59 @@ TEST(Tactics, PositionQueryFindsAFlankingPoint) {
     });
     ASSERT_NE(best, static_cast<std::size_t>(-1));
     EXPECT_GT(std::abs(candidates[best].point.pos.z - 24.0F), 8.0F) << "the flank is off to the side";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Intel: hit zones, traces, the where-are-they map
+// ---------------------------------------------------------------------------------------------
+
+TEST(AIIntel, HitZonesFollowTheBody) {
+    const glm::vec3 feet{0.0F, 0.0F, 0.0F};
+    // Facing -Z (yaw 0): the right (weapon) arm is on +X.
+    EXPECT_EQ(classifyHit(feet, 0.0F, 1.6F, false, {0.0F, 1.7F, 0.0F}), HitZone::Head);
+    EXPECT_EQ(classifyHit(feet, 0.0F, 1.6F, false, {0.0F, 1.2F, 0.0F}), HitZone::Torso);
+    EXPECT_EQ(classifyHit(feet, 0.0F, 1.6F, false, {0.0F, 0.5F, 0.0F}), HitZone::Legs);
+    EXPECT_EQ(classifyHit(feet, 0.0F, 1.6F, false, {0.3F, 1.2F, 0.0F}), HitZone::WeaponArm);
+    EXPECT_EQ(classifyHit(feet, 0.0F, 1.6F, false, {-0.3F, 1.2F, 0.0F}), HitZone::SupportArm);
+    // Turned around, the sides swap.
+    EXPECT_EQ(classifyHit(feet, 180.0F, 1.6F, false, {0.3F, 1.2F, 0.0F}), HitZone::SupportArm);
+    // Crouched: the head is lower.
+    EXPECT_EQ(classifyHit(feet, 0.0F, 1.6F, true, {0.0F, 1.2F, 0.0F}), HitZone::Head);
+    EXPECT_GT(zoneDamageMultiplier(HitZone::Head), zoneDamageMultiplier(HitZone::Torso));
+    EXPECT_LT(zoneDamageMultiplier(HitZone::Legs), zoneDamageMultiplier(HitZone::Torso));
+}
+
+TEST(AIIntel, TracesAreFoundNearbyFadeAndFormTrails) {
+    TraceMap map;
+    const std::uint32_t body = map.add(TraceType::Body, {0, 0, 0}, 0.0F, 7);
+    map.add(TraceType::Magazine, {50, 0, 0}, 0.0F);
+    // A blood trail of actor 9 heading +Z.
+    for (int i = 0; i < 4; ++i)
+        map.add(TraceType::Blood, {0.0F, 0.0F, 2.0F * static_cast<float>(i)}, static_cast<float>(i), 9);
+    std::vector<const Trace*> near;
+    map.query({0, 0, 0}, 10.0F, near);
+    EXPECT_EQ(near.size(), 5U); // body + 4 drops, not the far magazine
+    const Trace* next = map.nextInTrail(9, TraceType::Blood, {0, 0, 2}, 5.0F, 4U); // after the drop at z=2 (id 4)
+    ASSERT_NE(next, nullptr);
+    EXPECT_FLOAT_EQ(next->position.z, 4.0F) << "the next drop is the oldest newer one";
+    map.prune(10000.0F);
+    EXPECT_NE(map.get(body), nullptr) << "bodies stay until removed";
+    EXPECT_EQ(map.size(), 1U) << "blood and magazines fade";
+    map.removeOwned(7, TraceType::Body);
+    EXPECT_EQ(map.size(), 0U);
+}
+
+TEST(AIIntel, IntelMapDecaysAndSearchingLowersIt) {
+    IntelMap map(16.0F, 100.0F);
+    map.report({100, 0, 100}, 4.0F, 0.0F);
+    map.report({-200, 0, 0}, 1.0F, 0.0F);
+    EXPECT_NEAR(map.heat({100, 0, 100}, 0.0F), 4.0F, 1e-3F);
+    EXPECT_NEAR(map.heat({100, 0, 100}, 100.0F), 2.0F, 1e-2F) << "half life";
+    glm::vec3 hot;
+    ASSERT_TRUE(map.hottest({0, 0, 0}, 300.0F, 0.5F, 0.0F, hot));
+    EXPECT_NEAR(hot.x, 104.0F, 8.1F);
+    map.searched(hot, 20.0F, 0.1F, 0.0F);
+    ASSERT_TRUE(map.hottest({0, 0, 0}, 300.0F, 0.5F, 0.0F, hot));
+    EXPECT_LT(hot.x, 0.0F) << "after a fruitless search the other lead is hotter";
+    EXPECT_FALSE(map.hottest({0, 0, 0}, 50.0F, 0.5F, 0.0F, hot)) << "out of radius";
 }

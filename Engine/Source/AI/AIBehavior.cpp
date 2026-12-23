@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string_view>
 
 namespace Engine::AI {
 
@@ -52,10 +53,24 @@ NavPoint locateOnMesh(AIWorld& w, const glm::vec3& position) {
 const AIPatrolRouteComponent* routeOf(Ctx& c) {
     if (c.cfg.patrolRoute.empty())
         return nullptr;
-    const Actor actor = c.world.scene.findActor(c.cfg.patrolRoute);
-    if (!actor.valid())
+    AIWorld& w = c.world;
+    AIWorld::RouteCacheEntry& entry = w.routeCache[c.cfg.patrolRoute];
+    if (w.now - entry.resolvedAt > 2.0F || !w.registry.valid(entry.entity)) {
+        entry.resolvedAt = w.now;
+        const Actor actor = w.scene.findActor(c.cfg.patrolRoute);
+        entry.entity = actor.valid() ? w.scene.findEntity(actor.id()) : NullEntity;
+    }
+    if (entry.entity == NullEntity || !w.registry.valid(entry.entity))
         return nullptr;
-    return c.world.registry.tryGet<AIPatrolRouteComponent>(c.world.scene.findEntity(actor.id()));
+    return w.registry.tryGet<AIPatrolRouteComponent>(entry.entity);
+}
+
+/** Morale thresholds: a steady (high courage) soldier holds much longer than a conscript. */
+float fallBackMorale(const Ctx& c) {
+    return 0.45F - 0.3F * std::clamp(c.cfg.courage, 0.0F, 1.0F);
+}
+float breakMorale(const Ctx& c) {
+    return 0.22F - 0.2F * std::clamp(c.cfg.courage, 0.0F, 1.0F);
 }
 
 bool isDangerous(Ctx& c) {
@@ -164,9 +179,23 @@ Status investigate(Ctx& c, const float dt) {
         return Status::Running;
     }
     const float speed = a.investigateUrgent ? c.cfg.runSpeed * 0.8F : c.cfg.walkSpeed * 1.15F;
+    a.action = a.investigatingTrace ? (a.investigateTrace == TraceType::Blood ? "follow blood" : "check trace") : "investigate";
     const Status status = ops::moveTo(c, a.investigatePos, speed);
-    if (status != Status::Running)
+    if (status != Status::Running) {
+        // Following a blood trail: the next drop leads on.
+        if (a.investigatingTrace && a.investigateTrace == TraceType::Blood && a.trailOwner != 0) {
+            if (const Trace* next = w.traces.nextInTrail(a.trailOwner, TraceType::Blood, a.pos, 9.0F, a.trailTrace)) {
+                a.trailTrace = next->id;
+                a.investigatePos = next->position;
+                a.investigateSince = w.now;
+                a.seenTraces.push_back(next->id);
+                return Status::Running;
+            }
+        }
         a.investigateWait = 3.2F;
+        a.investigatingTrace = false;
+        w.intel[c.cfg.faction].searched(a.investigatePos, 10.0F, 0.6F, w.now);
+    }
     return Status::Running;
 }
 
@@ -175,58 +204,80 @@ bool inSearch(Ctx& c) {
     return a.targetId != 0 && !a.targetVisible && c.world.now - a.lastSawTarget >= 3.0F;
 }
 
-void beginSearch(Ctx& c) {
+/**
+ * Plans a search around `center`: the spot itself first (nudged along `heading`), then places someone could
+ * hide (next to walls / cover), spreading outward. Squad mates share the spots they took so they split
+ * the area instead of all checking the same corner.
+ */
+void beginSearch(Ctx& c, const glm::vec3& center, const glm::vec3& heading, const float radius) {
     Agent& a = c.agent;
     AIWorld& w = c.world;
     a.searching = true;
+    a.searchCenter = center;
     a.searchStarted = w.now;
     a.searchIndex = 0;
     a.searchWait = 0.0F;
     a.searchPoints.clear();
-    // First the last known position, nudged along the way the target was heading.
-    glm::vec3 first = a.targetPos + glm::vec3(a.targetVel.x, 0.0F, a.targetVel.z) * 1.5F;
+    AIWorld::SquadState* squad = c.cfg.squad != 0 ? &w.squadStates[c.cfg.squad] : nullptr;
+    const auto takenBySquad = [&](const glm::vec3& p) {
+        if (squad == nullptr)
+            return false;
+        for (const auto& [spot, time] : squad->searched)
+            if (flatDistance(spot, p) < 6.0F)
+                return true;
+        return false;
+    };
+    glm::vec3 first = center + glm::vec3(heading.x, 0.0F, heading.z) * 1.5F;
     if (w.nav != nullptr) {
         const NavPoint p = locateOnMesh(w, first);
-        first = p.valid() ? p.pos : a.targetPos;
-        if (const NavPoint origin = locateOnMesh(w, a.targetPos); origin.valid()) {
-            std::vector<PositionCandidate> candidates;
-            samplePositions(*w.nav, origin, 22.0F, 5.0F, 120, {}, candidates);
+        first = p.valid() ? p.pos : center;
+        const bool firstTaken = takenBySquad(first);
+        if (!firstTaken)
             a.searchPoints.push_back(first);
-            for (int n = 0; n < 4 && !candidates.empty(); ++n) {
+        if (const NavPoint origin = locateOnMesh(w, center); origin.valid()) {
+            std::vector<PositionCandidate> candidates;
+            samplePositions(*w.nav, origin, radius + 4.0F, 4.0F, 160, {}, candidates);
+            std::vector<CoverPoint*> hide;
+            for (int n = 0; n < 5 && !candidates.empty(); ++n) {
                 const std::size_t pick = pickBest(candidates, [&](const PositionCandidate& cand) {
                     float nearest = 1e9F;
                     for (const glm::vec3& existing : a.searchPoints)
                         nearest = std::min(nearest, flatDistance(existing, cand.point.pos));
-                    if (nearest < 6.0F || flatDistance(cand.point.pos, a.targetPos) > 20.0F)
+                    if (nearest < 6.0F || flatDistance(cand.point.pos, center) > radius || takenBySquad(cand.point.pos))
                         return -1.0F;
-                    return 1.0F + rnd(w, 0.0F, 1.0F) + nearest * 0.05F;
+                    hide.clear();
+                    w.cover.query(cand.point.pos, 2.5F, hide);
+                    const float hidingSpot = hide.empty() ? 0.0F : 0.6F + 0.1F * static_cast<float>(std::min<std::size_t>(hide.size(), 4));
+                    return 1.0F + hidingSpot + rnd(w, 0.0F, 0.6F) + std::min(nearest, 20.0F) * 0.03F;
                 });
                 if (pick == static_cast<std::size_t>(-1))
                     break;
                 a.searchPoints.push_back(candidates[pick].point.pos);
                 candidates.erase(candidates.begin() + static_cast<std::ptrdiff_t>(pick));
             }
+            // Outward from the centre.
+            if (a.searchPoints.size() > 2)
+                std::sort(a.searchPoints.begin() + 1, a.searchPoints.end(), [&](const glm::vec3& x, const glm::vec3& y) {
+                    return flatDistance(x, center) < flatDistance(y, center);
+                });
         }
     }
     if (a.searchPoints.empty())
         a.searchPoints.push_back(first);
+    if (squad != nullptr)
+        for (const glm::vec3& p : a.searchPoints)
+            squad->searched.emplace_back(p, w.now);
 }
 
-Status search(Ctx& c, const float dt) {
+/** Walks the planned search points; Success when all were checked (or the time ran out). */
+Status runSearch(Ctx& c, const float dt) {
     Agent& a = c.agent;
     AIWorld& w = c.world;
-    w.setMode(a, AgentMode::Search);
-    a.action = "search";
-    if (!a.searching)
-        beginSearch(c);
-    const bool timedOut = w.now - a.searchStarted > c.cfg.memorySeconds;
+    const bool timedOut = w.now - a.searchStarted > std::max(c.cfg.memorySeconds, 20.0F);
     if (a.searchIndex >= a.searchPoints.size() || timedOut) {
-        // Nothing found: give up, forget, go back to normal life.
         a.searching = false;
-        a.memory.forget(a.targetId);
-        a.targetId = 0;
-        a.hasInvestigate = false;
-        a.suspicion = 0.0F;
+        // Nothing here: the place is less likely now.
+        w.intel[c.cfg.faction].searched(a.searchCenter, 24.0F, 0.25F, w.now);
         return Status::Success;
     }
     if (a.searchWait > 0.0F) {
@@ -246,6 +297,80 @@ Status search(Ctx& c, const float dt) {
     return Status::Running;
 }
 
+Status search(Ctx& c, const float dt) {
+    Agent& a = c.agent;
+    AIWorld& w = c.world;
+    w.setMode(a, AgentMode::Search);
+    a.action = "search";
+    if (a.hunting) {
+        a.hunting = false;
+        a.searching = false;
+    }
+    if (!a.searching) {
+        if (!w.takeQuery()) {
+            ops::stop(c);
+            ops::look(c, a.targetPos);
+            return Status::Running;
+        }
+        beginSearch(c, a.targetPos, a.targetVel, 20.0F);
+    }
+    if (runSearch(c, dt) == Status::Success) {
+        // Nothing found: forget the target; the alert floor and the intel map keep them hunting a while.
+        a.memory.forget(a.targetId);
+        a.targetId = 0;
+        a.hasInvestigate = false;
+        a.suspicion = 0.0F;
+        w.raiseAlert(a, AlertLevel::Searching, 60.0F);
+        return Status::Success;
+    }
+    return Status::Running;
+}
+
+/** Searching level, nothing concrete to chase: hunt where the evidence points (never omniscient). */
+bool shouldHunt(Ctx& c) {
+    Agent& a = c.agent;
+    AIWorld& w = c.world;
+    if (c.cfg.archetype != AIArchetype::Soldier || a.alert < AlertLevel::Searching || a.targetId != 0 ||
+        a.hasInvestigate)
+        return false;
+    if (a.hunting)
+        return true;
+    if (w.now < a.nextHuntQuery)
+        return false;
+    a.nextHuntQuery = w.now + 2.0F;
+    const auto it = w.intel.find(c.cfg.faction);
+    if (it == w.intel.end())
+        return false;
+    glm::vec3 hot;
+    if (!it->second.hottest(a.pos, 260.0F, 0.6F, w.now, hot))
+        return false;
+    a.searchCenter = hot;
+    a.hunting = true;
+    a.searching = false;
+    return true;
+}
+
+Status hunt(Ctx& c, const float dt) {
+    Agent& a = c.agent;
+    AIWorld& w = c.world;
+    w.setMode(a, AgentMode::Search);
+    a.action = "hunt";
+    if (!a.searching) {
+        if (!w.takeQuery()) {
+            ops::stop(c);
+            glance(c, dt, 90.0F);
+            return Status::Running;
+        }
+        beginSearch(c, a.searchCenter, glm::vec3(0.0F), 24.0F);
+    }
+    if (runSearch(c, dt) == Status::Success) {
+        a.hunting = false;
+        a.nextHuntQuery = w.now + 1.0F;
+        return Status::Success;
+    }
+    return Status::Running;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fleeing
 // ---------------------------------------------------------------------------------------------
@@ -253,7 +378,85 @@ Status search(Ctx& c, const float dt) {
 bool shouldFlee(Ctx& c) {
     if (c.cfg.archetype == AIArchetype::Civilian)
         return isDangerous(c);
-    return c.agent.targetId != 0 && ops::healthFraction(c) < 0.22F && c.cfg.courage < 0.7F;
+    const Agent& a = c.agent;
+    if (a.targetId == 0)
+        return false;
+    // Badly hurt and not brave, or morale broken (a conscript breaks long before a veteran).
+    return (ops::healthFraction(c) < 0.22F && c.cfg.courage < 0.7F) ||
+           (a.morale < breakMorale(c) && (ops::healthFraction(c) < 0.6F || a.squadSize <= 1));
+}
+
+/** Shaken but not broken: fall back towards the squad instead of running alone. */
+bool shouldFallBack(Ctx& c) {
+    const Agent& a = c.agent;
+    if (c.cfg.archetype != AIArchetype::Soldier || a.targetId == 0 || a.squadSize < 2)
+        return false;
+    if (a.action == std::string_view("fall back") && a.morale < fallBackMorale(c) + 0.15F)
+        return true; // keep going until steadier (hysteresis)
+    return a.morale < fallBackMorale(c);
+}
+
+Status fallBack(Ctx& c, const float dt) {
+    Agent& a = c.agent;
+    AIWorld& w = c.world;
+    (void)dt;
+    w.setMode(a, AgentMode::Combat);
+    a.action = "fall back";
+    glm::vec3 centroid(0.0F);
+    int n = 0;
+    if (const SquadInfo* squad = w.squads.find(c.cfg.squad))
+        for (const std::uint64_t id : squad->members)
+            if (const Agent* m = w.findAgent(id); m != nullptr && m != &a && !m->dead && !m->downed) {
+                centroid += m->pos;
+                ++n;
+            }
+    if (n == 0)
+        return Status::Failure;
+    centroid /= static_cast<float>(n);
+    glm::vec3 away = centroid - a.targetPos;
+    away.y = 0.0F;
+    away = glm::dot(away, away) > 1e-4F ? glm::normalize(away) : glm::vec3(0.0F, 0.0F, 1.0F);
+    // Behind the mates (seen from the threat), so they cover the retreat.
+    const NavPoint goal = locateOnMesh(w, centroid + away * 5.0F);
+    const glm::vec3 target = goal.valid() ? goal.pos : centroid;
+    const Status status = ops::moveTo(c, target, a.legWound ? c.cfg.crouchSpeed : c.cfg.runSpeed);
+    if (a.targetVisible) {
+        ops::look(c, ops::targetAimPoint(c));
+        ops::fire(c, ops::targetAimPoint(c), true);
+    }
+    if (status != Status::Running) {
+        // Regrouped: the mates around steady it.
+        a.morale = std::min(1.0F, a.morale + 0.2F);
+        return Status::Success;
+    }
+    return Status::Running;
+}
+
+/** Bleeding and nobody shooting at it right now: bandage the wound. */
+bool shouldBandage(Ctx& c) {
+    const Agent& a = c.agent;
+    AIWorld& w = c.world;
+    if (a.bleedRate <= 0.0F || c.cfg.archetype == AIArchetype::Civilian || a.targetVisible || w.now - a.lastDamageAt < 2.5F)
+        return false;
+    return a.targetId == 0 || a.coverPhase == CoverPhase::Hidden || w.now - a.lastSawTarget > 4.0F;
+}
+
+Status bandage(Ctx& c, const float dt) {
+    Agent& a = c.agent;
+    AIWorld& w = c.world;
+    a.action = "bandage";
+    ops::stop(c, true);
+    if (a.targetId != 0)
+        ops::look(c, a.targetPos);
+    a.bandageProgress += dt;
+    const float needed = std::max(c.cfg.bandageSeconds, 0.5F) * (a.weaponArmWound || a.supportArmWound ? 1.5F : 1.0F);
+    if (a.bandageProgress < needed)
+        return Status::Running;
+    a.bandageProgress = 0.0F;
+    a.bleedRate = 0.0F;
+    a.health = std::min(c.cfg.health, a.health + 0.08F * c.cfg.health);
+    (void)w;
+    return Status::Success;
 }
 
 Status flee(Ctx& c, const float dt) {
@@ -272,7 +475,7 @@ Status flee(Ctx& c, const float dt) {
         shout.sourceFaction = c.cfg.faction;
         w.emitStimulus(shout);
     }
-    if (w.nav != nullptr && (!a.hasTacticalGoal || w.now >= a.nextTacticalQuery || a.arrived)) {
+    if (w.nav != nullptr && (!a.hasTacticalGoal || w.now >= a.nextTacticalQuery || a.arrived) && w.takeQuery()) {
         a.nextTacticalQuery = w.now + 2.5F;
         if (const NavPoint origin = locateOnMesh(w, a.pos); origin.valid()) {
             std::vector<PositionCandidate> candidates;
@@ -359,6 +562,8 @@ float coverScore(Ctx& c) {
     s += tokenLikely(c) ? 0.0F : 0.12F;
     if (a.coverPhase != CoverPhase::None)
         s += 0.18F;
+    // A leg wound means crawl to cover; reloads happen behind it; incoming rounds push heads down.
+    s += (a.legWound ? 0.5F : 0.0F) + (c.world.now < a.reloadUntil && underFire(c) ? 0.3F : 0.0F) + 0.4F * a.suppression;
     return std::clamp(s, 0.0F, 1.0F);
 }
 
@@ -372,11 +577,17 @@ Status coverFight(Ctx& c, const float dt) {
     if (a.coverPhase == CoverPhase::None || cp == nullptr) {
         if (w.now < a.nextCoverSearch)
             return Status::Failure;
+        if (!w.takeQuery()) {
+            a.action = "assess";
+            ops::stop(c, true);
+            ops::look(c, threat);
+            return Status::Running;
+        }
         a.nextCoverSearch = w.now + 1.2F;
         CoverQuery query;
         query.agentPosition = a.pos;
         query.threatPosition = threat;
-        query.searchRadius = 24.0F;
+        query.searchRadius = a.legWound ? 10.0F : 24.0F;
         query.minThreatDistance = 6.0F;
         query.maxThreatDistance = c.cfg.weaponRange * 0.95F;
         query.requester = a.id;
@@ -404,6 +615,7 @@ Status coverFight(Ctx& c, const float dt) {
     switch (a.coverPhase) {
     case CoverPhase::Moving: {
         a.action = "take cover";
+        a.action = a.legWound ? "crawl to cover" : "take cover";
         const Status status = ops::moveTo(c, cp->position, c.cfg.runSpeed);
         if (status == Status::Success) {
             a.coverPhase = CoverPhase::Hidden;
@@ -421,8 +633,17 @@ Status coverFight(Ctx& c, const float dt) {
         a.action = "in cover";
         ops::stop(c, true);
         ops::look(c, threat);
-        a.coverTimer -= dt;
-        if (a.coverTimer <= 0.0F) {
+        a.coverTimer -= dt * (1.0F - 0.6F * a.suppression); // pinned down: peeks less often
+        if (w.now < a.reloadUntil)
+            a.action = "reload";
+        if (a.coverTimer <= 0.0F && w.now >= a.reloadUntil) {
+            // Top up the magazine while safe rather than running dry while peeking.
+            if (c.cfg.magazineSize > 0 && a.ammo < c.cfg.magazineSize / 3) {
+                a.reloadUntil = w.now + c.cfg.reloadSeconds * (a.weaponArmWound ? 1.6F : a.supportArmWound ? 1.3F : 1.0F);
+                a.ammo = c.cfg.magazineSize;
+                a.coverTimer = 0.2F;
+                return Status::Running;
+            }
             if (ops::requestToken(c)) {
                 // Lean out on the side that faces the enemy (or stand up behind low cover).
                 glm::vec3 toThreat = threat - cp->position;
@@ -500,7 +721,7 @@ Status engage(Ctx& c, const float dt) {
     const glm::vec3 aim = ops::targetAimPoint(c);
     ops::look(c, aim);
     // Strafe a little so a standing soldier does not look like a target dummy.
-    const bool mobile = c.cfg.archetype == AIArchetype::Soldier && w.nav != nullptr;
+    const bool mobile = c.cfg.archetype == AIArchetype::Soldier && w.nav != nullptr && !a.legWound;
     if (mobile && w.now >= a.strafeUntil) {
         a.strafeUntil = w.now + rnd(w, 2.2F, 4.0F);
         glm::vec3 toTarget = a.targetPos - a.pos;
@@ -522,7 +743,7 @@ Status engage(Ctx& c, const float dt) {
 
 float advanceScore(Ctx& c) {
     const Agent& a = c.agent;
-    if (c.cfg.archetype != AIArchetype::Soldier || a.role == SquadRole::Marksman)
+    if (c.cfg.archetype != AIArchetype::Soldier || a.role == SquadRole::Marksman || a.legWound)
         return 0.0F;
     if (a.targetVisible && ops::inWeaponRange(c) && tokenLikely(c))
         return 0.0F;
@@ -542,13 +763,19 @@ Status advance(Ctx& c, const float dt) {
     (void)dt;
     if (w.nav == nullptr)
         return Status::Failure;
-    if (!a.hasTacticalGoal || w.now >= a.nextTacticalQuery || a.arrived) {
+    if ((!a.hasTacticalGoal || w.now >= a.nextTacticalQuery || a.arrived) && w.takeQuery()) {
         a.nextTacticalQuery = w.now + 2.5F;
         const NavPoint origin = locateOnMesh(w, a.pos);
         if (!origin.valid())
             return Status::Failure;
         std::vector<PositionCandidate> candidates;
         samplePositions(*w.nav, origin, 45.0F, 4.0F, 200, {}, candidates);
+        // Where the others are going (computed once, not per candidate).
+        std::vector<glm::vec3> mates;
+        for (const auto& [entity, other] : w.agents)
+            if (other.get() != &a && !other->dead && flatDistance(other->pos, a.pos) < 60.0F)
+                mates.push_back(other->hasTacticalGoal ? other->tacticalGoal : other->pos);
+        std::vector<CoverPoint*> near;
         const float minDistance = 8.0F;
         const float maxDistance = std::max(14.0F, c.cfg.weaponRange * 0.65F);
         const float ideal = glm::mix(maxDistance, minDistance + 4.0F, c.cfg.aggression);
@@ -559,14 +786,12 @@ Status advance(Ctx& c, const float dt) {
                                              if (d < minDistance || d > maxDistance)
                                                  return -1.0F;
                                              float s = 2.0F + (1.0F - std::abs(d - ideal) / ideal) - 0.012F * cand.pathCost;
-                                             std::vector<CoverPoint*> near;
+                                             near.clear();
                                              w.cover.query(cand.point.pos, 2.5F, near);
                                              if (!near.empty())
                                                  s += 0.35F;
-                                             for (const auto& [entity, other] : w.agents)
-                                                 if (other.get() != &a && !other->dead &&
-                                                     flatDistance(other->hasTacticalGoal ? other->tacticalGoal : other->pos,
-                                                                  cand.point.pos) < 3.0F)
+                                             for (const glm::vec3& mate : mates)
+                                                 if (flatDistance(mate, cand.point.pos) < 3.0F)
                                                      s -= 0.4F;
                                              return s;
                                          },
@@ -581,6 +806,12 @@ Status advance(Ctx& c, const float dt) {
             a.hasTacticalGoal = true;
         }
     }
+    if (!a.hasTacticalGoal) {
+        a.action = "assess";
+        ops::stop(c);
+        ops::look(c, a.targetPos);
+        return Status::Running;
+    }
     const float speed = a.targetDist > 25.0F ? c.cfg.runSpeed : c.cfg.walkSpeed * 1.25F;
     if (ops::moveTo(c, a.tacticalGoal, speed) != Status::Running)
         a.hasTacticalGoal = false;
@@ -594,7 +825,7 @@ Status advance(Ctx& c, const float dt) {
 
 float flankScore(Ctx& c) {
     const Agent& a = c.agent;
-    if (c.cfg.archetype != AIArchetype::Soldier || a.squadSize < 2 || a.targetDist < 12.0F)
+    if (c.cfg.archetype != AIArchetype::Soldier || a.squadSize < 2 || a.targetDist < 12.0F || a.legWound)
         return 0.0F;
     if (a.role == SquadRole::Flanker)
         return 0.62F;
@@ -613,6 +844,12 @@ Status flank(Ctx& c, const float dt) {
     (void)dt;
     if (w.nav == nullptr)
         return Status::Failure;
+    if (!a.hasTacticalGoal && !w.takeQuery()) {
+        a.action = "assess";
+        ops::stop(c);
+        ops::look(c, a.targetPos);
+        return Status::Running;
+    }
     if (!a.hasTacticalGoal || w.now >= a.nextTacticalQuery) {
         a.nextTacticalQuery = w.now + 6.0F;
         const NavPoint origin = locateOnMesh(w, a.pos);
@@ -845,7 +1082,7 @@ Status guardWounded(Ctx& c, const float dt) {
         }
         return Status::Running;
     }
-    if ((!a.hasGuardGoal || w.now >= a.nextGuardQuery) && w.nav != nullptr) {
+    if ((!a.hasGuardGoal || w.now >= a.nextGuardQuery) && w.nav != nullptr && w.takeQuery()) {
         a.nextGuardQuery = w.now + 4.0F;
         const NavPoint origin = locateOnMesh(w, wounded->pos);
         if (origin.valid()) {
@@ -937,10 +1174,13 @@ BT::Tree<AgentCtx> buildBehavior(const AIArchetype archetype) {
         "soldier", guard<Ctx>("downed?", isDowned, action<Ctx>("downed", downedAction)),
         guard<Ctx>("flee?", shouldFlee, action<Ctx>("flee", flee)),
         guard<Ctx>("rescue?", hasRescueJob, action<Ctx>("rescue", rescueAction)),
+        guard<Ctx>("fall back?", shouldFallBack, action<Ctx>("fall back", fallBack)),
+        guard<Ctx>("bandage?", shouldBandage, action<Ctx>("bandage", bandage)),
         guard<Ctx>("combat?", inCombat, combatTree()),
         guard<Ctx>("suspicious?", isSuspicious, action<Ctx>("watch", watch)),
         guard<Ctx>("search?", inSearch, action<Ctx>("search", search)),
         guard<Ctx>("investigate?", [](Ctx& c) { return c.agent.hasInvestigate; }, action<Ctx>("investigate", investigate)),
+        guard<Ctx>("hunt?", shouldHunt, action<Ctx>("hunt", hunt)),
         action<Ctx>("patrol", patrol)));
 }
 

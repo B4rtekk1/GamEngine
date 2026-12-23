@@ -3172,8 +3172,9 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
             // before forward shading (Bistro at night, RTX 3050 Laptop:
             // +0.2 ms per frame over the sequential path). Only the Hi-Z
             // pyramid, which overlaps the raster-bound forward pass, goes to
-            // async compute (-0.09 ms per frame over graphics, Bistro night
-            // wet, RTX 3050 Laptop, alternating full-frame A/B).
+            // async compute on that path. (It once measured -0.09 ms; on
+            // 2026-12-20 the whole async path was 0.17 ms slower than
+            // sequential, now the default render path.)
             const auto gtaoQueue = RenderGraph::Queue::Graphics;
             const auto hiZQueue = renderPath == RenderPath::AsyncCompute && vulkanDevice.hasAsyncComputeQueue()
                                       ? RenderGraph::Queue::AsyncCompute
@@ -3232,7 +3233,11 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                                                  .viewNormalSampler = view->gtaoViewNormalBuffer.sampler(),
                                                  .projection = viewCamera()->projectionMatrix(),
                                                  .viewToPreviousClip = view->ssgiViewToPreviousClip,
-                                                 .viewToRadianceClip = view->ssgiViewToRadianceClip};
+                                                 .viewToRadianceClip = view->ssgiViewToRadianceClip,
+                                                 .profiler = gtaoQueue == RenderGraph::Queue::Graphics
+                                                                 ? &gpuTimestampProfiler
+                                                                 : nullptr,
+                                                 .profilerFrame = currentFrame};
                 // Same inputs as GTAO, so it shares GTAO's queue.
                 view->viewportFrameGraph.addPass(
                     "SSGI", gtaoQueue,
@@ -4222,7 +4227,9 @@ void recordCommandBuffer(VkCommandBuffer commandBuffer, const bool scopePass = f
                                    surfaceSettings.rainRipples > 0.0F && surfaceSettings.rainIntensity > 0.0F,
                         // forward_pbr.slang's decal branch tests frame.decalGrid.w.
                         .lean = decalRenderer.gridParams(currentFrame).w <= 0.5F &&
-                                pbrDebugView == PbrDebugView::FinalLighting};
+                                pbrDebugView == PbrDebugView::FinalLighting &&
+                                shadowDebugView == ShadowDebugView::Off && gtaoDebugView == GtaoDebugView::Off &&
+                                !thermalActiveThisFrame};
                     gpuTimestampProfiler.beginZone(commandBuffer, currentFrame, visibilityResolveProfileName);
                     const bool resolved =
                         view->visibilityBuffer.record(commandBuffer, currentFrame, view->shadowPass.descriptorSet(currentFrame),

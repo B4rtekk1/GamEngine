@@ -75,8 +75,8 @@ https://github.com/user-attachments/assets/890f518c-f8e2-4121-b0ee-bb9da5fcbfc0
 ## Performance
 
 Bistro Night Wet from the screenshot above, RTX 3050 Laptop GPU (hybrid laptop, display on the integrated GPU),
-1920x940, TAA, High shadows/GTAO/IBL. Median GPU time over 300 frames, measured with the Player's benchmark mode and
-`--sequential-compute` so every pass has its own timestamps.
+1920x940, TAA, High shadows/GTAO/IBL. Median GPU time over 300 frames, measured with the Player's benchmark mode
+(compute runs on the graphics queue by default, so every pass has its own timestamps; `--async-compute` for A/B).
 
 | Pass | GPU time (ms) |
 |---|---:|

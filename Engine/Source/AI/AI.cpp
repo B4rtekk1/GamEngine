@@ -107,6 +107,7 @@ void update(Scene& scene, const float deltaTime) {
 }
 
 void reset(Scene& scene) {
+    resetOverlay(scene);
     worlds().erase(&scene);
 }
 
@@ -164,8 +165,65 @@ bool damage(Scene& scene, const Actor victim, const float amount, const Actor at
     Agent* agent = world->findAgent(victim.id());
     if (agent == nullptr)
         return false;
-    world->damageAgent(*agent, amount, attacker.valid() ? attacker.id() : 0, toGlm(hitPoint));
+    world->damageAgent(*agent, amount, attacker.valid() ? attacker.id() : 0, toGlm(hitPoint), HitZone::Unknown);
     return true;
+}
+
+bool damage(Scene& scene, const Actor victim, const float amount, const Actor attacker, const Vec3 hitPoint,
+            const HitZone zone) {
+    AIWorld* world = findWorld(scene);
+    if (world == nullptr || !victim.valid())
+        return false;
+    Agent* agent = world->findAgent(victim.id());
+    if (agent == nullptr)
+        return false;
+    world->damageAgent(*agent, amount, attacker.valid() ? attacker.id() : 0, toGlm(hitPoint), zone);
+    return true;
+}
+
+std::uint32_t reportTrace(Scene& scene, const TraceType type, const Vec3 position, const Actor owner,
+                          const std::uint8_t faction, const float lifetime) {
+    AIWorld& world = worldOf(scene);
+    return world.traces.add(type, toGlm(position), world.now, owner.valid() ? owner.id() : 0, faction, lifetime);
+}
+
+bool removeTrace(Scene& scene, const std::uint32_t trace) {
+    AIWorld* world = findWorld(scene);
+    return world != nullptr && world->traces.remove(trace);
+}
+
+const TraceMap* traces(Scene& scene) {
+    AIWorld* world = findWorld(scene);
+    return world != nullptr ? &world->traces : nullptr;
+}
+
+void jamRadio(Scene& scene, const Vec3 center, const float radius, const float seconds) {
+    AIWorld& world = worldOf(scene);
+    world.jamZones.push_back({toGlm(center), radius, world.now + seconds});
+}
+
+bool answerRadio(Scene& scene, const Actor silentUnit) {
+    AIWorld* world = findWorld(scene);
+    if (world == nullptr || !silentUnit.valid())
+        return false;
+    const auto it = world->radioUnits.find(silentUnit.id());
+    if (it == world->radioUnits.end())
+        return false;
+    it->second.answeredUntil = std::max(it->second.nextCheck, world->now) + 0.5F;
+    it->second.missedAt = -1.0F;
+    return true;
+}
+
+void reportIntel(Scene& scene, const std::uint8_t observer, const Vec3 position, const float weight) {
+    worldOf(scene).reportIntel(observer, toGlm(position), weight);
+}
+
+float intelAt(Scene& scene, const std::uint8_t observer, const Vec3 position) {
+    AIWorld* world = findWorld(scene);
+    if (world == nullptr)
+        return 0.0F;
+    const auto it = world->intel.find(observer);
+    return it == world->intel.end() ? 0.0F : it->second.heat(toGlm(position), world->now);
 }
 
 void alert(Scene& scene, const Actor agentActor, const Actor target) {
@@ -187,6 +245,7 @@ void alert(Scene& scene, const Actor agentActor, const Actor target) {
     record.lastKnownPosition = toGlm(target.worldPosition());
     record.lastSeenTime = world->now;
     record.threat = 5.0F;
+    world->raiseAlert(*agent, AlertLevel::Combat, 30.0F);
 }
 
 void setRelation(Scene& scene, const std::uint8_t factionA, const std::uint8_t factionB, const Relation relation) {
@@ -248,6 +307,15 @@ std::optional<AgentView> inspect(Scene& scene, const Actor actor) {
     }
     view.rescueTarget = scene.findActor(agent->rescueTarget);
     view.rescueRole = static_cast<std::uint8_t>(agent->rescueRole);
+    view.alert = agent->alert;
+    view.morale = agent->morale;
+    view.suppression = agent->suppression;
+    view.wounds = static_cast<std::uint8_t>((agent->legWound ? WoundLeg : 0) | (agent->weaponArmWound ? WoundWeaponArm : 0) |
+                                            (agent->supportArmWound ? WoundSupportArm : 0));
+    view.bleedRate = agent->bleedRate;
+    view.ammo = agent->ammo;
+    view.reloading = world->now < agent->reloadUntil;
+    view.hunting = agent->hunting;
     return view;
 }
 

@@ -48,7 +48,6 @@ float rainHash(uint n)
 struct RainVertex
 {
     float4 position : SV_Position;
-    [[vk::location(0)]] float3 worldPosition;
     // Streak: x -1..1 across, y 0 head .. 1 tail. Splash: x -1..1 across, y 0 ground .. 1 top.
     [[vk::location(1)]] float2 streak;
     [[vk::location(2)]] float alpha;
@@ -56,6 +55,11 @@ struct RainVertex
     [[vk::location(3)]] float kind;
     // Splash shape seed in [0, 1).
     [[vk::location(4)]] float variant;
+    // Incident light (sky ambient + clustered local lights), lit per vertex:
+    // a drop spans a few centimetres of light falloff, while lighting every
+    // fragment of 24k overlapping streaks (and their helper lanes) was most
+    // of this pass's ALU work.
+    [[vk::location(5)]] float3 light;
 };
 
 RainVertex hidden()
@@ -63,6 +67,56 @@ RainVertex hidden()
     RainVertex output = (RainVertex)0;
     output.position = float4(0.0, 0.0, -1.0, 1.0); // clipped
     return output;
+}
+
+float3 incidentLight(float3 worldPosition, float2 pixel)
+{
+    float3 light = irradianceMap.SampleLevel(float3(0.0, 1.0, 0.0), 0.0).rgb * (1.0 / RAIN_PI);
+    if (frame.localLightCount != 0u)
+    {
+        const float depth = max(-mul(float4(worldPosition, 1.0), frame.view).z, frame.clusteredViewportNearFar.z);
+        const uint2 grid = (uint2(frame.clusteredViewportNearFar.xy) + ClusterTilePixelSize - 1u) / ClusterTilePixelSize;
+        const uint slice = min(uint(max(log2(depth) * frame.clusterZScaleBiasEnvironmentMipRtContact.x +
+                                            frame.clusterZScaleBiasEnvironmentMipRtContact.y,
+                                        0.0)),
+                               23u);
+        const uint2 tile = min(uint2(pixel) / ClusterTilePixelSize, grid - 1u);
+        const ClusterLightRange range = clusterRanges[(slice * grid.y + tile.y) * grid.x + tile.x];
+        for (uint i = 0u; i < range.lightCount; ++i)
+        {
+            const uint lightIndex = clusterLightIndices[range.lightOffset + i];
+            if (lightIndex >= frame.localLightCount)
+                continue;
+            const LocalLightData lamp = localLights[lightIndex];
+            const float3 toLight = lamp.positionRange.xyz - worldPosition;
+            const float distanceSquared = dot(toLight, toLight);
+            const float radius = lamp.positionRange.w;
+            if (distanceSquared <= 1.0e-8 || distanceSquared >= radius * radius)
+                continue;
+            const float inverseDistance = rsqrt(distanceSquared);
+            const float3 lightDirection = toLight * inverseDistance;
+            const float rangeFactor = saturate(1.0 - distanceSquared * inverseDistance / radius);
+            float attenuation = rangeFactor * rangeFactor / max(distanceSquared, LocalLightSourceRadiusSquared);
+            attenuation *= localLightProfile(lamp, -lightDirection);
+            if (lamp.parameters.y > 1.5) // Spot
+                attenuation *= smoothstep(lamp.directionOuterCos.w, lamp.parameters.x,
+                                          dot(normalize(-lamp.directionOuterCos.xyz), lightDirection));
+            light += lamp.colorIntensity.rgb * (lamp.colorIntensity.w * attenuation);
+        }
+    }
+    if (frame.lightDirectionIntensity.w > 0.0)
+        light += frame.lightColor.rgb * frame.lightDirectionIntensity.w * 0.25;
+    return light;
+}
+
+// Lights the vertex at the screen pixel it projects to (clamped to the
+// viewport for corners that fall outside it).
+float3 vertexLight(float4 clipPosition, float3 worldPosition)
+{
+    const float2 viewport = frame.clusteredViewportNearFar.xy;
+    const float2 ndc = clipPosition.w > 1.0e-6 ? clipPosition.xy / clipPosition.w : float2(0.0, 0.0);
+    const float2 pixel = clamp((ndc * 0.5 + 0.5) * viewport, 0.0, viewport - 1.0);
+    return incidentLight(worldPosition, pixel);
 }
 
 RainVertex streakVertex(uint vertexIndex, uint dropIndex)
@@ -113,10 +167,10 @@ RainVertex streakVertex(uint vertexIndex, uint dropIndex)
 
     RainVertex output;
     output.position = mul(mul(float4(world, 1.0), frame.view), frame.projection);
-    output.worldPosition = world;
     output.streak = c;
     output.kind = 0.0;
     output.variant = 0.0;
+    output.light = vertexLight(output.position, world);
     // Fade near the camera (no drops through the lens), at the box edges
     // (wrapping must not pop) and by the width the pixel floor added.
     const float edge = saturate((0.5 - max(abs(local.x), abs(local.z))) * 8.0) *
@@ -171,10 +225,10 @@ RainVertex splashVertex(uint vertexIndex, uint splashIndex)
 
     RainVertex output;
     output.position = mul(mul(float4(world, 1.0), frame.view), frame.projection);
-    output.worldPosition = world;
     output.streak = c;
     output.kind = 1.0 + age;
     output.variant = rainHash(slot + 5u);
+    output.light = vertexLight(output.position, world);
     // Sub-pixel splashes fade out with distance rather than flicker.
     output.alpha = rain.splash.w * smoothstep(SplashRadius, SplashRadius * 0.6, distance) *
                    smoothstep(0.3, 1.0, distance);
@@ -214,46 +268,6 @@ float splashCoverage(float2 p, float age, float variant)
     return max(max(wall, ring * 0.5), droplets) * fade;
 }
 
-float3 incidentLight(float3 worldPosition, float2 pixel)
-{
-    float3 light = irradianceMap.SampleLevel(float3(0.0, 1.0, 0.0), 0.0).rgb * (1.0 / RAIN_PI);
-    if (frame.localLightCount != 0u)
-    {
-        const float depth = max(-mul(float4(worldPosition, 1.0), frame.view).z, frame.clusteredViewportNearFar.z);
-        const uint2 grid = (uint2(frame.clusteredViewportNearFar.xy) + ClusterTilePixelSize - 1u) / ClusterTilePixelSize;
-        const uint slice = min(uint(max(log2(depth) * frame.clusterZScaleBiasEnvironmentMipRtContact.x +
-                                            frame.clusterZScaleBiasEnvironmentMipRtContact.y,
-                                        0.0)),
-                               23u);
-        const uint2 tile = min(uint2(pixel) / ClusterTilePixelSize, grid - 1u);
-        const ClusterLightRange range = clusterRanges[(slice * grid.y + tile.y) * grid.x + tile.x];
-        for (uint i = 0u; i < range.lightCount; ++i)
-        {
-            const uint lightIndex = clusterLightIndices[range.lightOffset + i];
-            if (lightIndex >= frame.localLightCount)
-                continue;
-            const LocalLightData lamp = localLights[lightIndex];
-            const float3 toLight = lamp.positionRange.xyz - worldPosition;
-            const float distanceSquared = dot(toLight, toLight);
-            const float radius = lamp.positionRange.w;
-            if (distanceSquared <= 1.0e-8 || distanceSquared >= radius * radius)
-                continue;
-            const float inverseDistance = rsqrt(distanceSquared);
-            const float3 lightDirection = toLight * inverseDistance;
-            const float rangeFactor = saturate(1.0 - distanceSquared * inverseDistance / radius);
-            float attenuation = rangeFactor * rangeFactor / max(distanceSquared, LocalLightSourceRadiusSquared);
-            attenuation *= localLightProfile(lamp, -lightDirection);
-            if (lamp.parameters.y > 1.5) // Spot
-                attenuation *= smoothstep(lamp.directionOuterCos.w, lamp.parameters.x,
-                                          dot(normalize(-lamp.directionOuterCos.xyz), lightDirection));
-            light += lamp.colorIntensity.rgb * (lamp.colorIntensity.w * attenuation);
-        }
-    }
-    if (frame.lightDirectionIntensity.w > 0.0)
-        light += frame.lightColor.rgb * frame.lightDirectionIntensity.w * 0.25;
-    return light;
-}
-
 [shader("fragment")]
 float4 fragmentMain(RainVertex input) : SV_Target0
 {
@@ -277,6 +291,5 @@ float4 fragmentMain(RainVertex input) : SV_Target0
         discard;
     // A drop refracts and reflects the light around it: a quarter-sphere
     // worth of the incident light reaches the eye.
-    const float3 light = incidentLight(input.worldPosition, input.position.xy);
-    return float4(min(light * rain.look.w * glint, 64.0), coverage);
+    return float4(min(input.light * rain.look.w * glint, 64.0), coverage);
 }

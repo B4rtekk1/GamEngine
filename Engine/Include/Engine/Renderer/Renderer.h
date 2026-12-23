@@ -301,7 +301,7 @@ class Renderer final {
     class Backend;
     class State;
     RenderOptimizationFeatures optimizationFeatures_{};
-    RenderPath renderPath_ = RenderPath::AsyncCompute;
+    RenderPath renderPath_ = RenderPath::Sequential;
     AntialiasingLevel antialiasingLevel_ = AntialiasingLevel::Off;
     ShadowQuality shadowQuality_ = ShadowQuality::High;
     RtContactShadowSettings rtContactShadowSettings_{};

@@ -17,6 +17,7 @@ std::int64_t CoverMap::key(const int cx, const int cz) const noexcept {
 void CoverMap::clear() {
     cells_.clear();
     points_.clear();
+    occupied_.clear();
     count_ = 0;
 }
 
@@ -186,17 +187,26 @@ bool CoverMap::reserve(const std::uint32_t id, const std::uint64_t occupant, con
         return false;
     if (point->occupant != 0 && point->occupant != occupant && point->reservedUntil > now)
         return false;
+    if (const auto previous = occupied_.find(occupant); previous != occupied_.end() && previous->second != id)
+        if (CoverPoint* old = get(previous->second); old != nullptr && old->occupant == occupant) {
+            old->occupant = 0;
+            old->reservedUntil = 0.0F;
+        }
     point->occupant = occupant;
     point->reservedUntil = now + seconds;
+    occupied_[occupant] = id;
     return true;
 }
 
 void CoverMap::release(const std::uint64_t occupant) {
-    for (auto& [id, point] : points_)
-        if (point.occupant == occupant) {
-            point.occupant = 0;
-            point.reservedUntil = 0.0F;
-        }
+    const auto it = occupied_.find(occupant);
+    if (it == occupied_.end())
+        return;
+    if (CoverPoint* point = get(it->second); point != nullptr && point->occupant == occupant) {
+        point->occupant = 0;
+        point->reservedUntil = 0.0F;
+    }
+    occupied_.erase(it);
 }
 
 // ---------------------------------------------------------------------------------------------

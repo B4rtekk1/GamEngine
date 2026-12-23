@@ -1562,6 +1562,42 @@ const char* sceneViewModeName(const SceneViewMode mode) {
     return "Lit";
 }
 
+/** Play mode: H toggles the AI info overlay (health, action, state over every agent, and a fight legend). */
+void drawAIOverlay(Engine::ScenePreset& scene, const Engine::Renderer& renderer, const bool gameView, const ImVec2 min,
+                   const ImVec2 max) {
+    if (Engine::AI::stats(scene).agents == 0)
+        return;
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_H, false))
+        Engine::AI::settings(scene).overlay = !Engine::AI::settings(scene).overlay;
+    if (!Engine::AI::settings(scene).overlay)
+        return;
+    Engine::Camera camera = sceneViewCamera(renderer, min, max);
+    if (gameView)
+        if (const auto primary = scene.primaryViewCamera(16.0F / 9.0F))
+            camera = *primary;
+    const glm::mat4 viewProjection = camera.projectionMatrix().native() * camera.viewMatrix().native();
+    auto* drawList = ImGui::GetWindowDrawList();
+    drawList->PushClipRect(min, max, true);
+    const auto color = [](const float r, const float g, const float b, const float a) {
+        return IM_COL32(static_cast<int>(r * 255.0F), static_cast<int>(g * 255.0F), static_cast<int>(b * 255.0F),
+                        static_cast<int>(a * 255.0F));
+    };
+    for (const Engine::AI::OverlayLabel& label :
+         Engine::AI::overlayLabels(scene, viewProjection, camera.position().native(), max.x - min.x, max.y - min.y)) {
+        const ImVec2 at{min.x + label.x, min.y + label.y};
+        drawList->AddText({at.x + 1.0F, at.y + 1.0F}, IM_COL32(0, 0, 0, 200), label.text.c_str());
+        drawList->AddText(at, color(label.r, label.g, label.b, label.a), label.text.c_str());
+    }
+    float y = min.y + 40.0F;
+    for (const std::string& line : Engine::AI::overlayLegend()) {
+        const ImVec2 size = ImGui::CalcTextSize(line.c_str());
+        drawList->AddRectFilled({min.x + 6.0F, y - 2.0F}, {min.x + 16.0F + size.x, y + size.y + 2.0F}, IM_COL32(0, 0, 0, 150));
+        drawList->AddText({min.x + 11.0F, y}, IM_COL32(255, 235, 150, 255), line.c_str());
+        y += size.y + 4.0F;
+    }
+    drawList->PopClipRect();
+}
+
 void drawBulletImpactDiagnostics(Engine::ScenePreset& scene, const Engine::Renderer& renderer, const bool gameView,
                                  const ImVec2 min, const ImVec2 max) {
     auto* drawList = ImGui::GetWindowDrawList();
@@ -1922,6 +1958,8 @@ ViewportInteraction drawViewport(Engine::ScenePreset& scene, Engine::Assets::Con
         const ImVec2 imageMax = ImGui::GetItemRectMax();
         if (showBulletImpacts)
             drawBulletImpactDiagnostics(scene, renderer, showGameView, imageMin, imageMax);
+        if (playing)
+            drawAIOverlay(scene, renderer, showGameView, imageMin, imageMax);
         if (ImGui::BeginDragDropTarget()) {
             if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(Editor::AssetDragDrop::environmentPayload)) {
                 const auto environment = Editor::AssetDragDrop::environmentPath(*payload);
